@@ -21,9 +21,10 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use super::object::GcHeap;
-use super::{Fuel, Result, State, Val};
+use super::{Fuel, LentPattern, Result, State, Val};
 use crate::cost_model::Charge;
 use crate::error::InternalFault;
+use crate::patterns::CompiledPattern;
 
 /// A string-library argument accepted as a string or a number.
 pub(crate) enum StringArg {
@@ -123,6 +124,49 @@ impl State {
         let bytes = std::array::from_fn(|i| resolved_bytes(args[i], slots[i], stack, heap));
         let w = cost.weight(charge);
         Ok(operation(bytes, &mut cost.fuel, w, heap.interrupt().flag()))
+    }
+
+    /// `with_string_arg_slices` with the lent program `pattern` borrowed in
+    /// place beside the arguments: a cached program by its index into the
+    /// pattern cache, which nothing between the lookup and this borrow
+    /// touches, so a scan that never runs Lua takes no reference on it.
+    pub(crate) fn with_lent_pattern<const N: usize, T>(
+        &mut self,
+        pattern: &LentPattern,
+        args: [&StringArg; N],
+        charge: Charge,
+        operation: impl FnOnce([&[u8]; N], &CompiledPattern, &mut Fuel, u64, &AtomicBool) -> T,
+    ) -> Result<T> {
+        let mut slots = [None; N];
+        // bounded: one step per argument, at most three.
+        for (slot, arg) in slots.iter_mut().zip(args) {
+            *slot = arg
+                .slot()
+                .map(|idx| self.expect_string_at(idx))
+                .transpose()?;
+        }
+        let State {
+            stack,
+            heap,
+            cost,
+            patterns,
+            ..
+        } = self;
+        let program = match pattern {
+            LentPattern::Cached(index) => patterns[*index].pattern.program(),
+            LentPattern::Owned(program) => program.program(),
+        };
+        let stack: &[Val] = stack;
+        let heap: &GcHeap = heap;
+        let bytes = std::array::from_fn(|i| resolved_bytes(args[i], slots[i], stack, heap));
+        let w = cost.weight(charge);
+        Ok(operation(
+            bytes,
+            program,
+            &mut cost.fuel,
+            w,
+            heap.interrupt().flag(),
+        ))
     }
 
     /// Push `range` of the argument as a new Lua string, copying only the

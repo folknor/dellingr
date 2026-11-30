@@ -15,11 +15,10 @@ use self::errors::MalformedPattern;
 mod luapat;
 #[cfg(test)]
 use self::luapat::LUA_MAXMATCHES;
-use self::luapat::{Capture, CaptureSlots, CompiledPattern, compile, str_match};
+use self::luapat::compile;
 
 pub(crate) use self::errors::{MatchError, PatternError};
-pub(crate) use self::luapat::AnchorMode;
-pub(crate) use self::luapat::LuaCapture;
+pub(crate) use self::luapat::{AnchorMode, CompiledPattern, Cursor, LuaCapture, Matched, Scanner};
 
 /// Whether every byte in `pattern` is literal to the Lua pattern compiler.
 ///
@@ -44,11 +43,11 @@ pub(crate) fn is_plain_for_find(pattern: &[u8]) -> bool {
 
 /// An immutable compiled pattern program, shareable between matchers.
 ///
-/// Matching never mutates the program: every search builds fresh scratch
-/// state, so a cached program behaves exactly like a freshly compiled one,
-/// including where lazily encoded malformed points raise. The state is fresh
-/// per search, not per start position: the start positions of one search
-/// share it, which is sound because a path reads only capture slots it wrote
+/// Matching never mutates the program: every scan builds its own scratch
+/// state (`Scanner`), so a cached program behaves exactly like a freshly
+/// compiled one, including where lazily encoded malformed points raise. The
+/// state is fresh per scan, not per search or start position: they share
+/// it, which is sound because a path reads only capture slots it wrote
 /// itself (`luapat::MatchState::captures` states the rule).
 #[derive(Clone)]
 pub(crate) struct SharedPattern(Arc<CompiledPattern>);
@@ -59,9 +58,9 @@ impl SharedPattern {
         SharedPattern(Arc::new(compile(bytes, mode)))
     }
 
-    /// A matcher over this program with empty capture output.
-    pub(crate) fn matcher(&self) -> LuaPattern {
-        LuaPattern::from_compiled(Arc::clone(&self.0))
+    /// The program itself, for a scan that borrows it.
+    pub(crate) fn program(&self) -> &CompiledPattern {
+        &self.0
     }
 
     /// Whether anything besides this handle owns the program (an iterator, a
@@ -70,44 +69,42 @@ impl SharedPattern {
         Arc::strong_count(&self.0) > 1
     }
 
-    /// Whether the program matches only at the initial position.
-    pub(crate) fn is_anchored(&self) -> bool {
-        self.0.is_anchored()
-    }
-
-    /// Search the complete subject from `init` and, on success, replace
-    /// `out` with captures 0 (the whole match) through the program's
-    /// capture count, returning the whole match's range. A failed search
-    /// leaves `out` as it was. Polls `interrupt` as
-    /// `LuaPattern::matches_bytes_from` does.
+    /// Run the scan at `cursor` to its next accepted match (`Scanner::next`,
+    /// `on_reject` included) and, on one, replace `out` with captures 0 (the
+    /// whole match) through the program's capture count, returning the
+    /// whole match's range and advancing `cursor`. A scan that ends or fails
+    /// leaves `out` as it was.
     ///
-    /// The search state, capture slots included, lives in this call's own
-    /// frame and is gone when it returns. That is the point: `gsub` holds
-    /// only the program and the copied offsets while its replacement runs
+    /// The scanner, capture slots included, lives in this call's own frame
+    /// and is gone when it returns. That is the point: `gsub` holds only the
+    /// program, the cursor and the copied offsets while its replacement runs
     /// Lua, so no matcher state recurs on the native stack per level
     /// (`reference/native-calls.md`, "Current native bytes per level"). Out
     /// of line so the caller's frame cannot absorb the search's.
     #[inline(never)]
-    pub(crate) fn search_captures(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the out-of-line search takes the scan's borrows as separate arguments so none outlives it"
+    )]
+    pub(crate) fn search_captures<E: From<MatchError>>(
         &self,
         s: &[u8],
-        init: usize,
+        cursor: &mut Cursor,
         fuel: &mut Fuel,
         step: u64,
         interrupt: &AtomicBool,
+        on_reject: impl FnMut(usize) -> Result<(), E>,
         out: &mut Vec<LuaCapture>,
-    ) -> Result<Option<ops::Range<usize>>, MatchError> {
-        let publish = |whole: ops::Range<usize>, captures: &[Capture]| {
-            out.clear();
-            out.reserve(1 + captures.len());
-            out.push(LuaCapture::Bytes {
-                start: whole.start,
-                end: whole.end,
-            });
-            out.extend(captures.iter().map(|capture| capture.to_lua()));
-            whole
+    ) -> Result<Option<ops::Range<usize>>, E> {
+        let mut scanner = Scanner::new(s, &self.0, *cursor, fuel, step, interrupt);
+        let found = scanner.next(on_reject);
+        *cursor = scanner.cursor();
+        let Some(whole) = found? else {
+            return Ok(None);
         };
-        str_match(s, &self.0, init, publish, fuel, step, interrupt)
+        out.clear();
+        out.extend((0..scanner.num_matches()).map(|i| scanner.capture(i)));
+        Ok(Some(whole))
     }
 
     /// A handle that finds this program while some other owner keeps it.
@@ -131,67 +128,30 @@ impl HeldPattern {
     }
 }
 
-/// A compiled Lua string pattern and the captures from the latest match.
-///
-/// Compilation copies everything the matcher needs into `compiled`, so the
-/// pattern bytes are not borrowed past construction.
-///
-/// A successful search copies its program's capture slots here, and
-/// `capture` converts a slot when it is read. Only a successful search
-/// publishes: `n_match` is zero from the start of every search until it
-/// succeeds, and `capture` and `range` refuse to read past it.
+/// A compiled pattern and the latest search's match, for the matcher's own
+/// tests: one search per call, as the library's single-search callers
+/// (`find`, `match`) run it.
+#[cfg(test)]
 pub(crate) struct LuaPattern {
     compiled: Arc<CompiledPattern>,
-    slots: CaptureSlots,
-    whole: ops::Range<usize>,
-    n_match: usize,
+    matched: Option<Matched>,
 }
 
+#[cfg(test)]
 impl LuaPattern {
-    fn from_compiled(compiled: Arc<CompiledPattern>) -> LuaPattern {
+    /// Compile with a leading `^` anchoring (`AnchorMode::Honour`).
+    pub(crate) fn new(bytes: &[u8]) -> LuaPattern {
         LuaPattern {
-            compiled,
-            slots: CaptureSlots::new(),
-            whole: 0..0,
-            n_match: 0,
+            compiled: Arc::new(compile(bytes, AnchorMode::Honour)),
+            matched: None,
         }
     }
 
-    /// Compile a Lua pattern from a slice of bytes. Compilation cannot fail.
-    ///
-    /// Reference Lua validates a pattern lazily, only as far as a match
-    /// actually reaches. Malformed syntax, too many captures and bad
-    /// backreferences compile into failure points raised by
-    /// `matches_bytes_from` at the point reference would raise them.
-    /// An unclosed capture is reported as
-    /// `LuaCapture::Unfinished` for the consumer to reject.
-    ///
-    /// A leading `^` anchors the match (`AnchorMode::Honour`).
-    pub(crate) fn new(bytes: &[u8]) -> LuaPattern {
-        LuaPattern::from_compiled(Arc::new(compile(bytes, AnchorMode::Honour)))
-    }
-
-    /// Whether the program matches only at the initial position (a leading
-    /// `^` compiled under `AnchorMode::Honour`).
-    pub(crate) fn is_anchored(&self) -> bool {
-        self.compiled.is_anchored()
-    }
-
-    /// Match a slice of bytes with this pattern, searching from the start,
-    /// each matcher step weighing 1.
-    ///
-    /// Test-only: every caller in the standard library matches against the
-    /// whole subject with an explicit `init`, so that `%f` keeps its left
-    /// context.
-    #[cfg(test)]
     pub(crate) fn matches_bytes(&mut self, s: &[u8], fuel: &mut Fuel) -> Result<bool, MatchError> {
         static NEVER: AtomicBool = AtomicBool::new(false);
         self.matches_bytes_from(s, 0, fuel, 1, &NEVER)
     }
 
-    /// Match the complete subject, beginning the search at `init`. Every
-    /// matcher step, or batch of steps scanned in one pass, polls `interrupt`
-    /// (the State's interrupt flag) and debits `step` from `fuel`.
     pub(crate) fn matches_bytes_from(
         &mut self,
         s: &[u8],
@@ -200,49 +160,57 @@ impl LuaPattern {
         step: u64,
         interrupt: &AtomicBool,
     ) -> Result<bool, MatchError> {
-        self.n_match = 0;
-        let slots = &mut self.slots;
-        let publish = |whole: ops::Range<usize>, captures: &[Capture]| {
-            slots.publish(captures);
-            whole
-        };
-        let Some(whole) = str_match(s, &self.compiled, init, publish, fuel, step, interrupt)?
-        else {
-            return Ok(false);
-        };
-        self.whole = whole;
-        self.n_match = self.compiled.capture_count() + 1;
-        Ok(true)
-    }
-
-    /// The full match range from the latest successful match.
-    pub(crate) fn range(&self) -> ops::Range<usize> {
-        assert!(
-            self.n_match > 0,
-            "only a successful search publishes a match range"
+        self.matched = None;
+        let mut scanner = Scanner::new(
+            s,
+            &self.compiled,
+            Cursor::at(init, None),
+            fuel,
+            step,
+            interrupt,
         );
-        self.whole.clone()
+        let found = scanner.next(|_| Ok::<(), MatchError>(()))?;
+        if found.is_some() {
+            self.matched = Some(scanner.matched());
+        }
+        Ok(found.is_some())
     }
 
-    /// The nth capture from the latest successful match, 0 being the whole
-    /// match.
+    fn published(&self) -> &Matched {
+        self.matched
+            .as_ref()
+            .expect("the latest successful search published captures 0..n_match")
+    }
+
+    pub(crate) fn range(&self) -> ops::Range<usize> {
+        self.published().range()
+    }
+
     pub(crate) fn capture(&self, i: usize) -> LuaCapture {
         assert!(
-            i < self.n_match,
+            i < self.published().num_matches(),
             "the latest successful search published captures 0..n_match"
         );
-        match i {
-            0 => LuaCapture::Bytes {
-                start: self.whole.start,
-                end: self.whole.end,
-            },
-            _ => self.slots.get(i - 1),
-        }
+        self.published().capture(i)
     }
 
-    /// Number of captures from the latest successful match, including the full match.
     pub(crate) fn num_matches(&self) -> usize {
-        self.n_match
+        self.matched.as_ref().map_or(0, Matched::num_matches)
+    }
+
+    pub(crate) fn is_anchored(&self) -> bool {
+        self.compiled.is_anchored()
+    }
+}
+
+#[cfg(test)]
+impl SharedPattern {
+    /// A test matcher over this program.
+    pub(crate) fn matcher(&self) -> LuaPattern {
+        LuaPattern {
+            compiled: Arc::clone(&self.0),
+            matched: None,
+        }
     }
 }
 
@@ -533,6 +501,88 @@ mod tests {
         assert!(unclosed.matches_bytes(b"abc", meter).unwrap());
         assert_eq!(unclosed.capture(1), LuaCapture::Bytes { start: 0, end: 1 });
         assert_eq!(unclosed.capture(2), LuaCapture::Unfinished);
+    }
+
+    /// Every accepted match of a scan, its captures and the balance after
+    /// it, then how the scan ended. `fresh` rebuilds the scanner (and so its
+    /// slots) from the cursor before every search, as the callback `gsub`
+    /// and `gmatch` do; otherwise one scanner runs the whole scan, as the
+    /// string-replacement `gsub` does.
+    fn scan_record(
+        program: &SharedPattern,
+        subject: &[u8],
+        fuel: &mut Fuel,
+        fresh: bool,
+    ) -> Vec<String> {
+        let mut record = Vec::new();
+        let mut cursor = Cursor::at(0, None);
+        let mut scanner = Scanner::new(subject, program.program(), cursor, fuel, 1, &NO_INTERRUPT);
+        // bounded: a scan accepts at most one match per subject position
+        // plus one.
+        loop {
+            let found = scanner.next(|pos| {
+                record.push(format!("reject {pos}"));
+                Ok::<(), MatchError>(())
+            });
+            let line = match found {
+                Ok(Some(_)) => (0..scanner.num_matches())
+                    .map(|i| format!("{:?}", scanner.capture(i)))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                other => {
+                    record.push(format!("end {other:?}"));
+                    break;
+                }
+            };
+            record.push(line);
+            if fresh {
+                cursor = scanner.cursor();
+                scanner = Scanner::new(subject, program.program(), cursor, fuel, 1, &NO_INTERRUPT);
+            }
+        }
+        record.push(format!("used {}", fuel.used()));
+        record
+    }
+
+    /// A multi-match scan reuses one set of capture slots across its
+    /// searches: at every budget it must accept, reject and refuse exactly
+    /// as scans that start every search with fresh slots, captures and
+    /// charges included.
+    #[test]
+    fn one_scanner_matches_fresh_searches_at_every_budget() {
+        let cases: [(&[u8], &[u8]); 9] = [
+            (b"(%w+)=(%w+)", b"a=1 bb=22 c= =d eee=333"),
+            (b"%a*", b"abc  de"),
+            (b"(x)(y?)()z", b"xyq xz xyz"),
+            (b"(a)b?%1", b"aa ab aab"),
+            (b"(a)(b%a*c", b"abd ab abc"),
+            (b"()", b"abc"),
+            (b"^(%a+)", b"one two"),
+            (b"%f[%w]%w+", b"THE (quick) fox"),
+            (b"((a)(b))%2%3", b"abab abba ab"),
+        ];
+        for (pattern, subject) in cases {
+            let program = SharedPattern::compile(pattern, AnchorMode::Honour);
+            let mut used = Fuel::count_only();
+            let expected = scan_record(&program, subject, &mut used, true);
+            let total = used.used();
+            let mut again = Fuel::count_only();
+            assert_eq!(
+                scan_record(&program, subject, &mut again, false),
+                expected,
+                "{pattern:?} on {subject:?}"
+            );
+            for budget in 0..=total {
+                let limit = i64::try_from(budget).expect("test budgets are small");
+                let mut one = Fuel::finite(limit);
+                let mut each = Fuel::finite(limit);
+                assert_eq!(
+                    scan_record(&program, subject, &mut one, false),
+                    scan_record(&program, subject, &mut each, true),
+                    "{pattern:?} on {subject:?} at budget {budget}"
+                );
+            }
+        }
     }
 
     /// A failed search publishes nothing, even though it wrote the slots.

@@ -202,80 +202,6 @@ These passes have mid-pass exits, so a value program there needs every
 register materialized at each exit point (a segment rule), not only at the
 pass end. Build it when a registered workload spends time on such a body.
 
-## PERF-007 - The pattern matcher's per-search setup and scalar stepping
-
-Raised by both strings hunters.
-
-**Bottleneck:** every search builds a fresh `MatchState`: 32 capture slots of
-24 bytes (768 bytes written), although the `MatchState::captures` invariant
-proves no slot needs initialising; success publishes the captures by copy
-into `LuaPattern` or a `Vec<LuaCapture>`; capture reads assert. A
-string-replacement `gsub` searches once per match (about 128 searches per call
-on the probe line), and `find`/`match` per call also clone the `Arc` of the
-compiled pattern and initialise a second slot array. Short matches alternate
-scalar item dispatch and tiny kernels: `Repeat::One` enters `one_run` for a
-lone atom after the item step was already charged. The empty-match
-`lastmatch` rule is written three times.
-
-**Redesigns (two accounts):**
-
-- Opus: one `Scanner` per scan in `luapat` (subject, program, lease,
-  interrupt, captures never reset, position, `lastmatch`), with `next()` and
-  in-place capture reads; shrink `Capture` to two `u32`s with sentinel
-  lengths; lend the cached program by reference inside the existing split
-  borrow so `find`/`match` take no `Arc` and build no `LuaPattern`.
-- Codex: compile the pattern into an execution plan whose blocks carry both
-  the transition and the step count of each outcome (a top-level `%d+` run of
-  length L costs L + 3 today; a fixed-width chain bills from its first
-  failing lane), fuse straight-line capture and atom operations, and use
-  compact continuations only at real backtracking choices. An explicit stack
-  running the same item loop would leave the hot work in place.
-
-**Payoff:** removes a fixed per-match cost that dominates many-short-match
-workloads, independent of the cost rework.
-
-**Risks:** native stack: callback `gsub` keeps matcher state off its frame
-across the replacement call (`search_captures` is `inline(never)`, measured by
-`native_bytes_per_level`), so a scanner live there needs shrunk slots or a
-State-owned scratch slot taken around the call. Preserve the order of depth
-failure, deferred malformed items and interrupt polls relative to refusal;
-bounded polling in scan and retry loops. Extend
-`kernels_keep_the_scalar_steps_at_every_budget` to multi-match scans.
-
-**Classification:** rewrite, high conviction (both).
-
-## PERF-008 - `gsub` re-parses its string replacement per match
-
-Raised by both strings hunters.
-
-**Bottleneck:** `apply_string_replacement` re-parses the template on every
-application (a branch per byte on `%`, `append_literal_run` measuring then
-copying each literal run), counts pieces as it goes and admits the joins one
-at a time. The plain path re-seeks per match, even for a one-byte separator.
-The caller re-queries range and captures after the search published them.
-
-**Redesigns:**
-
-- Codex (rewrite): a streaming substitution executor owning the search
-  cursor, capture workspace, output cursor and local meter through the final
-  tail; the replacement compiled to literal runs, capture references and
-  deferred errors, executed against the live match slots; a single-byte
-  separator streamed from a bounded window.
-- Opus (local): compile the template once per call at the first match into a
-  plan with a `Fail` op where the error would be detected, and precompute one
-  application's events so a match is admitted in one lease compare, falling
-  back to per-event admission only at the budget edge.
-
-**Risks:** keep each substitution's order: preceding run size-checked and
-joined, position renderings charged after their append, template joins after
-the completed template, the outer join before the next search; an empty
-replacement still counts as a piece; a malformed replacement fails only when
-a match uses it; rejected empty matches still pay steps and a size check;
-result publication and interning order.
-
-**Classification:** codex rewrite; Opus local (its single-compare admission
-is `Fuel::fits` on the live balance; the lease it assumed was not taken).
-
 ## PERF-009 - Closures created and called once per iteration
 
 Raised by both closure hunters.
@@ -416,6 +342,16 @@ Medium or small, each the hunter's own:
   (Opus strings).
 - Plain search computes a candidate's full prefix before learning how much
   the budget admits (codex cost and strings).
+- Release `native_bytes_per_level` `move_read` moved 1104 to 1248 with a
+  change confined to the string library and matcher (its path untouched;
+  `#[inline(never)]` on `move_element` did not move it): at least one row
+  flips with unrelated code, so a before/after bytes comparison cannot tell
+  a real frame change from partitioning without disassembly
+  (`scripts/frame_sizes.py`) (found by the scanner rewrite).
+- The compiled-pattern cache's `with_lent_pattern` borrows a hit by
+  `IndexMap` index; a later change that touches the FIFO between
+  `lend_cached_pattern` and that borrow would read the wrong program, and no
+  type ties the index to the borrow (found by the scanner rewrite).
 
 - A doc paragraph sits on the wrong item near `finish_gsub` in
   `src/lua_std/string.rs`, and a paragraph in `reference/performance.md` sits

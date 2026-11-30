@@ -818,12 +818,15 @@ impl GcHeap {
         self.gmatch_object(ptr).iter
     }
 
-    /// A matcher over gmatch iterator `ptr`'s held program, if it holds one.
-    pub(super) fn gmatch_matcher(&self, ptr: GmatchPtr) -> Option<crate::patterns::LuaPattern> {
+    /// Gmatch iterator `ptr`'s held program, if it holds one, borrowed.
+    pub(super) fn gmatch_held_program(
+        &self,
+        ptr: GmatchPtr,
+    ) -> Option<&crate::patterns::CompiledPattern> {
         self.gmatch_object(ptr)
             .program
             .as_ref()
-            .map(crate::patterns::SharedPattern::matcher)
+            .map(crate::patterns::SharedPattern::program)
     }
 
     /// Overwrite gmatch iterator `ptr`'s record with `iter` (the step's

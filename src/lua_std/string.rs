@@ -8,10 +8,11 @@ use crate::cost_model::Charge;
 use crate::error::{Error, ErrorKind, LibraryError, PatternErrorDetail, StringPatternFunction};
 use crate::instr::{ArgCount, RetCount};
 use crate::patterns::{
-    AnchorMode, LuaCapture, LuaPattern, MatchError, PatternError, SharedPattern,
+    AnchorMode, CompiledPattern, Cursor, LuaCapture, MatchError, Matched, PatternError, Scanner,
+    SharedPattern,
 };
 use crate::saturate::saturating_cast;
-use crate::vm::{GmatchIter, StringArg};
+use crate::vm::{GmatchIter, LentPattern, StringArg};
 use crate::{LuaType, Result, State};
 
 // Library charges are registered in `crate::cost_model`: the code here
@@ -289,7 +290,7 @@ fn push_capture_value(
 fn push_captures(
     state: &mut State,
     subject: &StringArg,
-    pattern: &LuaPattern,
+    pattern: &Matched,
     function: StringPatternFunction,
 ) -> Result<u8> {
     let n = pattern.num_matches();
@@ -395,6 +396,12 @@ impl From<Error> for GsubStop {
     }
 }
 
+impl From<MatchError> for GsubStop {
+    fn from(error: MatchError) -> Self {
+        Self::Match(error)
+    }
+}
+
 fn gsub_stop_error(state: &State, stop: GsubStop) -> Error {
     match stop {
         GsubStop::Match(error) => match_error(state, StringPatternFunction::Gsub, error),
@@ -405,62 +412,225 @@ fn gsub_stop_error(state: &State, stop: GsubStop) -> Error {
     }
 }
 
-/// Apply a string replacement for one match, read straight from the
-/// replacement's bytes as reference Lua's `add_s` does: literal runs (each
-/// `%%` one `%`), `%0` the whole match, `%1`-`%9` a capture (`%1` the whole
-/// match when the pattern has no captures), anything else after `%` an
-/// invalid escape. Nothing is validated ahead of use: a capture or escape
-/// fails only when an application reaches it, after the output before it
-/// is appended, so a call with no match never looks at the replacement.
+/// A string replacement as one call applies it, match after match: read
+/// straight from the replacement's bytes as reference Lua's `add_s` does
+/// (literal runs, each `%%` one `%`; `%0` the whole match; `%1`-`%9` a
+/// capture, `%1` the whole match when the pattern has no captures; anything
+/// else after `%` an invalid escape) on the first application, and from a
+/// plan compiled from those bytes on every later one.
+///
+/// Nothing is validated ahead of use: a capture or escape fails only when an
+/// application reaches it, after the output before it is appended, so a call
+/// with no match never looks at the replacement. The first application
+/// interprets, so a call with one match compiles nothing; any error it meets
+/// ends the call, so once it has succeeded every escape is valid and every
+/// `%N` names a capture of this call's program, and the plan (compiled at
+/// the second application) has no failure points to keep. A plan keeps each
+/// maximal literal run as one piece with one size check naming its decoded
+/// length, its bytes copied from the replacement in fragments around each
+/// `%%`; an unfinished capture is still found per application, when a `%N`
+/// reads it.
 ///
 /// The application's own events are admitted on the scan's balance as they
 /// happen: a position capture's `NumberToText` once its digits are written
 /// (as a replacement function returning it pays after its result is
 /// appended), then one `Join` per boundary between the template's pieces
 /// (each maximal literal run, `%%` inside it, and each `%N`), once the
-/// application is built, as `string.format` counts its template.
-fn apply_string_replacement(
-    out: &mut Vec<u8>,
-    repl: &[u8],
-    subject: &[u8],
+/// application is built, as `string.format` counts its template, followed
+/// directly by the replacement's own join as an output piece. Nothing runs
+/// between those joins, so they are one `Fuel::charge_run`, which admits
+/// exactly what the joins one by one would.
+struct Template<'r> {
+    repl: &'r [u8],
+    /// Captures a match reports, the whole match included.
     n_captures: usize,
-    capture: impl Fn(usize) -> LuaCapture,
+    applied: bool,
+    plan: Option<TemplatePlan>,
+}
+
+/// A replacement compiled for applications after the first (`Template`).
+struct TemplatePlan {
+    ops: Vec<TemplateOp>,
+    /// The replacement ranges literal runs copy, in order.
+    fragments: Vec<std::ops::Range<usize>>,
+    pieces: u64,
+}
+
+enum TemplateOp {
+    /// A literal run of `len` output bytes, copied from `fragments`.
+    Run {
+        len: usize,
+        fragments: std::ops::Range<usize>,
+    },
+    /// The capture this call's `%N` names, resolved.
+    Capture(usize),
+}
+
+impl<'r> Template<'r> {
+    fn new(repl: &'r [u8], n_captures: usize) -> Self {
+        Template {
+            repl,
+            n_captures,
+            applied: false,
+            plan: None,
+        }
+    }
+
+    /// Which capture `%N` reads, or `None` past the call's captures.
+    fn resolve(&self, idx: usize) -> Option<usize> {
+        if idx == 0 || (self.n_captures == 1 && idx == 1) {
+            Some(0)
+        } else {
+            (idx < self.n_captures).then_some(idx)
+        }
+    }
+
+    /// Apply the replacement for one match, then admit its joins with the
+    /// replacement's own outer join when `joined` (`GsubPieces`).
+    fn apply(
+        &mut self,
+        out: &mut Vec<u8>,
+        subject: &[u8],
+        capture: impl Fn(usize) -> LuaCapture,
+        fuel: &mut Fuel,
+        weights: GsubWeights,
+        joined: bool,
+    ) -> std::result::Result<(), GsubStop> {
+        if self.applied && self.plan.is_none() {
+            self.plan = self.compile();
+        }
+        let pieces = match &self.plan {
+            Some(plan) => {
+                // bounded: one pass over the plan, at most the replacement's
+                // length.
+                for op in &plan.ops {
+                    match op {
+                        TemplateOp::Run { len, fragments } => {
+                            let next = crate::limits::checked_string_growth(out.len(), *len)?;
+                            out.reserve(next - out.len());
+                            // bounded: the run's fragments.
+                            for fragment in &plan.fragments[fragments.clone()] {
+                                out.extend_from_slice(&self.repl[fragment.clone()]);
+                            }
+                        }
+                        TemplateOp::Capture(index) => {
+                            append_template_capture(out, subject, capture(*index), fuel, weights)?;
+                        }
+                    }
+                }
+                plan.pieces
+            }
+            None => self.interpret(out, subject, &capture, fuel, weights)?,
+        };
+        self.applied = true;
+        let joins = pieces.saturating_sub(1) + u64::from(joined);
+        if fuel.charge_run(joins, weights.join) == joins {
+            Ok(())
+        } else {
+            Err(GsubStop::Match(MatchError::BudgetExceeded))
+        }
+    }
+
+    /// One application read from the replacement's bytes; returns its
+    /// piece count.
+    fn interpret(
+        &self,
+        out: &mut Vec<u8>,
+        subject: &[u8],
+        capture: &impl Fn(usize) -> LuaCapture,
+        fuel: &mut Fuel,
+        weights: GsubWeights,
+    ) -> std::result::Result<u64, GsubStop> {
+        let repl = self.repl;
+        let mut i = 0usize;
+        let mut pieces = 0u64;
+        // bounded: one pass over the replacement's bytes. The scans that apply
+        // it repeatedly poll once per application (the empty-pattern position
+        // loop, the matcher, `scan_subslice`).
+        while i < repl.len() {
+            pieces += 1;
+            if repl[i] != b'%' || repl.get(i + 1) == Some(&b'%') {
+                i = append_literal_run(out, repl, i)?;
+                continue;
+            }
+            let Some(digit) = repl.get(i + 1).filter(|b| b.is_ascii_digit()) else {
+                return Err(GsubStop::InvalidEscape);
+            };
+            let idx = usize::from(digit - b'0');
+            let Some(index) = self.resolve(idx) else {
+                return Err(GsubStop::InvalidCapture(idx));
+            };
+            append_template_capture(out, subject, capture(index), fuel, weights)?;
+            i += 2;
+        }
+        Ok(pieces)
+    }
+
+    /// The plan of a replacement an application has already read without
+    /// error; `None` (keep interpreting) if it somehow has a failure point.
+    fn compile(&self) -> Option<TemplatePlan> {
+        let repl = self.repl;
+        let mut ops = Vec::new();
+        let mut fragments = Vec::new();
+        let mut pieces = 0u64;
+        let mut i = 0usize;
+        // bounded: one pass over the replacement's bytes.
+        while i < repl.len() {
+            pieces += 1;
+            if repl[i] != b'%' || repl.get(i + 1) == Some(&b'%') {
+                let first = fragments.len();
+                let mut start = i;
+                let mut len = 0usize;
+                // bounded: one pass over the run.
+                while i < repl.len() {
+                    if repl[i] != b'%' {
+                        i += 1;
+                    } else if repl.get(i + 1) == Some(&b'%') {
+                        // The fragment keeps the first `%` of the pair.
+                        fragments.push(start..i + 1);
+                        i += 2;
+                        start = i;
+                    } else {
+                        break;
+                    }
+                    len += 1;
+                }
+                if start < i {
+                    fragments.push(start..i);
+                }
+                ops.push(TemplateOp::Run {
+                    len,
+                    fragments: first..fragments.len(),
+                });
+                continue;
+            }
+            let digit = repl.get(i + 1).filter(|b| b.is_ascii_digit())?;
+            ops.push(TemplateOp::Capture(
+                self.resolve(usize::from(digit - b'0'))?,
+            ));
+            i += 2;
+        }
+        Some(TemplatePlan {
+            ops,
+            fragments,
+            pieces,
+        })
+    }
+}
+
+/// Append the capture a `%N` reads and, for a position, admit its
+/// rendering: a position written as decimal digits is a number rendered as
+/// text, as a replacement function returning it would be.
+fn append_template_capture(
+    out: &mut Vec<u8>,
+    subject: &[u8],
+    selected: LuaCapture,
     fuel: &mut Fuel,
     weights: GsubWeights,
 ) -> std::result::Result<(), GsubStop> {
-    let mut i = 0usize;
-    let mut pieces = 0u64;
-    // bounded: one pass over the replacement's bytes. The scans that apply
-    // it repeatedly poll once per application (the empty-pattern position
-    // loop, the matcher, `scan_subslice`).
-    while i < repl.len() {
-        pieces += 1;
-        if repl[i] != b'%' || repl.get(i + 1) == Some(&b'%') {
-            i = append_literal_run(out, repl, i)?;
-            continue;
-        }
-        let Some(digit) = repl.get(i + 1).filter(|b| b.is_ascii_digit()) else {
-            return Err(GsubStop::InvalidEscape);
-        };
-        let idx = usize::from(digit - b'0');
-        let selected = if idx == 0 || (n_captures == 1 && idx == 1) {
-            capture(0)
-        } else if idx < n_captures {
-            capture(idx)
-        } else {
-            return Err(GsubStop::InvalidCapture(idx));
-        };
-        append_replacement_capture(out, subject, selected)?;
-        if matches!(selected, LuaCapture::Position(_)) {
-            // A position written as decimal digits is a number rendered as
-            // text, as a replacement function returning it would be.
-            admit(fuel, weights.render)?;
-        }
-        i += 2;
-    }
-    // bounded: one join per template piece, at most the template's length.
-    for _ in 1..pieces {
-        admit(fuel, weights.join)?;
+    append_replacement_capture(out, subject, selected)?;
+    if matches!(selected, LuaCapture::Position(_)) {
+        admit(fuel, weights.render)?;
     }
     Ok(())
 }
@@ -593,8 +763,8 @@ struct GsubScan {
 /// object) and the pattern's needle on the plain path, with the balance and
 /// the interrupt flag. The charges, safepoints, size-cap checks and failure
 /// order are the per-match ones of the callback paths. The replacement is
-/// read in place on every application rather than compiled, so there is no
-/// per-call plan to build and none worth caching across calls.
+/// compiled per call from its second application on (`Template`); a plan
+/// is not cached across calls.
 #[inline(never)]
 fn gsub_with_string(
     state: &mut State,
@@ -627,20 +797,13 @@ fn gsub_with_string(
             },
         )?
     } else {
-        let mut matcher = pattern_matcher(state, pattern)?;
-        state.with_string_arg_slices(
+        let lent = lend_pattern(state, pattern)?;
+        state.with_lent_pattern(
+            &lent,
             [s, &repl],
             Charge::MatchStep,
-            |[subject, repl], fuel, step, interrupt| {
-                gsub_lua_with_string(
-                    result,
-                    &mut matcher,
-                    subject,
-                    repl,
-                    fuel,
-                    interrupt,
-                    terms(step),
-                )
+            |[subject, repl], program, fuel, step, interrupt| {
+                gsub_lua_with_string(result, program, subject, repl, fuel, interrupt, terms(step))
             },
         )?
     };
@@ -689,6 +852,7 @@ fn gsub_empty_with_string(
         max_replacements,
     } = terms;
     result.reserve(subject.len());
+    let mut template = Template::new(repl, 1);
     let mut count = 0usize;
     let mut pieces = GsubPieces::default();
     // Whether the last subject byte appended extends a run already counted
@@ -703,18 +867,14 @@ fn gsub_empty_with_string(
         }
         if max_replacements.is_none_or(|max| count < max) {
             empty_match_step(fuel, weights.step, interrupt).map_err(GsubStop::Match)?;
-            apply_string_replacement(
+            template.apply(
                 &mut result,
-                repl,
                 subject,
-                1,
                 |_| LuaCapture::Bytes { start: i, end: i },
                 fuel,
                 weights,
+                pieces.joined(),
             )?;
-            if pieces.joined() {
-                admit(fuel, weights.join)?;
-            }
             run_open = false;
             count += 1;
         }
@@ -737,6 +897,13 @@ fn gsub_empty_with_string(
 
 /// A plain pattern: `scan_subslice` per match, charged and polled per
 /// candidate exactly as `find_subslice` does.
+///
+/// Streaming a one-byte separator's hits from a scan window ahead of the
+/// replacements was considered and not taken: the window could only be
+/// lookahead (billing or polling through future hits would move charges
+/// ahead of the current replacement's joins and errors, and a poll at a
+/// window boundary would move the interrupt), so it saves only the restart
+/// of a `memchr` per match, a small share of this path.
 fn gsub_plain_with_string(
     mut result: Vec<u8>,
     subject: &[u8],
@@ -753,6 +920,7 @@ fn gsub_plain_with_string(
     let mut pos = 0usize;
     let mut count = 0usize;
     let mut pieces = GsubPieces::default();
+    let mut template = Template::new(repl, 1);
     // safepoint: every iteration searches with `scan_subslice`, which polls
     // once per candidate, and a match advances past a non-empty needle.
     while pos < subject.len() {
@@ -775,18 +943,14 @@ fn gsub_plain_with_string(
         if start > pos && pieces.joined() {
             admit(fuel, weights.join)?;
         }
-        apply_string_replacement(
+        template.apply(
             &mut result,
-            repl,
             subject,
-            1,
             |_| LuaCapture::Bytes { start, end },
             fuel,
             weights,
+            pieces.joined(),
         )?;
-        if pieces.joined() {
-            admit(fuel, weights.join)?;
-        }
         pos = end;
         count += 1;
     }
@@ -797,12 +961,13 @@ fn gsub_plain_with_string(
     })
 }
 
-/// A Lua pattern, with the empty-match rule and pending-copy cursor of
-/// `gsub_lua_pattern`; captures are read off the matcher as the
-/// replacement names them.
+/// A Lua pattern: one `Scanner` for the whole call (its empty-match rule
+/// and anchoring are `gsub_lua_pattern`'s too), with its pending-copy
+/// cursor; captures are read off the scanner in place as the replacement
+/// names them.
 fn gsub_lua_with_string(
     mut result: Vec<u8>,
-    matcher: &mut LuaPattern,
+    program: &CompiledPattern,
     subject: &[u8],
     repl: &[u8],
     fuel: &mut Fuel,
@@ -814,59 +979,55 @@ fn gsub_lua_with_string(
         max_replacements,
     } = terms;
     let s_len = subject.len();
-    let mut pos = 0usize;
     let mut copied = 0usize;
     let mut count = 0usize;
     let mut pieces = GsubPieces::default();
-    let anchored = matcher.is_anchored();
-    let mut lastmatch = None;
+    let mut scanner = Scanner::new(
+        subject,
+        program,
+        Cursor::at(0, None),
+        fuel,
+        weights.step,
+        interrupt,
+    );
+    let mut template = Template::new(repl, scanner.num_matches());
     // safepoint: every iteration runs the matcher, whose first step polls
     // (`MatchState::charge`).
     loop {
         if max_replacements.is_some_and(|max| count >= max) {
             break;
         }
-        if !matcher
-            .matches_bytes_from(subject, pos, fuel, weights.step, interrupt)
-            .map_err(GsubStop::Match)?
-        {
+        // A rejected empty match leaves its skipped byte pending behind
+        // `copied`, but the size cap is checked as if it were appended, so
+        // a refusal still comes before the next matcher run.
+        let len = result.len();
+        let found = scanner.next(|pos| {
+            crate::limits::checked_string_growth(len, pos + 1 - copied)
+                .map(drop)
+                .map_err(GsubStop::from)
+        })?;
+        let Some(range) = found else {
             break;
-        }
-        let range = matcher.range();
-        if range.start == range.end && lastmatch == Some(range.end) {
-            if pos == s_len {
-                break;
-            }
-            crate::limits::checked_string_growth(result.len(), pos + 1 - copied)?;
-            pos += 1;
-            continue;
-        }
+        };
         if count == 0 {
             result.reserve(s_len);
         }
         append_bytes(&mut result, &subject[copied..range.start])?;
-        if range.start > copied && pieces.joined() {
+        let run_joined = range.start > copied && pieces.joined();
+        let (fuel, captures) = scanner.split();
+        if run_joined {
             admit(fuel, weights.join)?;
         }
-        apply_string_replacement(
+        template.apply(
             &mut result,
-            repl,
             subject,
-            matcher.num_matches(),
-            |i| matcher.capture(i),
+            |i| captures.capture(i),
             fuel,
             weights,
+            pieces.joined(),
         )?;
-        if pieces.joined() {
-            admit(fuel, weights.join)?;
-        }
         count += 1;
-        pos = range.end;
         copied = range.end;
-        lastmatch = Some(range.end);
-        if anchored {
-            break;
-        }
     }
     Ok(GsubScan {
         result,
@@ -1058,21 +1219,13 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 state.push_nil()?;
                 return Ok(1);
             }
-            let mut matcher = pattern_matcher(state, &pattern)?;
-            let matched = state
-                .with_string_arg(
-                    &subject,
-                    Charge::MatchStep,
-                    |subject, fuel, step, interrupt| {
-                        matcher.matches_bytes_from(subject, init, fuel, step, interrupt)
-                    },
-                )?
+            let matched = search_once(state, &pattern, &subject, init)?
                 .map_err(|err| match_error(state, StringPatternFunction::Find, err))?;
             // Captures are copied out of the subject, so a string subject
             // stays in slot 1 below the results until they are pushed.
             state.set_top(subject_floor(&subject))?;
             match matched {
-                true => {
+                Some(matcher) => {
                     let range = matcher.range();
                     state.push_number((range.start + 1) as f64)?;
                     state.push_number(range.end as f64)?;
@@ -1100,7 +1253,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                         .expect("Lua pattern captures fit the callback result count");
                     Ok(2 + capture_returns)
                 }
-                false => {
+                None => {
                     state.push_nil()?;
                     Ok(1)
                 }
@@ -1175,14 +1328,10 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             state.push_nil()?;
             return Ok(1);
         }
-        let mut matcher = pattern_matcher(state, &pattern)?;
-        let matched = state
-            .with_string_arg(&s, Charge::MatchStep, |subject, fuel, step, interrupt| {
-                matcher.matches_bytes_from(subject, init, fuel, step, interrupt)
-            })?
+        let matched = search_once(state, &pattern, &s, init)?
             .map_err(|err| match_error(state, StringPatternFunction::Match, err))?;
         state.set_top(subject_floor(&s))?;
-        if matched {
+        if let Some(matcher) = matched {
             push_captures(state, &s, &matcher, StringPatternFunction::Match)
         } else {
             state.push_nil()?;
@@ -1455,21 +1604,15 @@ fn gsub_lua_pattern(
     // Sized at the first match: a call with no match returns the subject.
     let mut result = state.take_result_buffer();
     let mut captures = Vec::new();
-    let mut pos = 0usize;
     // The subject before `copied` is in `result`; the bytes from `copied` to
-    // `pos` are pending, appended at the next match or at the end.
+    // the cursor are pending, appended at the next match or at the end.
     let mut copied = 0usize;
     let mut count = 0usize;
     let mut pieces = GsubPieces::default();
-    let anchored = program.is_anchored();
-    // Lua 5.4 empty-match semantics (`lastmatch`): a match is rejected
-    // when it is empty and ends where the previous accepted match ended,
-    // and the scan then copies one byte and moves on. So
-    // `("abc"):gsub("%a*", "-")` is `"-", 1`, not 5.2's `"--", 2`. A
-    // rejected match always starts at `pos` (any match found further on
-    // ends past the previous one), so the search-based matcher only has to
-    // check the match it found.
-    let mut lastmatch = None;
+    // The scan's position between searches: the scanner itself lives only
+    // inside each `search_captures`, which applies Lua 5.4's empty-match
+    // rule and the anchoring (`Scanner::next`).
+    let mut cursor = Cursor::at(0, None);
 
     // safepoint: every iteration runs the matcher, whose first step polls
     // (`MatchState::charge`).
@@ -1478,25 +1621,30 @@ fn gsub_lua_pattern(
             break;
         }
 
+        // A rejected empty match leaves its skipped byte pending behind
+        // `copied`, but the size cap is checked as if it were appended, so
+        // a refusal still comes before the next matcher run.
+        let len = result.len();
         let found = state
             .with_string_arg(s, Charge::MatchStep, |subject, fuel, step, interrupt| {
-                program.search_captures(subject, pos, fuel, step, interrupt, &mut captures)
+                program.search_captures(
+                    subject,
+                    &mut cursor,
+                    fuel,
+                    step,
+                    interrupt,
+                    |pos| {
+                        crate::limits::checked_string_growth(len, pos + 1 - copied)
+                            .map(drop)
+                            .map_err(GsubStop::from)
+                    },
+                    &mut captures,
+                )
             })?
-            .map_err(|err| match_error(state, StringPatternFunction::Gsub, err))?;
+            .map_err(|stop| gsub_stop_error(state, stop))?;
         let Some(range) = found else {
             break;
         };
-        if range.start == range.end && lastmatch == Some(range.end) {
-            if pos == s_len {
-                break;
-            }
-            // The skipped byte stays pending, but the size cap is checked
-            // here as if it were appended, so a refusal still comes before
-            // the next matcher run.
-            crate::limits::checked_string_growth(result.len(), pos + 1 - copied)?;
-            pos += 1;
-            continue;
-        }
         if count == 0 {
             result.reserve(s_len);
         }
@@ -1515,12 +1663,7 @@ fn gsub_lua_pattern(
         )?;
         charge_gsub_piece(state, &mut pieces)?;
         count += 1;
-        pos = range.end;
         copied = range.end;
-        lastmatch = Some(range.end);
-        if anchored {
-            break;
-        }
     }
 
     finish_gsub(state, s, result, copied, count)
@@ -1547,13 +1690,46 @@ fn pattern_program(state: &mut State, pattern: &StringArg) -> Result<SharedPatte
     }
 }
 
-/// The matcher for argument 2 of `find`, `match` or a string-replacement
-/// `gsub`, from the same sources as `pattern_program`.
-fn pattern_matcher(state: &mut State, pattern: &StringArg) -> Result<LuaPattern> {
+/// The program for argument 2 of `find`, `match` or a string-replacement
+/// `gsub`, from the same sources as `pattern_program`, lent for one scan
+/// that runs no Lua (`State::with_lent_pattern`).
+fn lend_pattern(state: &mut State, pattern: &StringArg) -> Result<LentPattern> {
     match pattern {
-        StringArg::Slot(idx) => state.cached_pattern_matcher(*idx),
-        StringArg::Rendered(bytes) => Ok(LuaPattern::new(bytes)),
+        StringArg::Slot(idx) => state.lend_cached_pattern(*idx),
+        StringArg::Rendered(bytes) => Ok(LentPattern::Owned(SharedPattern::compile(
+            bytes,
+            AnchorMode::Honour,
+        ))),
     }
+}
+
+/// One search of `subject` from `init` with a lent program: the accepted
+/// match, copied out of the scan so its captures outlive the borrow.
+fn search_once(
+    state: &mut State,
+    pattern: &StringArg,
+    subject: &StringArg,
+    init: usize,
+) -> Result<std::result::Result<Option<Matched>, MatchError>> {
+    let lent = lend_pattern(state, pattern)?;
+    state.with_lent_pattern(
+        &lent,
+        [subject],
+        Charge::MatchStep,
+        |[subject], program, fuel, step, interrupt| {
+            let mut scanner = Scanner::new(
+                subject,
+                program,
+                Cursor::at(init, None),
+                fuel,
+                step,
+                interrupt,
+            );
+            Ok(scanner
+                .next(|_| Ok::<(), MatchError>(()))?
+                .map(|_| scanner.matched()))
+        },
+    )
 }
 
 pub(crate) fn open_string(state: &mut State) -> Result<()> {
@@ -1632,36 +1808,30 @@ pub(super) fn gmatch_step(state: &mut State) -> Result<u8> {
     state.push_string_ptr(subject)?;
     state.push_string_ptr(pattern)?;
 
-    let (matched, matcher) =
-        state.with_gmatch_program(iterator, 2, |subject, matcher, fuel, step, interrupt| {
-            // Lua 5.4 semantics: an empty match ending where the previous accepted
-            // match ended is rejected and the scan resumes one byte later, so
-            // `gmatch("abc", "%a*")` yields only "abc", not 5.2's "abc" then "".
-            // Only a match starting at `pos` can be rejected, so this retries at
-            // most once.
-            let mut search = pos;
-            // bounded: at most two matcher runs (one retry), each of which
-            // polls per step.
-            loop {
-                match matcher.matches_bytes_from(subject, search, fuel, step, interrupt) {
-                    Ok(true) => {
-                        let found = matcher.range();
-                        if found.start == found.end && lastmatch == Some(found.end) {
-                            if search == subject.len() {
-                                break Ok(false);
-                            }
-                            search += 1;
-                            continue;
-                        }
-                        break Ok(true);
-                    }
-                    other => break other,
-                }
-            }
+    // Lua 5.4 semantics: an empty match ending where the previous accepted
+    // match ended is rejected and the scan resumes one byte later, so
+    // `gmatch("abc", "%a*")` yields only "abc", not 5.2's "abc" then ""
+    // (`Scanner::next`). The scanner's advanced cursor is not kept: the
+    // record is committed below, after every result is staged.
+    let matched =
+        state.with_gmatch_program(iterator, 2, |subject, program, fuel, step, interrupt| {
+            let mut scanner = Scanner::new(
+                subject,
+                program,
+                Cursor::at(pos, lastmatch),
+                fuel,
+                step,
+                interrupt,
+            );
+            Ok::<_, MatchError>(
+                scanner
+                    .next(|_| Ok::<(), MatchError>(()))?
+                    .map(|_| scanner.matched()),
+            )
         })?;
     let matched = matched.map_err(|err| match_error(state, StringPatternFunction::Gmatch, err))?;
-    if matched {
-        // Captures are read off the matcher in place: the returned ones are
+    if let Some(matcher) = matched {
+        // Captures are read off the copied match: the returned ones are
         // 1.. when the pattern has captures, else the whole match.
         let range = matcher.range();
         let n = matcher.num_matches();
@@ -1726,6 +1896,81 @@ fn push_gmatch_capture(state: &mut State, capture: LuaCapture) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One application of `repl` against fixed captures at `budget`: the
+    /// output, the balance after it and how it stopped. `warm` applies it
+    /// once first on an unmetered balance, so the measured application runs
+    /// the compiled plan; otherwise it interprets.
+    fn template_record(repl: &[u8], budget: Option<i64>, warm: bool) -> String {
+        let subject = b"key=value";
+        let captures = [
+            LuaCapture::Bytes { start: 0, end: 9 },
+            LuaCapture::Bytes { start: 0, end: 3 },
+            LuaCapture::Position(4),
+            LuaCapture::Bytes { start: 4, end: 9 },
+        ];
+        let weights = GsubWeights {
+            step: 1,
+            join: 2,
+            render: 3,
+        };
+        let mut template = Template::new(repl, captures.len());
+        if warm {
+            let mut out = Vec::new();
+            let mut fuel = Fuel::count_only();
+            if template
+                .apply(&mut out, subject, |i| captures[i], &mut fuel, weights, true)
+                .is_err()
+            {
+                return "unapplied".to_owned();
+            }
+        }
+        let mut out = b"<".to_vec();
+        let mut fuel = budget.map_or_else(Fuel::count_only, Fuel::finite);
+        let stop =
+            match template.apply(&mut out, subject, |i| captures[i], &mut fuel, weights, true) {
+                Ok(()) => "ok".to_owned(),
+                Err(GsubStop::Match(error)) => format!("{error:?}"),
+                Err(GsubStop::InvalidCapture(index)) => format!("capture {index}"),
+                Err(GsubStop::InvalidEscape) => "escape".to_owned(),
+                Err(GsubStop::Unfinished) => "unfinished".to_owned(),
+                Err(GsubStop::Error(error)) => format!("{:?}", error.kind()),
+            };
+        format!("{} {} {stop}", String::from_utf8_lossy(&out), fuel.used())
+    }
+
+    /// A compiled replacement plan writes, charges and stops at every
+    /// budget exactly as reading the replacement's bytes does.
+    #[test]
+    fn template_plan_matches_interpretation_at_every_budget() {
+        let templates: [&[u8]; 9] = [
+            b"%2:%1",
+            b"<%0>",
+            b"%%a%%%%b%3c",
+            b"",
+            b"plain",
+            b"%2%2%2",
+            b"%1-%2-%3-%%",
+            b"x%3%%",
+            b"%%",
+        ];
+        for repl in templates {
+            let cold = template_record(repl, None, false);
+            assert_eq!(template_record(repl, None, true), cold, "{repl:?}");
+            let total: i64 = cold
+                .rsplit(' ')
+                .nth(1)
+                .map(|used| used.parse::<i64>().expect("the record carries the balance"))
+                .expect("the record carries the balance");
+            for budget in 0..=total {
+                assert_eq!(
+                    template_record(repl, Some(budget), true),
+                    template_record(repl, Some(budget), false),
+                    "{repl:?} at budget {budget}"
+                );
+            }
+        }
+    }
 
     /// The byte-at-a-time nested scan `find_subslice` replaced. The skip-scan
     /// claims charge-for-charge equivalence with this loop, budget-exhaustion

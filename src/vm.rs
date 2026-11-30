@@ -72,7 +72,7 @@ use super::error::StackFrame;
 use super::error::TypeError;
 use super::host::{DefaultCallbacks, HostCallbacks};
 use super::instr::{ArgCount, Builtin, RetCount};
-use super::patterns::{AnchorMode, HeldPattern, LuaPattern, SharedPattern};
+use super::patterns::{AnchorMode, CompiledPattern, HeldPattern, SharedPattern};
 
 use anchor::Registry;
 use global_env::{EnvRole, GlobalEnv, SuspendedEnv};
@@ -98,6 +98,16 @@ use caches::RuntimeCaches;
 const STDLIB_NON_BUILTIN_GLOBALS: usize = crate::lua_std::STDLIB_NON_BUILTIN_GLOBALS;
 const STDLIB_HEAP_TABLES: usize = crate::lua_std::STDLIB_HEAP_TABLES;
 const STDLIB_INTERNED_TABLE_KEYS: usize = crate::lua_std::STDLIB_INTERNED_TABLE_KEYS;
+
+/// Where a lent compiled program sits (`State::lend_cached_pattern`): a
+/// pattern-cache entry, borrowed by index inside the one split borrow of the
+/// scan that uses it (nothing touches the FIFO in between), or an owned
+/// handle for a program outside the FIFO (held by another owner, a bypass,
+/// or a rendered number compiled fresh).
+pub(crate) enum LentPattern {
+    Cached(usize),
+    Owned(SharedPattern),
+}
 
 struct PatternCacheEntry {
     pattern: SharedPattern,
@@ -893,17 +903,27 @@ impl State {
     /// The compiled program of interned pattern `ptr` under `mode`, from
     /// cache (see `cached_pattern_at`).
     fn cached_pattern(&mut self, ptr: StringPtr, mode: AnchorMode) -> SharedPattern {
+        match self.lend_pattern(ptr, mode) {
+            LentPattern::Cached(index) => self.patterns[index].pattern.clone(),
+            LentPattern::Owned(program) => program,
+        }
+    }
+
+    /// The compiled program of interned pattern `ptr` under `mode`, where it
+    /// sits: a cache entry's index, or an owned handle for a program held
+    /// outside the FIFO (or bypassing it). A cache hit takes no reference.
+    fn lend_pattern(&mut self, ptr: StringPtr, mode: AnchorMode) -> LentPattern {
         let bytes = self.heap.get_string(ptr);
         let key = (ptr, mode.effective(bytes));
-        if let Some(entry) = self.patterns.get(&key) {
-            return entry.pattern.clone();
+        if let Some(index) = self.patterns.get_index_of(&key) {
+            return LentPattern::Cached(index);
         }
         // A program another owner still holds is shared as it is, without
         // re-entering the FIFO: promoting it could evict the working set to
         // keep a second reference to a program that already has an owner.
         if let Some(held) = self.held_patterns.get(&key) {
             if let Some(program) = held.upgrade() {
-                return program;
+                return LentPattern::Owned(program);
             }
             self.held_patterns.swap_remove(&key);
         }
@@ -920,7 +940,7 @@ impl State {
         // guards a retuned constant.
         if PATTERN_CACHE_ENTRIES == 0 || pattern_len > PATTERN_CACHE_BYTES {
             self.held_patterns.insert(key, compiled.downgrade());
-            return compiled;
+            return LentPattern::Owned(compiled);
         }
         while self.patterns.len() >= PATTERN_CACHE_ENTRIES
             || self.pattern_bytes.saturating_add(pattern_len) > PATTERN_CACHE_BYTES
@@ -936,24 +956,26 @@ impl State {
             }
         }
         self.pattern_bytes = self.pattern_bytes.saturating_add(pattern_len);
-        self.patterns.insert(
+        let (index, _) = self.patterns.insert_full(
             key,
             PatternCacheEntry {
-                pattern: compiled.clone(),
+                pattern: compiled,
                 byte_len: pattern_len,
             },
         );
-        compiled
+        LentPattern::Cached(index)
     }
 
-    /// A matcher for the string pattern at 1-based stack index `idx`, from
-    /// cache, with a leading `^` anchoring the match.
-    ///
-    /// The matcher owns a reference to its program, so the caller may run Lua
-    /// (and so allocate, collect or evict) while holding it.
-    pub(crate) fn cached_pattern_matcher(&mut self, idx: isize) -> Result<LuaPattern> {
+    /// The program for the string pattern at 1-based stack index `idx`,
+    /// from cache, with a leading `^` anchoring the match, lent for one scan
+    /// that never runs Lua (`State::with_lent_pattern`): the lookup takes no
+    /// reference on a cache hit.
+    pub(crate) fn lend_cached_pattern(&mut self, idx: isize) -> Result<LentPattern> {
         let idx = self.expect_string_at(idx)?;
-        Ok(self.cached_pattern_at(idx, AnchorMode::Honour).matcher())
+        let ptr = self.stack[idx]
+            .as_string_ptr()
+            .expect("expect_string_at validated the value's string type");
+        Ok(self.lend_pattern(ptr, AnchorMode::Honour))
     }
 
     /// The compiled program for the string pattern at 1-based stack index
@@ -1016,31 +1038,38 @@ impl State {
     }
 
     /// Run a gmatch search of the subject at 1-based stack index
-    /// `subject_idx` with gmatch iterator `iterator`'s held program.
+    /// `subject_idx` with gmatch iterator `iterator`'s held program,
+    /// borrowed in place.
     pub(crate) fn with_gmatch_program<T>(
         &mut self,
         iterator: GmatchPtr,
         subject_idx: isize,
         operation: impl FnOnce(
             &[u8],
-            &mut LuaPattern,
+            &CompiledPattern,
             &mut Fuel,
             u64,
             &std::sync::atomic::AtomicBool,
         ) -> T,
-    ) -> Result<(T, LuaPattern)> {
-        let mut matcher = self
-            .heap
-            .gmatch_matcher(iterator)
+    ) -> Result<T> {
+        let slot = self.expect_string_at(subject_idx)?;
+        let State {
+            stack, heap, cost, ..
+        } = self;
+        let subject = stack[slot]
+            .as_string(heap)
+            .expect("expect_string_at validated the slot's string type");
+        let program = heap
+            .gmatch_held_program(iterator)
             .expect("a general gmatch iterator holds its program");
-        let result = self.with_string_arg(
-            &StringArg::Slot(subject_idx),
-            Charge::MatchStep,
-            |subject, fuel, step, interrupt| {
-                operation(subject, &mut matcher, fuel, step, interrupt)
-            },
-        )?;
-        Ok((result, matcher))
+        let step = cost.weight(Charge::MatchStep);
+        Ok(operation(
+            subject,
+            program,
+            &mut cost.fuel,
+            step,
+            heap.interrupt().flag(),
+        ))
     }
 
     /// The pushable string value of a gmatch record's string.

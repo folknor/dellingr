@@ -42,59 +42,45 @@ pub(crate) enum LuaCapture {
     Unfinished,
 }
 
-#[derive(Copy, Clone)]
-enum CapLen {
-    Len(usize),
-    Unfinished,
-    Position,
-}
+/// A capture's length word for a `(` not yet closed on the current path.
+const LEN_UNFINISHED: u32 = u32::MAX;
+/// A capture's length word for a position capture `()`.
+const LEN_POSITION: u32 = u32::MAX - 1;
+// Offsets and lengths are at most the string-size cap, so they fit a `u32`
+// below both sentinels.
+const _: () = assert!(crate::limits::MAX_STRING_BYTES < LEN_POSITION as usize);
 
+/// One capture slot, two `u32`s: its start offset and its length, or one of
+/// the sentinels `LEN_UNFINISHED` and `LEN_POSITION`. Eight bytes rather than
+/// a `usize` pair and an enum keeps the slot array a search initialises at
+/// 256 bytes.
 #[derive(Copy, Clone)]
-pub(super) struct Capture {
-    init: usize,
-    len: CapLen,
+struct Capture {
+    init: u32,
+    len: u32,
 }
 
 impl Capture {
+    const EMPTY: Capture = Capture { init: 0, len: 0 };
+
     /// The capture as its consumers read it.
-    pub(super) fn to_lua(self) -> LuaCapture {
+    fn to_lua(self) -> LuaCapture {
+        let start = self.init as usize;
         match self.len {
-            CapLen::Len(length) => LuaCapture::Bytes {
-                start: self.init,
-                end: self.init + length,
+            LEN_UNFINISHED => LuaCapture::Unfinished,
+            LEN_POSITION => LuaCapture::Position(start),
+            length => LuaCapture::Bytes {
+                start,
+                end: start + length as usize,
             },
-            CapLen::Position => LuaCapture::Position(self.init),
-            CapLen::Unfinished => LuaCapture::Unfinished,
         }
     }
 }
 
-/// The captures a successful search publishes: its program's slots, copied
-/// out of the search's own `MatchState` when it succeeds. Slots past the
-/// program's capture count keep their initial value and are never exposed.
-pub(super) struct CaptureSlots([Capture; LUA_MAXCAPTURES]);
-
-impl CaptureSlots {
-    pub(super) fn new() -> Self {
-        Self(
-            [Capture {
-                init: 0,
-                len: CapLen::Len(0),
-            }; LUA_MAXCAPTURES],
-        )
-    }
-
-    /// Capture `index` (zero-based, not counting the whole match) as the
-    /// latest successful search left it. Meaningful only for an index below
-    /// that search's program's capture count; the caller enforces it.
-    pub(super) fn get(&self, index: usize) -> LuaCapture {
-        self.0[index].to_lua()
-    }
-
-    /// Store a successful search's captures.
-    pub(super) fn publish(&mut self, captures: &[Capture]) {
-        self.0[..captures.len()].copy_from_slice(captures);
-    }
+/// An offset into a subject, which the string-size cap keeps below the
+/// sentinels.
+fn offset32(offset: usize) -> u32 {
+    u32::try_from(offset).expect("subject offsets fit u32 under the string-size cap")
 }
 
 #[derive(Copy, Clone)]
@@ -327,7 +313,7 @@ impl StartSkip {
     }
 }
 
-pub(super) struct CompiledPattern {
+pub(crate) struct CompiledPattern {
     items: Vec<Item>,
     classes: Vec<ByteClass>,
     anchored: bool,
@@ -340,12 +326,6 @@ impl CompiledPattern {
     /// Whether a match may start only at the initial position.
     pub(super) fn is_anchored(&self) -> bool {
         self.anchored
-    }
-
-    /// How many captures a successful match reports, not counting the whole
-    /// match.
-    pub(super) fn capture_count(&self) -> usize {
-        self.captures
     }
 }
 
@@ -631,8 +611,9 @@ struct MatchState<'data, 'fuel> {
     /// The host's interrupt request, polled every step: backtracking can
     /// repeat bounded passes over the subject without bound.
     interrupt: &'data AtomicBool,
-    /// The search's working slots, initialised once per search and shared by
-    /// every start position it tries, never cleared between them.
+    /// The working slots, initialised once per `Scanner` and shared by every
+    /// search it runs and every start position each search tries, never
+    /// cleared between them.
     ///
     /// None needs clearing: every slot a path reads, it wrote earlier on the
     /// same path. Pattern items are strictly linear, so a successful path
@@ -645,14 +626,17 @@ struct MatchState<'data, 'fuel> {
     /// wrote, which are still that path's own; any slot an abandoned suffix
     /// changed is overwritten before a later path reads it, because reaching
     /// a read of it means executing its capture items again. A new start
-    /// position retains no prefix, so every slot it reads it writes itself.
-    /// That is also why a failed `CaptureEnd` does not restore its slot.
+    /// position (of this search or a later one) retains no prefix, so every
+    /// slot it reads it writes itself. That is also why a failed
+    /// `CaptureEnd` does not restore its slot. Only an accepted match's
+    /// slots are ever read by a consumer; a miss, an error or a rejected
+    /// empty match leaves them stale.
     ///
-    /// The slots live here, inline, rather than behind a borrow of the
-    /// matcher's `CaptureSlots`: the second pointer live across `match_at`'s
-    /// native recursion grew its frame and measured slower than copying the
-    /// program's slots out once on success (reference/performance.md,
-    /// "Matcher capture state per search").
+    /// The slots live here, inline, rather than behind a borrow of a
+    /// caller-owned array: a second pointer live across `match_at`'s native
+    /// recursion grew its frame and measured slower (reference/performance.md,
+    /// "Matcher capture state per search"). Consumers read them in place
+    /// through `Scanner`, or copy them out once (`Matched`).
     captures: [Capture; LUA_MAXCAPTURES],
 }
 
@@ -719,6 +703,19 @@ impl MatchState<'_, '_> {
             .iter()
             .position(|&byte| !class.contains(byte))
             .unwrap_or(window.len())
+    }
+
+    /// Whether the item after `item` is another `Repeat::One` atom, so a run
+    /// starting at `item` is longer than one.
+    #[inline(always)]
+    fn continues_one_run(&self, item: usize) -> bool {
+        matches!(
+            self.pattern.items.get(item + 1),
+            Some(Item::Atom {
+                repeat: Repeat::One,
+                ..
+            })
+        )
     }
 
     /// A run of `Repeat::One` atoms starting at `item`, which is one, with
@@ -913,12 +910,26 @@ impl MatchState<'_, '_> {
     /// above. An explicit continuation stack replacing this recursion was
     /// considered and not taken: it removes no per-byte work, and the native
     /// depth it would retire is already bounded by `MAXCCALLS` and measured
-    /// (docs/limits.md, "Native stack").
+    /// (docs/limits.md, "Native stack"). A compiled block plan billing each
+    /// straight-line run of items by outcome was also considered and not
+    /// taken: the long runs are already batched kernels, and each block
+    /// would still need an exact per-event path for a budget edge, a depth
+    /// error, a deferred `Item::Fail` and an interrupt landing mid-block, so
+    /// two executors kept equivalent for a gain bounded by the per-item
+    /// dispatch. Its one cheap part, capture items without native frames,
+    /// is taken below.
+    ///
+    /// A capture item is a mandatory transition, not a choice: reference
+    /// recurses for it and returns the recursion's result unchanged, so it
+    /// takes a depth level here too, but in this loop (the local `depth`
+    /// grows and is checked before the next item's step, as entry checks
+    /// it), with no native frame. The result is the tail recursion's, so
+    /// nothing differs but the native stack.
     fn match_at(
         &mut self,
         mut pos: usize,
         mut item: usize,
-        depth: usize,
+        mut depth: usize,
     ) -> MatchResult<Option<usize>> {
         if depth >= MAXCCALLS {
             return Err(PatternError::MatchDepthExceeded.into());
@@ -932,29 +943,41 @@ impl MatchState<'_, '_> {
             match current {
                 Item::CaptureStart { slot } => {
                     self.captures[usize::from(slot)] = Capture {
-                        init: pos,
-                        len: CapLen::Unfinished,
+                        init: offset32(pos),
+                        len: LEN_UNFINISHED,
                     };
-                    return self.recurse(pos, item + 1, depth);
+                    item += 1;
+                    depth += 1;
+                    if depth >= MAXCCALLS {
+                        return Err(PatternError::MatchDepthExceeded.into());
+                    }
                 }
                 Item::CaptureEnd { slot } => {
                     let slot = usize::from(slot);
-                    self.captures[slot].len = CapLen::Len(pos - self.captures[slot].init);
+                    self.captures[slot].len = offset32(pos) - self.captures[slot].init;
                     // No restore on failure: a later read of this slot
                     // re-executes this item or its `CaptureStart` first
                     // (`MatchState::captures`).
-                    return self.recurse(pos, item + 1, depth);
+                    item += 1;
+                    depth += 1;
+                    if depth >= MAXCCALLS {
+                        return Err(PatternError::MatchDepthExceeded.into());
+                    }
                 }
                 Item::PositionCapture { slot } => {
                     self.captures[usize::from(slot)] = Capture {
-                        init: pos,
-                        len: CapLen::Position,
+                        init: offset32(pos),
+                        len: LEN_POSITION,
                     };
                     // Reference routes `()` through `start_capture`, which
                     // recurses, so a position capture costs a depth level just
-                    // like `(`. Continuing in this loop instead would let
-                    // patterns that reference rejects match here.
-                    return self.recurse(pos, item + 1, depth);
+                    // like `(`. Not taking one would let patterns that
+                    // reference rejects match here.
+                    item += 1;
+                    depth += 1;
+                    if depth >= MAXCCALLS {
+                        return Err(PatternError::MatchDepthExceeded.into());
+                    }
                 }
                 Item::Balance { open, close } => match self.match_balance(pos, open, close)? {
                     Some(next) => {
@@ -980,24 +1003,25 @@ impl MatchState<'_, '_> {
                 Item::Backref { slot } => {
                     let capture = self.captures[usize::from(slot)];
                     let len = match capture.len {
-                        CapLen::Len(length) => length,
-                        CapLen::Position => return Ok(None),
+                        LEN_POSITION => return Ok(None),
                         // The compiler already turns a backreference to a
                         // capture still open at that point into an
                         // `Item::Fail`, so this arm is a guard. Reference
                         // `check_capture` raises "invalid capture index %N"
                         // here, not "unfinished capture".
-                        CapLen::Unfinished => {
+                        LEN_UNFINISHED => {
                             return Err(PatternError::InvalidCaptureIndex(slot as i8).into());
                         }
+                        length => length as usize,
                     };
+                    let capture_init = capture.init as usize;
                     // Kernel: one step per in-range byte compared, the
                     // mismatching one included; running off the end is free.
                     let avail = len.min(self.subject.len() - pos);
                     let afford = avail.min(self.admissible());
                     if afford > 0 {
                         self.poll()?;
-                        let earlier = &self.subject[capture.init..capture.init + afford];
+                        let earlier = &self.subject[capture_init..capture_init + afford];
                         let here = &self.subject[pos..pos + afford];
                         if let Some(at) = earlier.iter().zip(here).position(|(a, b)| a != b) {
                             self.settle(at + 1)?;
@@ -1013,7 +1037,7 @@ impl MatchState<'_, '_> {
                             return Ok(None);
                         };
                         self.charge()?;
-                        if self.subject[capture.init + offset] != byte {
+                        if self.subject[capture_init + offset] != byte {
                             return Ok(None);
                         }
                     }
@@ -1023,6 +1047,17 @@ impl MatchState<'_, '_> {
                 Item::EndAnchor => return Ok((pos == self.subject.len()).then_some(pos)),
                 Item::Fail(error) => return Err(error.into()),
                 Item::Atom { class, repeat } => match repeat {
+                    // A lone atom (no `Repeat::One` atom follows) is one
+                    // scalar byte test: `one_run` would read the admissible
+                    // count, poll and settle a run of one for the same
+                    // event.
+                    Repeat::One if !self.continues_one_run(item) => {
+                        if !self.singlematch(pos, class)? {
+                            return Ok(None);
+                        }
+                        pos += 1;
+                        item += 1;
+                    }
                     Repeat::One => match self.one_run(pos, item, class)? {
                         Some(matched) => {
                             pos += matched;
@@ -1073,56 +1108,247 @@ pub(super) fn compile(pattern: &[u8], mode: AnchorMode) -> CompiledPattern {
     Compiler::new(pattern).compile(mode)
 }
 
-/// Search `subject` from `init`. Every success, the empty program's
-/// included, is formed by `publish`, which receives the whole match's range
-/// and the program's captures (one per capture item, in order, not counting
-/// the whole match) and returns what the search returns; on failure or
-/// error it is not called. Whatever a caller needs from a match therefore
-/// cannot be skipped by a success path.
-///
-/// One `MatchState` serves every start position: its slots need no reset
-/// between positions (`MatchState::captures`), and building the state
-/// charges nothing, so the cost and safepoints are those of `match_at` and
-/// of the start skip, which charges exactly the steps of the attempts it
-/// skips (`StartSkip`).
-pub(super) fn str_match<T>(
-    subject: &[u8],
-    pattern: &CompiledPattern,
-    init: usize,
-    publish: impl FnOnce(ops::Range<usize>, &[Capture]) -> T,
-    fuel: &mut Fuel,
-    step: u64,
-    interrupt: &AtomicBool,
-) -> MatchResult<Option<T>> {
-    // `""`, and `"^"` under `AnchorMode::Honour`, compile to no items and
-    // go through `match_at` like any program: it charges its one step and
-    // finds no item left. A match is never free (docs/budget.md, "Native
-    // charges": matching the empty pattern at a position is one step).
-    let mut state = MatchState {
-        subject,
-        pattern,
-        fuel,
-        step,
-        interrupt,
-        captures: CaptureSlots::new().0,
-    };
-    let mut pos = init;
-    // safepoint: every start position enters `match_at` (or the skip
-    // kernel), which polls.
-    loop {
-        if let Some(skip) = pattern.start_skip {
-            match state.skip_starts(pos, skip)? {
-                Some(next) => pos = next,
-                None => return Ok(None),
+impl MatchState<'_, '_> {
+    /// One search from `init`: the first start position from `init` on (only
+    /// `init` itself for an anchored program) where the program matches,
+    /// as the whole match's range, leaving its captures in the slots.
+    ///
+    /// Searching charges nothing beyond `match_at` and the start skip, which
+    /// charges exactly the steps of the attempts it skips (`StartSkip`).
+    fn search(&mut self, init: usize) -> MatchResult<Option<ops::Range<usize>>> {
+        // `""`, and `"^"` under `AnchorMode::Honour`, compile to no items
+        // and go through `match_at` like any program: it charges its one
+        // step and finds no item left. A match is never free
+        // (docs/budget.md, "Native charges": matching the empty pattern at a
+        // position is one step).
+        let pattern = self.pattern;
+        let mut pos = init;
+        // safepoint: every start position enters `match_at` (or the skip
+        // kernel), which polls.
+        loop {
+            if let Some(skip) = pattern.start_skip {
+                match self.skip_starts(pos, skip)? {
+                    Some(next) => pos = next,
+                    None => return Ok(None),
+                }
             }
+            if let Some(end) = self.match_at(pos, 0, 0)? {
+                return Ok(Some(pos..end));
+            }
+            if pattern.is_anchored() || pos == self.subject.len() {
+                return Ok(None);
+            }
+            pos += 1;
         }
-        if let Some(end) = state.match_at(pos, 0, 0)? {
-            return Ok(Some(publish(pos..end, &state.captures[..pattern.captures])));
+    }
+}
+
+/// Where a scan of one subject stands between its searches: the next search
+/// position, the end of the latest accepted match (Lua 5.4's `lastmatch`),
+/// and whether the scan is over. Plain data, so a caller that cannot keep a
+/// `Scanner` alive (a `gsub` whose replacement runs Lua, a `gmatch` iterator
+/// between calls) keeps this instead and resumes from it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Cursor {
+    pub(crate) pos: usize,
+    pub(crate) lastmatch: Option<usize>,
+    pub(crate) finished: bool,
+}
+
+impl Cursor {
+    /// A scan starting at `pos`, which `lastmatch` (an accepted match's end,
+    /// if one ended there) constrains.
+    pub(crate) fn at(pos: usize, lastmatch: Option<usize>) -> Cursor {
+        Cursor {
+            pos,
+            lastmatch,
+            finished: false,
         }
-        if pattern.is_anchored() || pos == subject.len() {
-            return Ok(None);
+    }
+}
+
+/// The successive accepted matches of one program over one subject, with
+/// one set of capture slots for the whole scan.
+///
+/// `next` owns the rules every multi-match caller (`gsub`, `gmatch`) shares:
+/// Lua 5.4's empty-match rule (an empty match ending where the previous
+/// accepted match ended is rejected, and the scan retries one byte later),
+/// the end of the scan at the subject's end, and an anchored program
+/// matching at most once. The slots are initialised once per scanner, not
+/// per search (`MatchState::captures` is why that is sound), and an accepted
+/// match's captures are read in place, valid until the next `next`.
+pub(crate) struct Scanner<'data, 'fuel> {
+    state: MatchState<'data, 'fuel>,
+    cursor: Cursor,
+    accepted: Option<ops::Range<usize>>,
+}
+
+impl<'data, 'fuel> Scanner<'data, 'fuel> {
+    /// A scanner of `subject` (always the complete subject, so `%f` keeps
+    /// its left context) resuming from `cursor`. Every matcher step, or
+    /// batch of steps scanned in one pass, polls `interrupt` and debits
+    /// `step` from `fuel`. Building it charges nothing.
+    pub(crate) fn new(
+        subject: &'data [u8],
+        pattern: &'data CompiledPattern,
+        cursor: Cursor,
+        fuel: &'fuel mut Fuel,
+        step: u64,
+        interrupt: &'data AtomicBool,
+    ) -> Self {
+        Scanner {
+            state: MatchState {
+                subject,
+                pattern,
+                fuel,
+                step,
+                interrupt,
+                captures: [Capture::EMPTY; LUA_MAXCAPTURES],
+            },
+            cursor,
+            accepted: None,
         }
-        pos += 1;
+    }
+
+    /// The next accepted match's range, or `None` once the scan is over (a
+    /// completed miss, a rejected empty match at the subject's end, or the
+    /// match an anchored program already made). A rejected empty match calls
+    /// `on_reject` with the position it rejected at before the scan moves
+    /// one byte on and searches again; its error ends the scan there. A
+    /// matcher error leaves the cursor where it was.
+    pub(crate) fn next<E: From<MatchError>>(
+        &mut self,
+        mut on_reject: impl FnMut(usize) -> result::Result<(), E>,
+    ) -> result::Result<Option<ops::Range<usize>>, E> {
+        self.accepted = None;
+        // safepoint: every iteration runs a search, whose first step polls,
+        // and a rejection moves one byte on or ends the scan.
+        loop {
+            if self.cursor.finished {
+                return Ok(None);
+            }
+            let Some(found) = self.state.search(self.cursor.pos)? else {
+                self.cursor.finished = true;
+                return Ok(None);
+            };
+            // A rejected match always starts at `pos`: any match found
+            // further on ends past the previous one.
+            if found.is_empty() && self.cursor.lastmatch == Some(found.end) {
+                if self.cursor.pos == self.state.subject.len() {
+                    self.cursor.finished = true;
+                    return Ok(None);
+                }
+                on_reject(self.cursor.pos)?;
+                self.cursor.pos += 1;
+                continue;
+            }
+            self.cursor.pos = found.end;
+            self.cursor.lastmatch = Some(found.end);
+            self.cursor.finished = self.state.pattern.is_anchored();
+            self.accepted = Some(found.clone());
+            return Ok(Some(found));
+        }
+    }
+
+    /// The scan's position, to resume it later.
+    pub(crate) fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// How many captures an accepted match reports, the whole match (0)
+    /// included.
+    pub(crate) fn num_matches(&self) -> usize {
+        self.state.pattern.captures + 1
+    }
+
+    /// Capture `i` of the accepted match `next` last returned, 0 being the
+    /// whole match.
+    pub(crate) fn capture(&self, i: usize) -> LuaCapture {
+        let whole = self
+            .accepted
+            .as_ref()
+            .expect("captures are read only after an accepted match");
+        capture_of(
+            whole,
+            &self.state.captures[..self.state.pattern.captures],
+            i,
+        )
+    }
+
+    /// The balance the scan charges, beside a read-only view of the
+    /// accepted match `next` last returned: a consumer that charges while it
+    /// reads the captures (a `gsub` template) takes both at once.
+    pub(crate) fn split(&mut self) -> (&mut Fuel, Accepted<'_>) {
+        let whole = self
+            .accepted
+            .as_ref()
+            .expect("captures are read only after an accepted match");
+        let slots = &self.state.captures[..self.state.pattern.captures];
+        (&mut *self.state.fuel, Accepted { whole, slots })
+    }
+
+    /// The accepted match `next` last returned, copied out so it outlives
+    /// the scanner's borrows.
+    pub(crate) fn matched(&self) -> Matched {
+        Matched {
+            whole: self
+                .accepted
+                .clone()
+                .expect("only an accepted match is copied out"),
+            n_captures: self.state.pattern.captures,
+            slots: self.state.captures,
+        }
+    }
+}
+
+/// The accepted match of a scanner, read in place (`Scanner::split`).
+#[derive(Copy, Clone)]
+pub(crate) struct Accepted<'a> {
+    whole: &'a ops::Range<usize>,
+    slots: &'a [Capture],
+}
+
+impl Accepted<'_> {
+    /// Capture `i`, 0 being the whole match.
+    pub(crate) fn capture(&self, i: usize) -> LuaCapture {
+        capture_of(self.whole, self.slots, i)
+    }
+}
+
+fn capture_of(whole: &ops::Range<usize>, slots: &[Capture], i: usize) -> LuaCapture {
+    match i {
+        0 => LuaCapture::Bytes {
+            start: whole.start,
+            end: whole.end,
+        },
+        _ => slots[i - 1].to_lua(),
+    }
+}
+
+/// An accepted match copied out of its scanner: the whole match and the
+/// slot array (a copy, never zeroed again; slots past the program's capture
+/// count are stale and never read).
+#[derive(Clone)]
+pub(crate) struct Matched {
+    whole: ops::Range<usize>,
+    n_captures: usize,
+    slots: [Capture; LUA_MAXCAPTURES],
+}
+
+impl Matched {
+    /// The whole match's range.
+    pub(crate) fn range(&self) -> ops::Range<usize> {
+        self.whole.clone()
+    }
+
+    /// How many captures the match reports, the whole match (0) included.
+    pub(crate) fn num_matches(&self) -> usize {
+        self.n_captures + 1
+    }
+
+    /// Capture `i`, 0 being the whole match.
+    pub(crate) fn capture(&self, i: usize) -> LuaCapture {
+        capture_of(&self.whole, &self.slots[..self.n_captures], i)
     }
 }
 

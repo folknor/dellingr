@@ -1617,7 +1617,7 @@ fn gmatch_string_checks_preserve_relative_indexes_in_nested_frames() {
             state.push_new_rust_fn(|state| {
                 assert_argument(
                     &state
-                        .cached_pattern_matcher(1)
+                        .lend_cached_pattern(1)
                         .err()
                         .expect("non-string pattern fails"),
                     1,

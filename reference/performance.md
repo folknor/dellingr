@@ -413,6 +413,54 @@ index-key scenarios and shrank 16 on `host_invoke`, everything else equal
 the dev frame grew 96 to 256 bytes a level, from the iterator's dispatch
 arms in `begin_call` and `instr_tfor_call`.
 
+## One scanner per scan, compiled `gsub` templates, 2026-11-30
+
+Every search built a `MatchState` and zeroed its 32 capture slots of 24 bytes
+(768), and a success copied them into a `LuaPattern` (itself built with a
+second zeroed array) whose reads asserted; `find` and `match` took two `Arc`
+references per call and `gmatch` moved a `LuaPattern` out of every step. A
+string-replacement `gsub` re-read its template per match. Now:
+
+- `luapat::Scanner` holds one `MatchState` for a whole scan, its slots zeroed
+  once (the `MatchState::captures` invariant covers reuse across searches);
+  `next` owns Lua 5.4's empty-match rule and anchoring for every multi-match
+  caller. A capture slot is two `u32`s (256 bytes for the array). The
+  string-replacement `gsub` reads captures off the scanner in place; `find`,
+  `match` and `gmatch` copy one `Matched` out of the borrow; the callback
+  `gsub` keeps only a `Cursor` across its replacement.
+- `find`, `match` and the string-replacement `gsub` borrow a cached program
+  by its index inside their one split borrow (`State::with_lent_pattern`),
+  and `gmatch` borrows its iterator's program: no `Arc` traffic on a hit.
+- Capture items take their depth level in `match_at`'s loop instead of a
+  native tail recursion, and a lone `Repeat::One` atom is a scalar byte test
+  rather than a run of one through `one_run`.
+- A `gsub` template is interpreted on its first application and compiled on
+  its second (`Template`): literal runs keep one size check each, and the
+  template joins and the replacement's own join are one `Fuel::charge_run`.
+
+Costs, refusal points and errors are unchanged (the kernel fingerprint and
+the corpus costs hold; new sweeps compare one scanner against fresh searches
+and the compiled template against interpretation at every budget).
+
+Matched interleaved `--commit` pairs, the measured variant bb4ff56 against
+ce82ae6, three rounds, on bygg (ms, `wall`):
+
+| workload | meter | before | after |
+|---|---|---|---|
+| `gsub_replace` | count | 409, 453, 409 | 337, 334, 334 |
+| `patterns` | count | 732, 729, 718 | 628, 617, 622 |
+| `gmatch_bytes` | count | 4600, 4400, 4500 | 3600, 3600, 3500 |
+| `failed_scan` | count | 912, 857, 857 | 765, 783, 767 |
+| `gsub_replace` | finite | 431, 461, 465 | 361, 360, 364 |
+| `patterns` | finite | 756, 757, 748 | 640, 641, 650 |
+
+`native_bytes_per_level`: dev `gsub_pattern_*` rows 64 bytes smaller (10048
+to 9984, 10016 to 9952), every other dev row and every gsub release row
+unchanged. Release `move_read` read 1248 against 1104 at ce82ae6 with no
+change to its path (`table.move`, `move_element`); marking `move_element`
+out of line did not move it, so it is the release build's partitioning, not
+this change's frames.
+
 ## Native kernels charge the live balance directly, 2026-11-30
 
 The matcher, plain scan and string-replacement `gsub` charged through a
