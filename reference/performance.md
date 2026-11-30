@@ -1725,7 +1725,7 @@ pairs of `--bench` cells: patterns 2238 and 2220 ms against 2331 and 2327
 (+4.4%), literal_find 4594 and 4577 against 4486 and 4487 (-2.3%), the same
 sign in both pairs. The patterns loss is above the same-binary spreads
 measured the same day (0.5 to 1.2%). Not the meter's division: the bench
-harness sets no budget, and the per-unit `div_ceil` predates 022a10c. The
+harness then ran every workload count-only, and the per-unit `div_ceil` predates 022a10c. The
 release harness shows the cause: before 022a10c `MatchState::singlematch`
 was inlined into its callers; after it, with the meter's added `Off` variant
 in its body, it is an out-of-line call per subject byte. Marking

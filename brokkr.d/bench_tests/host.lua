@@ -1,13 +1,18 @@
-local function scenario(stdout, stderr)
+local function scenario(stdout, stderr, meter)
+    local params = { "--scenario", "state_new" }
+    if meter then
+        params[3] = "--meter"
+        params[4] = meter
+    end
     return run {
         bench = "host",
-        params = { "--scenario", "state_new" },
+        params = params,
         calls = { { stdout = stdout, stderr = stderr } },
     }
 end
 
-local function expect_failure(stdout, stderr, reason)
-    local r = scenario(stdout, stderr)
+local function expect_failure(stdout, stderr, reason, meter)
+    local r = scenario(stdout, stderr, meter)
     if r.stage ~= "bench" or r.outcome ~= "failed"
         or not string.find(r.reason or "", reason, 1, true) then
         error(r.reason or r.outcome)
@@ -50,4 +55,25 @@ end)
 test("host refuses a verdict count that disagrees with the report", function()
     expect_failure("host/state_new: 41: true\n", kvs,
         "the success line's count disagrees with the count KV")
+end)
+
+test("host passes a bound meter after the file and requires it back", function()
+    local r = scenario(verdict .. "\n", kvs .. "meter=finite\n", "finite")
+    if r.outcome ~= "completed" then error(r.reason or r.outcome) end
+    local argv = r.calls[1].argv
+    if argv[2] ~= "--meter" or argv[3] ~= "finite" then
+        error("the meter did not reach the harness argv")
+    end
+    expect_failure(verdict .. "\n", kvs .. "meter=count\n",
+        "the harness reported meter count, not finite", "finite")
+    expect_failure(verdict .. "\n", kvs,
+        "the harness reported meter nil, not finite", "finite")
+end)
+
+test("host without a meter passes no flag and refuses a finite report", function()
+    local r = scenario(verdict .. "\n", kvs .. "meter=count\n")
+    if r.outcome ~= "completed" then error(r.reason or r.outcome) end
+    if r.calls[1].argv[2] ~= nil then error("an unbound meter added arguments") end
+    expect_failure(verdict .. "\n", kvs .. "meter=finite\n",
+        "an unbound meter must run count-only")
 end)

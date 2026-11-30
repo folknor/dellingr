@@ -44,6 +44,12 @@
 # bound in a wrapper without one) are not compared: the count is calibrated
 # per kernel for wall time, and setup is re-checked by eye when either file
 # changes.
+#
+# `meter` has no default on purpose: unbound, a run pairs with every stored
+# run from before the param existed and runs count-only (a plain
+# `State::new()`). `--meter finite` runs the budgeted meter the game runs;
+# `--meter count,finite` with `--versus meter` interleaves the two. A bound
+# meter fails on a binary that predates `--meter` instead of mis-measuring.
 
 [bench.wall]
 script_file = "bench.lua"
@@ -51,6 +57,7 @@ target = "dellingr-bench"
 profile = "release"
 features = ["bench-harness"]
 params.workload = { from = "data.workloads.bench", required = true, help = "seconds-scale workload from bench/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter: finite is the budgeted production path; unbound runs count-only" }
 
 # `layout` is `wall` built under a code-alignment recipe from
 # `data.layouts`: a sensitivity probe, not a verdict bench. A matched pair
@@ -65,6 +72,7 @@ target = "dellingr-bench"
 profile = "release"
 features = ["bench-harness"]
 params.workload = { from = "data.workloads.bench", required = true, help = "seconds-scale workload from bench/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter: finite is the budgeted production path; unbound runs count-only" }
 params.layout = { from = "data.layouts", default = "none", help = "code-alignment recipe" }
 rustflags = [{ from_param = "layout" }]
 
@@ -82,6 +90,7 @@ profile = "release"
 features = ["bench-harness"]
 hotpath_features = ["hotpath"]
 params.workload = { from = "data.workloads.hotpath", required = true, help = "ms-scale workload from examples/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter: finite is the budgeted production path; unbound runs count-only" }
 
 [bench.alloc]
 script_file = "bench.lua"
@@ -90,6 +99,7 @@ profile = "release"
 features = ["bench-harness"]
 hotpath_features = ["hotpath-alloc"]
 params.workload = { from = "data.workloads.hotpath", required = true, help = "ms-scale workload from examples/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter: finite is the budgeted production path; unbound runs count-only" }
 
 # Rust-driven scenarios (brokkr.d/host.lua; registrations below). `host` and
 # `snapshot` time the seconds-scale files and carry no `hotpath_features`;
@@ -102,6 +112,7 @@ target = "dellingr-bench"
 profile = "release"
 features = ["bench-harness"]
 params.scenario = { from = "data.scenarios.bench", required = true, help = "seconds-scale scenario from bench/host/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter of the fixture State; unbound runs count-only" }
 
 [bench.host_kernel]
 script_file = "host.lua"
@@ -110,6 +121,7 @@ profile = "release"
 features = ["bench-harness"]
 hotpath_features = ["hotpath"]
 params.scenario = { from = "data.scenarios.hotpath", required = true, help = "ms-scale scenario from bench/host/small/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter of the fixture State; unbound runs count-only" }
 
 [bench.snapshot]
 script_file = "host.lua"
@@ -117,6 +129,7 @@ target = "dellingr-bench"
 profile = "release"
 features = ["bench-harness", "snapshot"]
 params.scenario = { from = "data.snapshot_scenarios.bench", required = true, help = "seconds-scale snapshot scenario from bench/host/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter of the fixture State; unbound runs count-only" }
 
 [bench.snapshot_kernel]
 script_file = "host.lua"
@@ -125,6 +138,7 @@ profile = "release"
 features = ["bench-harness", "snapshot"]
 hotpath_features = ["hotpath"]
 params.scenario = { from = "data.snapshot_scenarios.hotpath", required = true, help = "ms-scale snapshot scenario from bench/host/small/" }
+params.meter = { choices = ["count", "finite"], help = "cost meter of the fixture State; unbound runs count-only" }
 
 # The README comparison table (brokkr.d/versus.lua): the plain release CLI
 # against other Lua implementations, each a fresh process on an ms-scale

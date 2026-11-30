@@ -15,6 +15,12 @@
 //! a workload can drive host callbacks reading its tables; every other
 //! script runs on a plain `State::new()`.
 //!
+//! `--meter finite` gives the measured State a finite budget it never
+//! reaches, so the run takes the production meter path a game's budgeted
+//! State takes; the default `--meter count` is the count-only meter of a
+//! budget-free State. The choice is reported as the `meter` KV. Workloads
+//! and scenarios take it alike (`Meter` says what it covers).
+//!
 //! A file carrying `-- Harness scenario: <kind>` is a Rust-driven scenario
 //! instead (the `host` and `snapshot` benches): no `_bench`; its top level
 //! runs once as the fixture and sets a `count` global, then the kind's
@@ -191,16 +197,56 @@ fn counter_value(name: &str, v: u64) -> i64 {
     }
 }
 
+const USAGE: &str = "usage: dellingr-bench <script-path> [--iterations N] [--meter count|finite]";
+
+/// Which cost meter the measured State runs. The game always runs a finite
+/// budget, so `Finite` measures the production meter path (room checks,
+/// threshold stores and admission against the room left); `Count` is the
+/// count-only meter a plain `State::new()` gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meter {
+    Count,
+    /// `set_cost_budget(i64::MAX)` on the fresh State. That is a finite
+    /// budget (it does not return the State to count-only), never reached:
+    /// the meter's room arithmetic saturates, and the flush threshold stays
+    /// at the check interval as it does for a real budget far from
+    /// exhaustion. A smaller "large" budget would risk running out, because
+    /// setup, cold and warm calls share the one budget.
+    Finite,
+}
+
+impl Meter {
+    fn name(self) -> &'static str {
+        match self {
+            Meter::Count => "count",
+            Meter::Finite => "finite",
+        }
+    }
+
+    /// Configures a fresh State. Called before any Lua runs, so the reset
+    /// of `cost_used` that `set_cost_budget` performs discards nothing.
+    fn configure(self, state: &mut State) -> Result<(), String> {
+        match self {
+            Meter::Count => Ok(()),
+            Meter::Finite => state
+                .set_cost_budget(i64::MAX)
+                .map_err(|e| format!("cannot set a finite budget: {e}")),
+        }
+    }
+}
+
 struct Args {
     script_path: PathBuf,
     /// Display name for the `target=` KV.
     target: String,
     iterations: u32,
+    meter: Meter,
 }
 
 fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut positional: Option<String> = None;
     let mut iterations = DEFAULT_ITERATIONS;
+    let mut meter = Meter::Count;
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -209,6 +255,12 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                 Some(Ok(n)) if n > 0 => iterations = n,
                 _ => return Err("--iterations requires a positive integer".to_owned()),
             }
+        } else if arg == "--meter" {
+            meter = match args.next().as_deref() {
+                Some("count") => Meter::Count,
+                Some("finite") => Meter::Finite,
+                _ => return Err("--meter requires `count` or `finite`".to_owned()),
+            };
         } else if positional.is_none() {
             positional = Some(arg);
         } else {
@@ -216,12 +268,12 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
         }
     }
 
-    let raw = positional
-        .ok_or_else(|| "usage: dellingr-bench <script-path> [--iterations N]".to_owned())?;
+    let raw = positional.ok_or_else(|| USAGE.to_owned())?;
     Ok(Args {
         script_path: PathBuf::from(&raw),
         target: raw,
         iterations,
+        meter,
     })
 }
 
@@ -257,6 +309,7 @@ fn integer_metric(name: &'static str, value: u128, sidecar_counter: Option<i64>)
 
 struct RunMetrics<'a> {
     target: &'a str,
+    meter: Meter,
     state_new_us: u128,
     parse_us: u128,
     cold_call_us: u128,
@@ -275,6 +328,7 @@ struct RunMetrics<'a> {
 fn run_metrics(run: &RunMetrics<'_>) -> Vec<Metric> {
     vec![
         text_metric("target", run.target.to_owned()),
+        text_metric("meter", run.meter.name().to_owned()),
         integer_metric("state_new_us", run.state_new_us, None),
         integer_metric("parse_us", run.parse_us, None),
         integer_metric("cold_call_us", run.cold_call_us, None),
@@ -792,6 +846,12 @@ fn run_scenario(kind: ScenarioKind, args: &Args, source: &[u8]) -> Result<(), St
         ));
     }
     let mut state = State::new();
+    // The meter of the fixture State, set before setup. A driver that runs
+    // Lua on it (the invoke kinds) runs under that meter; one that builds
+    // States of its own (`state_new`) or compiles or collects keeps its
+    // timed operation unchanged; the snapshot kinds save and restore a
+    // State carrying that budget.
+    args.meter.configure(&mut state)?;
     if kind == ScenarioKind::ManyChunks {
         // Only the measured explicit collections run, so the cadence of the
         // runtime-cache prune inside the loop follows from `count` alone.
@@ -813,6 +873,7 @@ fn run_scenario(kind: ScenarioKind, args: &Args, source: &[u8]) -> Result<(), St
     let mut metrics = vec![
         text_metric("target", args.target.clone()),
         text_metric("scenario", kind.name().to_owned()),
+        text_metric("meter", args.meter.name().to_owned()),
         integer_metric("count", u128::from(count), Some(i64::from(count))),
         integer_metric("setup_us", setup_us, None),
         integer_metric("measured_us", measured_us, None),
@@ -873,6 +934,10 @@ fn main() {
     let state_start = Instant::now();
     let mut state = State::new();
     let state_new_us = state_start.elapsed().as_micros();
+    if let Err(e) = args.meter.configure(&mut state) {
+        eprintln!("{e}");
+        exit(1);
+    }
     if wants_host_records(&source)
         && let Err(e) = install_host_records(&mut state)
     {
@@ -972,6 +1037,7 @@ fn main() {
     let final_object_count = state.object_count();
     let metrics = run_metrics(&RunMetrics {
         target,
+        meter: args.meter,
         state_new_us,
         parse_us,
         cold_call_us,
@@ -992,9 +1058,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        RunMetrics, SCENARIO_KINDS, ScenarioKind, chunk_name, find_bench, install_host_records,
-        parse_args_from, run_metrics, run_scenario_setup, scenario_kind, scenario_loop, take_count,
-        wants_host_records, write_kvs,
+        Meter, RunMetrics, SCENARIO_KINDS, ScenarioKind, chunk_name, find_bench,
+        install_host_records, parse_args_from, run_metrics, run_scenario_setup, scenario_kind,
+        scenario_loop, take_count, wants_host_records, write_kvs,
     };
     use dellingr::State;
     use std::path::PathBuf;
@@ -1003,7 +1069,45 @@ mod tests {
     fn dellingr_bench_requires_a_script_path() {
         assert_eq!(
             parse_args_from(Vec::<String>::new()).err().as_deref(),
-            Some("usage: dellingr-bench <script-path> [--iterations N]")
+            Some("usage: dellingr-bench <script-path> [--iterations N] [--meter count|finite]")
+        );
+    }
+
+    #[test]
+    fn meter_defaults_to_count_and_finite_sets_a_budget() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["x.lua".to_owned()];
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            parse_args_from(args)
+        };
+        assert_eq!(parse(&[]).expect("parses").meter, Meter::Count);
+        assert_eq!(
+            parse(&["--meter", "count"]).expect("parses").meter,
+            Meter::Count
+        );
+        assert_eq!(
+            parse(&["--meter", "finite"]).expect("parses").meter,
+            Meter::Finite
+        );
+        assert!(parse(&["--meter"]).is_err());
+        assert!(parse(&["--meter", "off"]).is_err());
+
+        let mut state = State::new();
+        Meter::Count.configure(&mut state).expect("count");
+        assert_eq!(state.cost_remaining(), i64::MAX, "count-only has no budget");
+        Meter::Finite.configure(&mut state).expect("finite");
+        let program =
+            dellingr::Program::compile(b"local x = 0 for i = 1, 10 do x = x + i end", None)
+                .expect("compiles");
+        state.load(&program).expect("loads");
+        state
+            .call(dellingr::ArgCount::Fixed(0), dellingr::RetCount::Fixed(0))
+            .expect("runs");
+        assert!(state.cost_used() > 0);
+        assert_eq!(
+            state.cost_remaining(),
+            i64::MAX - i64::try_from(state.cost_used()).expect("small"),
+            "a finite budget counts down"
         );
     }
 
@@ -1146,6 +1250,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
     fn stderr_metrics_have_the_expected_key_set() {
         let run = RunMetrics {
             target: "examples/numerics/arithmetic.lua",
+            meter: Meter::Finite,
             state_new_us: 1,
             parse_us: 2,
             cold_call_us: 3,
@@ -1176,6 +1281,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             keys.as_slice(),
             &[
                 "target",
+                "meter",
                 "state_new_us",
                 "parse_us",
                 "cold_call_us",
@@ -1191,6 +1297,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
                 "final_object_count",
             ]
         );
+        assert!(output.contains("meter=finite\n"));
         assert!(output.contains("warm_avg_cost=6\n"));
         assert!(output.contains("warm_total_cost=123\n"));
         assert!(output.contains("cost_per_us=1.12\n"));

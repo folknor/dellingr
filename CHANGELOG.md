@@ -76,6 +76,9 @@ replays.
 - `State::raw_fields(arg, keys)` reads up to eight fields of one table
   argument in one call.
 - `dellingr-bench` runs Rust-driven host and snapshot scenarios.
+- `dellingr-bench --meter finite` (the `--meter` param of the harness
+  benches) runs under a finite budget that is never reached, so a bench can
+  measure the budgeted meter path a game runs; the default stays count-only.
 
 ### Fixed
 

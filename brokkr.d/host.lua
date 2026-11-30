@@ -16,8 +16,18 @@
 -- file's kind, exits nonzero, so a mismatched baseline fails its run and
 -- never pairs.
 
+--
+-- `--meter count|finite` works as in brokkr.d/bench.lua; here it sets the
+-- meter of the fixture State (the harness's `Meter::configure` call in
+-- `run_scenario` says what each kind's timed loop sees of it).
+
 function bench(params, keys)
-    local r = binary_with({ hotpath = "harness" }, params.scenario.file):ok()
+    local r
+    if params.meter ~= nil then
+        r = binary_with({ hotpath = "harness" }, params.scenario.file, "--meter", params.meter):ok()
+    else
+        r = binary_with({ hotpath = "harness" }, params.scenario.file):ok()
+    end
     for line in string.gmatch(r.stderr, "[^\n]+") do
         local key, value = string.match(line, "^([%w_]+)=(.*)$")
         if key then
@@ -26,6 +36,13 @@ function bench(params, keys)
     end
     if record.measured_us == nil or record.count == nil then
         fail("the harness wrote no scenario KVs to stderr")
+    end
+    if params.meter ~= nil then
+        if record.meter ~= params.meter then
+            fail("the harness reported meter " .. tostring(record.meter) .. ", not " .. params.meter)
+        end
+    elseif record.meter ~= nil and record.meter ~= "count" then
+        fail("an unbound meter must run count-only, the harness reported " .. tostring(record.meter))
     end
     local verdict = string.match(r.stdout, "([^\n]*)\n?$")
     local count = verdict and string.match(verdict, "^host/[%w_]+: (%d+): true$")

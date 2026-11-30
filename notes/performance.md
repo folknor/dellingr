@@ -522,18 +522,6 @@ for loop bodies.
 **Classification:** local, small gain here; worth it as part of a general
 pass.
 
-## PERF-012 - Benchmarks measure only the count-only meter
-
-Raised by the strings hunters and the codex cost hunter.
-
-`dellingr-bench` runs scripts with `State::new()` and no budget, so every
-registered workload measures `CountOnly`. The game runs with a finite budget,
-where each matcher step also pays a divide and a `flush_at` store and
-admission paths run. The benches under-report both model 9's cost and the
-payoff of PERF-003 and PERF-004 on the production path. Proposed: a budgeted
-variant of `gsub_replace` and `patterns` (a large finite budget never hit),
-or a harness option to run under a budget.
-
 ## PERF-013 - Local changes raised by this hunt
 
 Medium or small, each the hunter's own:

@@ -85,7 +85,11 @@ brokkr bench --iterations 5 wall --workload a,b      # one stored run per worklo
 brokkr bench host --scenario <S>                     # Rust-driven scenario, seconds scale
 brokkr bench --hotpath host_kernel --scenario <S>    # the same scenario, ms scale
 brokkr bench snapshot --scenario snapshot_save       # snapshot scenarios (snapshot build)
+brokkr bench wall --workload <W> --meter finite      # budgeted meter (the game's path)
+brokkr bench --rounds 3 --versus meter wall --workload <W> --meter count,finite  # meter A/B
 ```
+
+Without `--meter` a run is count-only (no budget) and pairs with the stored history; the game always runs a finite budget, so a change to the meter, admission or a native kernel's charging needs a `--meter finite` measurement too.
 
 Host-side work a script cannot drive (State construction, compilation, collections over many loaded chunks, `State::invoke` against the stack call sequence, snapshot save and load) is a **scenario**: a pinned `bench/host/<S>.lua` (and `bench/host/small/<S>.lua`) carrying `-- Harness scenario: <kind>` and a `count`, registered under `data.scenarios` or `data.snapshot_scenarios` and run through `brokkr.d/host.lua`. A changed driver is a new kind name, never an edit under the old one (the `bench.toml` comment above the registrations says why).
 
