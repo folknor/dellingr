@@ -886,6 +886,30 @@ cfdc47594a8346a69bb3a66d38917c2a):
 | `factory_closure` | 4.3-4.4 s | 4.2 s |
 | `closed_mode` | 4.2 s | 4.2 s |
 
+## The `FOR_LOOP` charge on `closure`, 2026-11-30
+
+Cost model 9 (cde2246) made `FOR_LOOP` charge `Add`. A three-round matched
+run had read `closure` 10% slower than f4ffa82 (invocation
+5821956870a1483296036bf34dfee7a3, one round of three near even). On bygg,
+`brokkr bench wall`, iterations 3, all arms built from commits, the
+measurement arms deleting only the `fixed_cost!` line of the `FOR_LOOP`
+dispatch arm (opcode table untouched; unreferenced commit objects, never
+landed):
+
+- Six rounds of f4ffa82, cde2246 and cde2246 without the dispatch charge
+  (555aa6f, invocation 6b616b2b8d3449378377a2467eb909a9): f4ffa82 1885 ms,
+  cde2246 1936 ms (slower 6 of 6, median paired +54 ms), the elided arm
+  1915 ms (16.5 ms faster than cde2246, 5 of 6). The 10% did not
+  reproduce; the deletion, with whatever codegen it changes, recovered
+  about a third of the rerun's gap. The rest is unattributed: other
+  changes in the model 9 range or code layout.
+- Six rounds of ae9bcb4 against ae9bcb4 without the dispatch charge
+  (5712175, invocation 2e4029f005f14823a241feb985eb5e14), both meters:
+  count +0.7 ms (3 of 6 each way), finite +2.9 ms (slower 4 of 6) on about
+  1.23 s. With one live balance, the charge gives no consistent wall
+  change on `closure` under the default build recipe. No layout sweep was
+  run; the claim is that recipe only.
+
 ## Resident-payload GC pacing, 2026-11-17
 
 Measured on bygg with `brokkr bench wall`, using the same pinned workloads

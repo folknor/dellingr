@@ -202,21 +202,6 @@ These passes have mid-pass exits, so a value program there needs every
 register materialized at each exit point (a segment rule), not only at the
 pass end. Build it when a registered workload spends time on such a body.
 
-## PERF-010 - What made `closure` 10% slower
-
-The two closure hunters disagree on attribution; neither measured.
-
-- Codex: the only new charge on the path is `FOR_LOOP`'s `Add` (25.5 million
-  more meter operations per wall run; the settlements it also counted are gone
-  with the pending batch), a
-  credible contributor; the code cannot say how much of the delta it is.
-- Opus: the extra charge is a few loads and a store against an iteration
-  that allocates and calls, low single digits at most; no mechanism found
-  explains 10%. It bets on code layout: model 9 changed three arms of the
-  giant `Frame::run_frame` (`FOR_LOOP`, `CONCAT`, `TFOR_CALL`). Proposed
-  settlement: a local commit with only `FOR_LOOP` free against HEAD, then a
-  `layout --layout all` sweep on that pair, after a same-binary control.
-
 ## PERF-017 - Computed-field constructor runner
 
 Raised while refusing generic block charge batching (reasoning at
