@@ -221,11 +221,12 @@ fn table_writes_are_weighted_per_write() {
 
 #[test]
 fn library_weights_scale_flat_charges() {
-    // A string call charges 1 however many bytes it reads or produces.
+    // A transform is weighted per input byte; other string calls charge
+    // their weight however many bytes they read or produce.
     let model = only(Charge::StringUpper, 3);
-    assert_eq!(cost_under(&model, "string.upper('')"), 3);
-    assert_eq!(cost_under(&model, "string.upper('abcd')"), 3);
-    assert_eq!(cost_under(&model, "string.upper('abcdefgh')"), 3);
+    assert_eq!(cost_under(&model, "string.upper('')"), 0);
+    assert_eq!(cost_under(&model, "string.upper('abcd')"), 12);
+    assert_eq!(cost_under(&model, "string.upper('abcdefgh')"), 24);
     let model = only(Charge::Substring, 4);
     assert_eq!(cost_under(&model, "string.sub('hello', 1, 3)"), 4);
     assert_eq!(cost_under(&model, "string.sub('hello', 1, 0)"), 4);

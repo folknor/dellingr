@@ -8,8 +8,10 @@
 // following line is `path|source|cost`, where `source` is the XXH3-128 digest
 // of the example's bytes in hex. The digest separates the two reasons a cost
 // can move: an edited example (regenerate the fixture) and a VM or compiler
-// change to the cost of identical source, which is a cost model change and
-// needs a `COST_MODEL_VERSION` bump first (`src/cost_meter.rs`). An edit to an
+// change to the cost of identical source, which is a cost model change: it
+// needs a `COST_MODEL_VERSION` bump first if the current version has been
+// released (`released_cost_models`), and otherwise rewrites the unreleased
+// version's rows in place (docs/budget.md, "`COST_MODEL_VERSION`"). An edit to an
 // example retires its old witness; the hand-written rows of
 // `tests/fixtures/cost_golden.txt` are the cost model's exact record.
 
@@ -114,8 +116,9 @@ impl Fixture {
         if row.cost != cost {
             return Err(format!(
                 "{path}: identical source now costs {cost}, recorded {} under cost model \
-                 {cost_model}. A changed cost for unchanged source is a cost model change: bump \
-                 COST_MODEL_VERSION and document it in src/cost_meter.rs, then regenerate",
+                 {cost_model}. A changed cost for unchanged source is a cost model change: \
+                 document it in src/cost_meter.rs (bumping COST_MODEL_VERSION first if \
+                 version {cost_model} has been released), then {REGENERATE}",
                 row.cost
             ));
         }
@@ -124,7 +127,7 @@ impl Fixture {
 
     /// The rows of `replacement` that record a different cost for the same
     /// source under the same cost model: what a regeneration must refuse to
-    /// bless.
+    /// bless when that model has been released.
     pub(crate) fn unversioned_changes(&self, replacement: &Fixture) -> Vec<String> {
         if self.cost_model != replacement.cost_model {
             return Vec::new();
@@ -142,4 +145,67 @@ impl Fixture {
             })
             .collect()
     }
+}
+
+/// The marker CHANGELOG.md sections declare their cost model with.
+const COST_MODEL_MARKER: &str = "`COST_MODEL_VERSION` is ";
+
+/// The oldest release whose section declares its cost model; older sections
+/// predate the marker and are not read.
+const FIRST_DECLARING_RELEASE: &str = "[0.5.0]";
+
+/// The cost models CHANGELOG.md declares, by section.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChangelogCostModels {
+    /// Every declaration in the `[Unreleased]` section.
+    pub(crate) unreleased: Vec<u16>,
+    /// The versions dated releases shipped, from the first declaring release
+    /// on: a version listed here is released and its costs are frozen.
+    pub(crate) released: Vec<u16>,
+}
+
+fn declarations(section: &str) -> Result<Vec<u16>, String> {
+    section
+        .split(COST_MODEL_MARKER)
+        .skip(1)
+        .map(|tail| {
+            let digits = tail
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or_default();
+            digits
+                .parse::<u16>()
+                .map_err(|_| format!("malformed cost model declaration: {tail:.40}"))
+        })
+        .collect()
+}
+
+/// Reads which cost models CHANGELOG.md declares unreleased and released. A
+/// dated release from `FIRST_DECLARING_RELEASE` on that declares none, or a
+/// malformed declaration, is an error: a lost marker must never read as an
+/// unreleased version whose costs may be rewritten.
+pub(crate) fn changelog_cost_models(changelog: &str) -> Result<ChangelogCostModels, String> {
+    let mut unreleased = None;
+    let mut released = Vec::new();
+    let mut declaring = true;
+    // bounded: one step per changelog section.
+    for section in changelog.split("\n## ").skip(1) {
+        let heading = section.lines().next().unwrap_or_default();
+        if heading.starts_with("[Unreleased]") {
+            unreleased = Some(declarations(section)?);
+        } else if declaring {
+            let found = declarations(section)?;
+            if found.is_empty() {
+                return Err(format!(
+                    "CHANGELOG.md release {heading} declares no cost model"
+                ));
+            }
+            released.extend(found);
+            declaring = !heading.starts_with(FIRST_DECLARING_RELEASE);
+        }
+    }
+    Ok(ChangelogCostModels {
+        unreleased: unreleased.ok_or("CHANGELOG.md has no [Unreleased] section")?,
+        released,
+    })
 }

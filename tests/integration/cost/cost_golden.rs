@@ -225,7 +225,7 @@ fn fixture_fingerprint(fixture: &str) -> u64 {
 /// version's fingerprint after review. The last entry must match the current
 /// version and fingerprint, and fingerprints are unique across versions.
 /// The history starts at version 8, when this fixture replaced the in-test corpus.
-const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0xae6e_bd82_b568_bb30)];
+const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0x660e_2792_9c77_9ac7)];
 
 const PIN_CONSUMER_SOURCES: &[(&str, &str)] = &[
     ("cost_golden", include_str!("cost_golden.rs")),
@@ -351,24 +351,11 @@ fn every_cost_pin_names_a_test_that_reads_it() {
 
 #[test]
 fn changelog_declares_the_current_cost_model_once() {
-    let changelog = include_str!("../../../CHANGELOG.md");
-    let unreleased = changelog
-        .split("\n## ")
-        .nth(1)
-        .expect("Unreleased section exists");
-    let marker = "`COST_MODEL_VERSION` is ";
-    let versions: Vec<_> = unreleased
-        .split(marker)
-        .skip(1)
-        .map(|tail| {
-            tail.split(|ch: char| !ch.is_ascii_digit())
-                .next()
-                .expect("version follows marker")
-                .parse::<u16>()
-                .expect("documented cost model is numeric")
-        })
-        .collect();
-    assert_eq!(versions, [COST_MODEL_VERSION]);
+    let models = crate::support::corpus_cost_golden::changelog_cost_models(include_str!(
+        "../../../CHANGELOG.md"
+    ))
+    .expect("CHANGELOG.md declares its cost models");
+    assert_eq!(models.unreleased, [COST_MODEL_VERSION]);
 }
 
 /// A Rust callback running under a Lua caller always sees that caller's opcode

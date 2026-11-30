@@ -20,9 +20,11 @@ use crate::{LuaType, Result, State};
 // events it performs as every other spelling of them does (a `Substring`, a
 // `NumberToText` per number argument it renders, a `MatchStep` per matcher
 // step, a `ScanCompare` per substring-scan comparison) and a published unit
-// per call where it has no primitive spelling. Bytes read and produced are
-// free, as `..`'s are, so no site here charges for subject, pattern,
-// template, capture or output bytes; do not add one back. Changing what a function charges under the default model changes
+// per call where it has no primitive spelling (per input byte for the
+// transforms `upper`, `lower` and `reverse`, `charge_per_byte`). Bytes read
+// and produced are otherwise free, as `..`'s are, so no site here charges
+// for subject, pattern, template, capture or output bytes; do not add one
+// back. Changing what a function charges under the default model changes
 // `cost_used` for existing scripts and replays, so it needs a
 // COST_MODEL_VERSION bump and invalidates saves. Native calls are opaque to
 // the `analyze_cost` static walk, so it cannot see these charges.
@@ -83,6 +85,9 @@ fn scan_subslice(
             Err(MatchError::BudgetExceeded)
         }
     };
+    // The library never passes an empty needle (`find` charges the empty
+    // pattern itself and `gsub` takes its empty-pattern path); this answer
+    // serves the scan's own tests.
     if needle.is_empty() {
         return Ok(Some(0));
     }
@@ -174,6 +179,15 @@ fn lua_sub_range(len: usize, start_idx: i64, end_idx: i64) -> std::ops::Range<us
     }
 }
 
+/// `upper`, `lower` and `reverse` are each one transform event per byte of
+/// their input (its rendering, for a number), admitted one unit at a time:
+/// the price scales with the string as a per-byte spelling's does, and an
+/// empty string costs nothing. It is their own event, not a claim to equal
+/// any one Lua spelling under every weighting.
+fn charge_per_byte(state: &mut State, charge: Charge, bytes: usize) -> Result<()> {
+    state.charge_units(charge, bytes as u64)
+}
+
 /// `string.upper` and `string.lower`: a string with no byte the mapping
 /// changes is returned as the argument value itself, with no copy and no
 /// intern (so no collection point); any other string, and every number's
@@ -187,7 +201,8 @@ fn map_ascii_case(
 ) -> Result<u8> {
     check_string_or_number(state, 1, function_name)?;
     if state.typ(1) == LuaType::String && !state.to_bytes(1)?.iter().any(changes) {
-        charge_call(state, charge)?;
+        let len = state.to_bytes(1)?.len();
+        charge_per_byte(state, charge, len)?;
         state.set_top(1)?;
         return Ok(1);
     }
@@ -195,7 +210,7 @@ fn map_ascii_case(
     if state.typ(1) == LuaType::Number {
         charge_call(state, Charge::NumberToText)?;
     }
-    charge_call(state, charge)?;
+    charge_per_byte(state, charge, s.as_mut_slice().len())?;
     map(s.as_mut_slice());
     state.set_top(0)?;
     s.push(state)?;
@@ -550,8 +565,15 @@ fn gsub_with_string(
         state.with_string_arg_slices(
             [s, &repl],
             Charge::MatchStep,
-            |[subject, repl], _, interrupt| {
-                gsub_empty_with_string(result, subject, repl, interrupt, max_replacements)
+            |[subject, repl], mut meter, interrupt| {
+                gsub_empty_with_string(
+                    result,
+                    subject,
+                    repl,
+                    &mut meter,
+                    interrupt,
+                    max_replacements,
+                )
             },
         )?
     } else if crate::patterns::is_plain(state.string_arg_bytes(pattern)?) {
@@ -593,24 +615,52 @@ fn gsub_with_string(
     finish_gsub(state, s, scan.result, scan.copied, scan.count)
 }
 
-/// The empty pattern: a replacement at every position, which examines no
-/// subject byte and so charges nothing beyond the call.
+/// Admit the one `MatchStep` that matching the empty pattern at a position
+/// is (docs/budget.md, "Native charges"), polling first as a matcher step
+/// does. An empty program matches once per boundary: the next search starts
+/// at the next boundary, since it could only rediscover the previous match
+/// there, so `n + 1` matches on an `n`-byte subject pay `n + 1` steps.
+fn empty_match_step(
+    meter: &mut CostMeter<'_>,
+    interrupt: &AtomicBool,
+) -> std::result::Result<(), MatchError> {
+    if crate::vm::interrupt_requested(interrupt) {
+        return Err(MatchError::Interrupted);
+    }
+    if meter.consume_units(1) {
+        Ok(())
+    } else {
+        Err(MatchError::BudgetExceeded)
+    }
+}
+
+/// `empty_match_step` outside a borrow: poll, then admit one `MatchStep`.
+fn charge_empty_match(state: &mut State) -> Result<()> {
+    state.poll_interrupt()?;
+    state.charge(Charge::MatchStep, 1)
+}
+
+/// The empty pattern: a replacement at every position up to the limit, each
+/// one empty match paying its `MatchStep` (`empty_match_step`).
 fn gsub_empty_with_string(
     mut result: Vec<u8>,
     subject: &[u8],
     repl: &[u8],
+    meter: &mut CostMeter<'_>,
     interrupt: &AtomicBool,
     max_replacements: Option<usize>,
 ) -> std::result::Result<GsubScan, GsubStop> {
     result.reserve(subject.len());
     let mut count = 0usize;
     for i in 0..=subject.len() {
-        // A safepoint per position: no matcher runs here, and a long
-        // replacement of empty captures applies once per subject byte.
+        // A safepoint per position: a long replacement of empty captures
+        // applies once per subject byte, and positions past the limit run
+        // no match.
         if crate::vm::interrupt_requested(interrupt) {
             return Err(GsubStop::Match(MatchError::Interrupted));
         }
         if max_replacements.is_none_or(|max| count < max) {
+            empty_match_step(meter, interrupt).map_err(GsubStop::Match)?;
             apply_string_replacement(
                 &mut result,
                 repl,
@@ -914,11 +964,15 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             plain || crate::patterns::is_plain_for_find(state.string_arg_bytes(&pattern)?);
 
         if pattern_is_plain {
-            // An empty needle is found, with no comparison charged, at `init` itself, up to
-            // and including the end of the subject, so `start - 1` is its
-            // inclusive end.
+            // An empty needle is the empty pattern, plain flag or not: it is
+            // found at `init` itself, up to and including the end of the
+            // subject, for the one `MatchStep` an empty match is (no
+            // comparison is made), so `start - 1` is its inclusive end.
             let result = if init > subject_len {
                 None
+            } else if pattern_len == 0 {
+                charge_empty_match(state)?;
+                Some((init + 1, init))
             } else {
                 find_subslice(state, &subject, init, &pattern)?.map(|pos| {
                     let start = init + pos + 1;
@@ -1039,7 +1093,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         if state.typ(1) == LuaType::Number {
             charge_call(state, Charge::NumberToText)?;
         }
-        charge_call(state, Charge::StringReverse)?;
+        charge_per_byte(state, Charge::StringReverse, s.as_mut_slice().len())?;
         s.as_mut_slice().reverse();
         state.set_top(0)?;
         s.push(state)?;
@@ -1087,7 +1141,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 
         // An empty pattern matches at every position without examining a
         // byte, so its iterator keeps only the subject's length and runs no
-        // matcher.
+        // matcher; each step pays the one `MatchStep` an empty match is.
         if pattern_len == 0 {
             state.set_top(0)?;
             state.push_gmatch(GmatchIter::Empty {
@@ -1167,7 +1221,8 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         //
         // The empty pattern keeps its own path: the plain path would never
         // advance, and this one needs no matcher, examines no subject byte
-        // and so charges nothing beyond the call, polling once per position.
+        // and charges one `MatchStep` per empty match it replaces
+        // (`charge_empty_match`), polling once per position.
         if pattern_len == 0 {
             crate::native_call!(
                 "lib:string.gsub->gsub_empty_pattern",
@@ -1203,6 +1258,7 @@ fn gsub_empty_pattern(
         // template of empty captures applies once per subject byte.
         state.poll_interrupt()?;
         if max_replacements.is_none_or(|max| count < max) {
+            charge_empty_match(state)?;
             let captures = [LuaCapture::Bytes { start: i, end: i }];
             crate::native_call!(
                 "gsub_empty_pattern->append_gsub_replacement",
@@ -1448,6 +1504,9 @@ pub(super) fn gmatch_step(state: &mut State) -> Result<u8> {
             }
             // The ignored call arguments go first, so they cannot crowd the
             // result off the stack.
+            // The empty match's step, admitted before anything changes, so
+            // a refused or interrupted step leaves the cursor in place.
+            charge_empty_match(state)?;
             state.set_top(1)?;
             state.push_bytes(b"")?;
             state.set_gmatch(iterator, GmatchIter::Empty { pos: pos + 1, len });

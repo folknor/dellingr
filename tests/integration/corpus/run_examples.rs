@@ -448,9 +448,10 @@ fn corpus_cost_fixture_rows_are_the_example_list() {
     );
 }
 
-/// The regeneration tool refuses to record a new cost for unchanged source
-/// under an unchanged cost model, and allows it for changed source or after a
-/// version bump.
+/// The row comparison the regeneration tool applies to a released cost
+/// model: a new cost for unchanged source under the same model is drift; a
+/// changed source or a bumped model is not. (Whether the model is released is
+/// `changelog_names_released_cost_models`'s subject.)
 #[test]
 fn corpus_cost_regeneration_refuses_unversioned_drift() {
     let fixture = corpus_cost_fixture();
@@ -485,6 +486,31 @@ fn corpus_cost_regeneration_refuses_unversioned_drift() {
             .unversioned_changes(&replacement(model + 1, row.source, row.cost + 1))
             .is_empty()
     );
+}
+
+/// The regeneration tool reads which cost models are released from
+/// CHANGELOG.md: the dated releases' declarations, never a section without
+/// one, so a lost marker cannot unfreeze a released version.
+#[test]
+fn changelog_names_released_cost_models() {
+    let models = corpus_cost::changelog_cost_models(include_str!("../../../CHANGELOG.md"))
+        .expect("CHANGELOG.md declares its cost models");
+    assert!(models.released.contains(&8), "{models:?}");
+    let unreleased = "# Changelog\n\n## [Unreleased]\n\n`COST_MODEL_VERSION` is 10 (was 9)\n";
+    let parsed =
+        |releases: &str| corpus_cost::changelog_cost_models(&format!("{unreleased}{releases}"));
+    assert_eq!(
+        parsed("\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is 9.\n\n## [0.4.0] - x\n\nold\n"),
+        Ok(corpus_cost::ChangelogCostModels {
+            unreleased: vec![10],
+            released: vec![9],
+        })
+    );
+    assert!(
+        parsed("\n## [0.6.0] - x\n\nno marker\n\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is 9.\n")
+            .is_err()
+    );
+    assert!(parsed("\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is nine.\n").is_err());
 }
 
 /// The failure of a process whose capture was cut short.

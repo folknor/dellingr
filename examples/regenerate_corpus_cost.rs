@@ -1,8 +1,11 @@
 //! Write the corpus cost golden (`tests/common/corpus_cost_golden.rs`) to an explicit
 //! destination: every listed example's `cost_used` from one run on a fresh
 //! State, as the CLI runs it (same callbacks contract, chunk name and call, no
-//! budget). Refuses to write a fixture that records a new cost for unchanged
-//! source under an unchanged `COST_MODEL_VERSION`.
+//! budget). An unreleased `COST_MODEL_VERSION`'s costs are rewritten in place;
+//! for a version a dated CHANGELOG.md release declares, it refuses to
+//! overwrite a destination fixture of that version with a new cost for
+//! unchanged source. That guards an in-place overwrite only: no released
+//! baseline is kept beyond the destination itself.
 
 #[cfg(not(test))]
 #[expect(
@@ -78,6 +81,12 @@ fn main() {
             })
             .collect(),
     };
+    let models = corpus_cost::changelog_cost_models(include_str!("../CHANGELOG.md"))
+        .unwrap_or_else(|error| panic!("CHANGELOG.md: {error}"));
+    if !models.released.contains(&replacement.cost_model) {
+        output::write_changed(&output, corpus_cost::render(&replacement).as_bytes());
+        return;
+    }
     match std::fs::read_to_string(&output) {
         Ok(current) => {
             let current = corpus_cost::parse(&current)
@@ -85,8 +94,8 @@ fn main() {
             let drift = current.unversioned_changes(&replacement);
             assert!(
                 drift.is_empty(),
-                "refusing to record new costs for unchanged source under cost model {}; bump \
-                 COST_MODEL_VERSION and document it in src/cost_meter.rs first:\n{}",
+                "refusing to record new costs for unchanged source under released cost model \
+                 {}; bump COST_MODEL_VERSION and document it in src/cost_meter.rs first:\n{}",
                 replacement.cost_model,
                 drift.join("\n")
             );

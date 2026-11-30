@@ -14,7 +14,7 @@ run|loop_and_calls|200|local function f(a) return a + 1 end local s = 0 for i = 
 run|tables|404|local t = {} for i = 1, 50 do t[i] = i end local n = 0 for _, v in ipairs(t) do n = n + v end table.insert(t, 1, 0) table.concat(t, ',')
 # One table creation and rawset's table write.
 run|rawset|2|local t = {}; rawset(t, 1, 2)
-run|strings_and_patterns|54|local s = 'hello world from lua' local a = s:find('wor') local b = s:gsub('o', '0') local c = s:match('(%a+) (%a+)') local u = s:upper()
+run|strings_and_patterns|73|local s = 'hello world from lua' local a = s:find('wor') local b = s:gsub('o', '0') local c = s:match('(%a+) (%a+)') local u = s:upper()
 run|gmatch|55|local n = 0 for w in string.gmatch('one two three four', '%a+') do n = n + #w end for w in string.gmatch('a b', '%a+') do n = n + 1 end
 # The literal caret is matched as the one literal byte it is: one call unit,
 # 12 matcher steps and two adds.
@@ -54,17 +54,19 @@ run|table_pack_values|5|table.pack(1, 2, 3)
 run|unpack_empty_range|1|unpack({}, 1, 0)
 run|unpack_missing_values|1|unpack({}, 1, 10)
 run|table_unpack_missing_values|1|table.unpack({}, 1, 10)
-# String library sources on empty and short inputs: one unit per call (sub's
-# is its substring), format and table.concat their joins after the
-# constructor's charges; a given separator is a piece.
-run|upper_empty|1|return string.upper('')
-run|lower_empty|1|return string.lower('')
-run|reverse_empty|1|return string.reverse('')
+# String library sources on empty and short inputs: the transforms pay per
+# byte (nothing for an empty string), sub its substring, a search its call
+# unit plus one step per empty match (gmatch's at its first call), format and
+# table.concat their joins after the constructor's charges; a given
+# separator is a piece.
+run|upper_empty|0|return string.upper('')
+run|lower_empty|0|return string.lower('')
+run|reverse_empty|0|return string.reverse('')
 run|sub_empty|1|return string.sub('', 1, 0)
-run|find_empty|1|return string.find('', '')
-run|match_empty|1|return string.match('', '')
+run|find_empty|2|return string.find('', '')
+run|match_empty|2|return string.match('', '')
 run|gmatch_empty|1|return string.gmatch('', '')
-run|gsub_empty|1|return string.gsub('', '', '')
+run|gsub_empty|2|return string.gsub('', '', '')
 run|format_empty|0|return string.format('')
 run|concat_empty|1|return table.concat({}, '')
 run|concat_empty_separator|1|return table.concat({}, 'x')
@@ -91,14 +93,14 @@ pin|events:pack|9|cost_golden::table_library_charges_count_their_events
 pin|len_large|0|string_charges::len_is_free_even_for_a_large_string
 pin|gsub_invalid_replacement|0|string_charges::gsub_rejects_an_invalid_replacement_before_charging
 pin|gmatch_caret_delta|0|string_charges::gmatch_leading_caret_is_charged_as_written
-pin|empty_find_match|1|string_charges::empty_find_and_match_charge_only_their_call_unit
+pin|empty_find_match|2|string_charges::empty_find_and_match_pay_one_step_per_match
 pin|matcher_refusal|17|string_charges::matcher_refusal_is_a_budget_error_at_the_exact_budget
 # Fixed sources whose owning suites also assert them, pinned here under the
 # version contract.
 run|plain_field_miss|1|local t = {}; return t.unknown
 run|pairs_cursor|4|local t={a=1,b=2,c=3}; for k in pairs(t) do end; for k in pairs(t) do end
 run|global_writes|5|function writer(v) x = v + 1 + 1 + 1 end; writer(1)
-run|analysis_native_exclusion|5|math.floor(1.5); table.pack(1); string.upper('abcd')
+run|analysis_native_exclusion|8|math.floor(1.5); table.pack(1); string.upper('abcd')
 run|analysis_empty_set_list|1|local function f(...) return {...} end\nf()
 run|runtime_cache_population|12|\n        local a = { x = 1 }\n        local b = { x = 2 }\n        local function f(t)\n            t.y = 3\n            return { p = 4, q = 5 }\n        end\n        f(a)\n        f(b)\n    
 run|analysis_scoped_loop|6|local x = 0; for i = 1, 3 do do local y = i; x = x + y end end; return x
@@ -155,12 +157,12 @@ native|string.sub|1|s:abc;n:2;n:3
 native|string.find|2|s:abc;s:a;n:1;b:true
 native|string.format|0|s:
 native|string.len|0|s:abc
-native|string.upper|1|s:abc
-native|string.lower|1|s:abc
-native|string.reverse|1|s:abc
-native|string.match|1|s:;s:
+native|string.upper|3|s:abc
+native|string.lower|3|s:abc
+native|string.reverse|3|s:abc
+native|string.match|2|s:;s:
 native|string.gmatch|1|s:;s:
-native|string.gsub|1|s:;s:;s:
+native|string.gsub|2|s:;s:;s:
 native|table.insert|2|t:;n:1
 native|table.remove|1|t:;n:1
 native|table.pack|4|n:1;n:2

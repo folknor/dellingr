@@ -48,8 +48,10 @@ use crate::cost_model::{Charge, CostModel, Costing};
 /// functions with no primitive spelling. The numeric `for` step and the
 /// `ipairs` advance are adds, global stores are table writes, `..` pays its
 /// joins and number conversions, nothing is constant-folded, and the table
-/// library pays per write; no byte read or produced is charged, and
-/// `string.gmatch`'s first-call pattern charge is gone.
+/// library pays per write; no byte read or produced is charged except the
+/// per-byte unit of `string.upper`, `lower` and `reverse`, a match of the
+/// empty pattern is one matcher step, and `string.gmatch`'s first-call
+/// pattern charge is gone.
 pub const COST_MODEL_VERSION: u16 = 9;
 
 /// Debug-only dispatch batching controls and charged-opcode observations.

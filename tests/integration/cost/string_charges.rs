@@ -73,17 +73,28 @@ fn extracting_a_helper_does_not_change_the_bill() {
 #[test]
 fn basic_native_charges_are_exact() {
     for (source, expected) in [
+        // The transforms: one unit per input byte, changed or not.
+        ("return string.upper('')", 0),
+        ("return string.upper('abcdef')", 6),
+        ("return string.upper('ABC')", 3),
+        ("return string.lower('ABC')", 3),
+        ("return string.reverse('abc')", 3),
         // One unit per call, whatever the bytes read or produced.
-        ("return string.upper('')", 1),
-        ("return string.upper('abcdef')", 1),
-        ("return string.lower('ABC')", 1),
-        ("return string.reverse('abc')", 1),
         ("return string.sub('', 1, 0)", 1),
         ("return string.sub('abcdef', 2)", 1),
-        ("return string.find('', '')", 1),
-        ("return string.match('', '')", 1),
+        // A search's unit, plus one step per empty match: `gsub` replaces at
+        // every boundary, `gmatch` steps only when called.
+        ("return string.find('', '')", 2),
+        ("return string.match('', '')", 2),
         ("return string.gmatch('', '')", 1),
-        ("return string.gsub('', '', '')", 1),
+        ("return string.gsub('', '', '')", 2),
+        ("return string.gsub('abc', '', '-')", 5),
+        ("return string.gsub('abc', '', '-', 2)", 3),
+        ("return string.gsub('abc', '', function() end)", 5),
+        (
+            "local n = 0 for _ in string.gmatch('abc', '') do n = n + 1 end",
+            9,
+        ),
         ("return string.gsub('abcdef', 'x', 'y', 0)", 1),
         // format: each conversion's events, then a join per boundary
         // between pieces; literal text and a string's own `%s` are free.
@@ -105,7 +116,7 @@ fn basic_native_charges_are_exact() {
         ("return table.concat({'a', 'bb'}, ',')", 5),
         ("return table.concat({1, 'bb'}, ',')", 6),
         // A number argument is rendered once.
-        ("return string.upper(12)", 2),
+        ("return string.upper(12)", 3),
         ("return string.sub(12345, 2, 3)", 2),
         // Two renders, the call, and three scan comparisons.
         ("return string.find(12345, 3)", 6),
@@ -184,17 +195,20 @@ fn gmatch_leading_caret_is_charged_as_written() {
     assert_eq!(cost("^a"), 15);
 }
 
-/// `find` and `match` have no empty-pattern special case: the plain search
-/// and the matcher find an empty pattern for free. Each call here charges
-/// only its one call unit, wherever `init` falls.
+/// A match is never free: an empty pattern or needle (plain or not) found at
+/// `init` pays its call unit and the one `MatchStep` an empty match is, up to
+/// and including the end of the subject. Past the end no search runs, and
+/// the call pays its unit alone.
 #[test]
-fn empty_find_and_match_charge_only_their_call_unit() {
-    for (source, results) in [
-        ("return string.find('abc', '', 4)", "4 3"),
-        ("return string.find('abc', '', 5)", "nil"),
-        ("return string.find('abc', '', 2, true)", "2 1"),
-        ("return string.match('abc', '', 3)", ""),
-        ("return string.match('abc', '', 5)", "nil"),
+fn empty_find_and_match_pay_one_step_per_match() {
+    let matched = pinned_cost("empty_find_match");
+    for (source, results, cost) in [
+        ("return string.find('abc', '', 4)", "4 3", matched),
+        ("return string.find('abc', '', 5)", "nil", 1),
+        ("return string.find('abc', '', 2, true)", "2 1", matched),
+        ("return string.match('abc', '', 3)", "", matched),
+        ("return string.match('abc', '', 5)", "nil", 1),
+        ("return string.find('abc', '^')", "1 0", matched),
     ] {
         let mut state = State::new();
         support::run(
@@ -208,11 +222,7 @@ fn empty_find_and_match_charge_only_their_call_unit() {
         );
         state.get_global("result").expect("result is set");
         assert_eq!(state.to_string(-1).expect("result is a string"), results);
-        assert_eq!(
-            support::cost_of(source),
-            pinned_cost("empty_find_match"),
-            "{source}"
-        );
+        assert_eq!(support::cost_of(source), cost, "{source}");
     }
 }
 

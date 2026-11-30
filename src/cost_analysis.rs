@@ -470,8 +470,8 @@ mod tests {
         state
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect("native-call program should run");
-        // floor's 1, pack's table, `n` write and element, upper's 1.
-        assert_eq!(state.cost_used(), 5);
+        // floor's 1, pack's table, `n` write and element, upper's 4 bytes.
+        assert_eq!(state.cost_used(), 8);
     }
 
     #[test]

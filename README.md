@@ -84,7 +84,10 @@ These Lua features are intentionally excluded:
 - `pcall`/`xpcall`, `assert` - no error recovery; errors kill the callback
 - `goto`/labels - simplifies VM, prevents obfuscated control flow; the `goto`
   keyword remains reserved
-- `string.rep`, `string.byte`, `string.char`
+- `string.rep`, `string.byte`, `string.char` - unpriced byte and repetition
+  constructors would give scripts a free spelling of arithmetic.
+  `string.format`'s `%c` also makes a byte from a number, but it is priced:
+  each `%c` conversion pays one `NumberToByte` (`docs/budget.md`)
 - Arithmetic/comparison/concat metamethods
 - The `__ipairs`, `__pairs`, `__mode`, `__gc`, `__close` and `__name` fields
   are ignored: no `ipairs` or `pairs` hook, weak tables, finalizers, close
@@ -187,8 +190,9 @@ its step as `i = i + 1` does, `table.insert(t, v)` pays what
 constant-folded). Reads, comparisons, calls and control flow are free, so a
 helper extraction, an intermediate name, or another legible refactor does not
 make a script more expensive. Bytes read and produced are free. Library
-functions with no primitive spelling (`math.floor`, `string.upper`,
-`string.find`'s call, `table.sort`, ...) charge a published unit. The
+functions with no primitive spelling (`math.floor`, `string.find`'s call,
+`table.sort`, ...) charge a published unit, and `string.upper`, `lower` and
+`reverse` one per byte they transform. The
 schedule and per-function charges are in [docs/budget.md](docs/budget.md).
 
 Embedders can set the weight of every costed operation with a `CostModel`, or

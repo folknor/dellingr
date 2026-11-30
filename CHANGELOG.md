@@ -24,9 +24,11 @@ replays.
   `table.pack` and `table.move` pay per write and element; `math.abs` pays a
   negation only when it negates, and `math.min`/`math.max` are free.
   Nothing is constant-folded, so `60 * 1000` and `-5` are charged. Bytes read
-  or produced are free; pattern matching pays per matcher step or
-  substring-scan comparison under one shared charge, whichever function runs
-  it. The `Charge` registry changed accordingly (`Rawset`, `MathAbs`,
+  or produced are free, except that `string.upper`, `lower` and `reverse`
+  pay one unit per input byte (an empty string costs nothing); pattern
+  matching pays per matcher step or substring-scan comparison under one
+  shared charge, whichever function runs it, and an empty pattern or needle
+  pays one step per match. The `Charge` registry changed accordingly (`Rawset`, `MathAbs`,
   `MathMin`, `MathMax`, `StringSub`, `StringFormat`, `TableConcat`,
   `TableInsert`, `TableMove`, `TablePack` and `TableRemove` are gone; `Join`,
   `NumberToText`, `TextToNumber`, `NumberToByte`, `Substring`, `MatchStep`,

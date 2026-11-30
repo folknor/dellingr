@@ -272,8 +272,10 @@ These have no reference-Lua analogue. See `budget.md`.
   are table writes, number-text conversions are charged wherever they happen
   (`..` with a number operand, `tostring`, `tonumber` of a string,
   `print(n)`), each join of a string is charged, and the table library pays
-  per write it makes. Bytes read and produced are free; pattern matching
-  pays per matcher step or substring-scan comparison. Global `unpack` and
+  per write it makes. Bytes read and produced are free, except that
+  `string.upper`, `lower` and `reverse` pay one unit per byte they
+  transform; pattern matching pays per matcher step or substring-scan
+  comparison, an empty pattern one step per match. Global `unpack` and
   `table.unpack` are free regardless of elements visited.
 - Nothing is constant-folded: `60 * 1000` and `-5` run, and are charged, at
   runtime.

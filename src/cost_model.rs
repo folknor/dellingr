@@ -71,7 +71,8 @@ charges! {
     MatchStep = 15 => "pattern matcher step",
     ScanCompare = 16 => "substring scan comparison",
     // Published library prices: one unit per call of the named function,
-    // with no primitive spelling behind it.
+    // with no primitive spelling behind it (per input byte for
+    // `string.lower`, `string.reverse` and `string.upper`).
     MathAcos = 17 => "math.acos",
     MathAsin = 18 => "math.asin",
     MathAtan = 19 => "math.atan",

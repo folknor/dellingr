@@ -61,8 +61,9 @@ Each event is one `Charge`, weight 1 under the default model:
   function runs it.
 
 Library functions with no primitive spelling have a published price of their
-own: one unit per call of `find`, `match`, `gmatch` (at creation), `gsub`,
-`upper`, `lower` and `reverse`, of each math function but `abs`, `min` and
+own: one unit per call of `find`, `match`, `gmatch` (at creation) and
+`gsub`, one per input byte of `upper`, `lower` and `reverse`, one per call
+of each math function but `abs`, `min` and
 `max`, of `%q` quoting a string (`FormatQuote`), and `table.sort`'s length up
 front. "Native charges" lists each function's events.
 
@@ -70,15 +71,19 @@ Free: reads, moves, comparisons (string `<` and `==` included), `#`,
 `select("#", ...)`, calls, control flow, `tostring` and `%s` of a string,
 and host output.
 
-What the schedule leaves open:
+Counts and positions a library call returns charge the event they stand in
+for: the search that found them. Each `find` bound, `()` capture and `gsub`
+count is backed by the matcher steps or scan comparisons of its match, and
+a match is never free: matching the empty pattern (or an empty needle,
+plain or not) at a position is one `MatchStep`. Counting itself is not an
+event, as `#` and `select("#", ...)` are not.
 
-- Counts and positions an API promises with no event behind them (an
-  empty-needle `find`, an empty-pattern `gsub`'s count, position captures
-  themselves) are free, pending a ruling.
-- Comparing a string against constant prefixes identifies its first byte
-  for free (`sub(s, 1, 1)` costs 1), and branch trees and lookup tables
-  compute anything from free comparisons and reads. "The same work" is the
-  same specified operations, so these are not spellings of priced events.
+Outside the rule by its own terms: comparing a string against constant
+prefixes identifies its first byte for free (`sub(s, 1, 1)` costs 1), and
+branch trees and lookup tables compute anything from free comparisons and
+reads. "The same work" is the same specified operations, and comparisons,
+reads and control flow are not spellings of priced events, so the schedule
+does not price this and does not try to.
 
 ## Mechanics
 
@@ -192,8 +197,9 @@ only the run can see, so static analysis counts its joins alone.
 - Structural constructs, for example `while true do end`: reads, moves,
   comparisons, calls and control flow are not events.
 - Bytes: a string's length, and the bytes `..` or a library call reads or
-  produces, are never charged; string size remains capped. A string is
-  priced by the events that build it (see "String costs").
+  produces, are never charged as bytes; string size remains capped. A
+  string is priced by the events that build it (see "String costs"), and
+  the per-byte transforms `upper`, `lower` and `reverse` are such events.
 - `print`: host output is free; rendering a number for it is not.
 - `select`: it moves its arguments once, as passing `...` along does.
 - `unpack` and `table.unpack`: free however many elements they visit.
@@ -207,9 +213,10 @@ only the run can see, so static analysis counts its joins alone.
 
 A string is priced by the events that build it: one `NumberToText` per
 number rendered, one `Join` per boundary between pieces, one `Substring` per
-extraction, the matcher steps and scan comparisons of a search, and a
-published unit per call of the functions with no primitive spelling. Bytes
-read and produced are free. "Native charges" below gives each function's
+extraction, the matcher steps and scan comparisons of a search, one
+transform event per byte of `upper`, `lower` and `reverse`, and a
+published unit per call of the other functions with no primitive spelling.
+Bytes read and produced are otherwise free. "Native charges" below gives each function's
 events.
 
 Why this rule:
@@ -228,13 +235,20 @@ Why this rule:
   takes is charged. Its price is a game-design choice; it does not claim that
   free code cannot search.
 
-What the rule leaves open:
+- **Transforms scale with the string.** `upper`, `lower` and `reverse` are
+  each one event of their own per input byte, so their price grows with the
+  string as a per-byte spelling's does (`gsub("%l", map)`, or a `sub` and
+  `..` loop). It is their own event, not a claim to equal any one of those
+  spellings under every weighting: those spellings differ from each other.
+- **A search pays per start position it tries.** A plain `find` of a short
+  needle in a 10 KB string that misses, or matches late, costs about one
+  unit per start position whose first byte mismatches; a candidate sharing
+  a prefix with the needle pays that prefix plus one, so long shared
+  prefixes cost more. An anchored or early match costs little.
 
-- `upper`, `lower` and `reverse` cost 1 however long the string; a per-byte
-  price would match a `gsub("%l", map)` spelling.
-- Building a large string pays its joins, not its bytes. It is bounded by
-  `MAX_STRING_BYTES` (16 MiB per string); the host copying behind repeated
-  `..` is a performance concern.
+Building a large string pays its joins, not its bytes. It is bounded by
+`MAX_STRING_BYTES` (16 MiB per string); the host copying behind repeated
+`..` is a performance concern.
 
 ## Runaway loops are not the VM's problem
 
@@ -373,20 +387,25 @@ String library (the rule and its reasoning are under "String costs" above).
 A number argument pays one `NumberToText` when it is rendered:
 
 - `sub`: one `Substring`.
-- `upper`, `lower`, `reverse`: their own unit per call.
+- `upper`, `lower`, `reverse`: their own unit per byte of the string (of a
+  number's rendering, after its `NumberToText`), whether or not a byte
+  changes; an empty string costs nothing.
 - `len`: free for a string.
 - `find`, `match`, `gsub`: their own unit per call, plus one `MatchStep` per
   matcher step on the Lua-pattern path, or one `ScanCompare` per
-  substring-scan comparison on the plain path. A call that runs no step (an
-  empty pattern or needle, `init` past the end, a `gsub` limit of zero) costs
-  its unit. Captures, `gsub` output and reading the replacement are free; a
+  substring-scan comparison on the plain path. An empty pattern or needle
+  is one `MatchStep` per match: once for `find` and `match`, once per
+  replacement for `gsub` (an empty program matches once per boundary, the
+  next search starting at the next boundary, so `n + 1` replacements on an
+  `n`-byte subject pay `n + 1`). A call that runs no search (`init` past
+  the end, a `gsub` limit of zero) costs its unit. Captures, `gsub` output and reading the replacement are free; a
   `gsub` replacement that is a number, or a function or table result that is
   one, pays its rendering, and a template's `%N` naming a position capture
   pays one `NumberToText` per application (charged once the scan ends).
 - `gmatch`: its unit when the iterator is created, then the `MatchStep`s of
   each call. A leading `^`, which `gmatch` matches as a literal byte, runs
   the same steps as `%^`. An empty pattern's iterator runs no matcher and
-  charges nothing. A search that finds no match exhausts the iterator, so
+  charges one `MatchStep` per empty match it returns. A search that finds no match exhausts the iterator, so
   later calls run no matcher and charge nothing; an interrupted or refused
   search does not.
 - `format`: each directive's conversion as it renders (`%d`, `%i`, `%u`,

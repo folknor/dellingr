@@ -48,27 +48,34 @@ a codex spar, for the user to confirm or overturn:
   every operand is evaluated, unlike an explicit `tostring`) differs by
   construction and is not priced.
 
-Still open, from the ruling and before it:
+- **Empty matches and transforms (resolving the old "still open" list
+  under the principle):** a match is never free, so an empty pattern or
+  needle (plain or not) is one `MatchStep` per match, `n + 1` for an
+  empty-pattern `gsub` or `gmatch` over `n` bytes (the next search starts
+  at the next boundary); counts and positions are backed by their search,
+  counting itself is no event. `upper`, `lower` and `reverse` pay their own
+  unit per input byte (an empty string 0): it scales as a per-byte
+  spelling does but is not equal to any one spelling under every weighting,
+  since those spellings differ from each other.
 
-- Counts and positions an API promises with no charged event (empty-needle
-  `find`, empty-pattern `gsub` counts, position captures themselves): a
-  named event or an explicit free ruling.
-- Residue the schedule leaves: comparing a string against constant prefixes
-  identifies its first byte for free (`sub(s, 1, 1)` costs 1); branch trees
-  and lookup tables compute anything from free comparisons and reads.
-- `%c` produces any byte from a number, half of `string.char`, at one
-  `NumberToByte`. Keep it (and say in the README why `char` is excluded
-  while `%c` is not) or refuse it.
-- `upper`, `lower` and `reverse` cost 1 however long the string; a per-byte
-  price would match a `gsub("%l", map)` spelling.
-- A `find` that misses, or matches late, in a 10 KB string costs about one
-  unit per start position; model 8's up-front subject charge had mainly
-  mattered for anchored and early matches.
-- `examples/regenerate_corpus_cost.rs` refuses to rewrite costs for
-  unchanged source under an unchanged `COST_MODEL_VERSION`, while the
-  project's rule lets an unreleased version's goldens be rewritten in place;
-  this change regenerated it by removing the fixture first, the path the tool
-  takes for a missing file. Teach the tool which version is released.
+Found while resolving it:
+
+- `gsub`'s template `%N` position renderings are tallied and charged after
+  the scan, while a replacement function returning the same position pays
+  each rendering before the next search: equal totals, different admitted
+  prefixes under a finite budget (the "Admission" choice above).
+- `gsub` builds its output from pieces and charges no `Join` on any path,
+  while `table.concat` and `string.format` pay theirs; a spelling of the
+  same result through `table.concat` pays joins `gsub` does not.
+- Library index arithmetic is free where the Lua spelling pays an
+  arithmetic event: `sub`'s and `find`'s negative-index normalisation
+  (`len + idx`), `select(-k, ...)`, `find`'s `start + len - 1`. Probably
+  outside the principle as part of each function's specified operation;
+  record it in `docs/budget.md` or price it.
+- `append_capture_bytes` (`src/lua_std/string.rs`) renders a
+  `LuaCapture::Position` with no `NumberToText`, but both callers pass the
+  whole match, which is always `Bytes`; the arm looks unreachable and could
+  be removed.
 
 ### Housekeeping left from the `_G`-as-real-table change (2026-10-23)
 
