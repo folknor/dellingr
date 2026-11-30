@@ -595,10 +595,30 @@ top=2 values=["number=1234.0", "bytes=[115, 117, 114, 118, 105, 118, 111, 114]"]
 cost=3
 reuse=7 notifications=[]
 gsub budget=4
+Err(ErrorRepr { kind: BudgetExceeded { used: 4, budget: 4 }, line_num: 1, column: 0, context: Some(ErrorContext { name: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), reported: true }), stack_trace: [StackFrame { function_name: None, source: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), line: 1, defined_line: 0, tail_called: false }] })
+display=boundary-corpus:1: budget exceeded: used 4 cost with budget of 4
+stack traceback:
+	boundary-corpus:1: in main chunk
+kind=BudgetExceeded { used: 4, budget: 4 } source=Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]) position=1:0 traceback=[StackFrame { function_name: None, source: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), line: 1, defined_line: 0, tail_called: false }] vm_fault=None
+notifications=["boundary-corpus:1: budget exceeded: used 4 cost with budget of 4\nstack traceback:\n\tboundary-corpus:1: in main chunk"]
+top=2 values=["number=1234.0", "bytes=[115, 117, 114, 118, 105, 118, 111, 114]"] observed=nil
+cost=4
+reuse=7 notifications=[]
+gsub budget=5
+Err(ErrorRepr { kind: BudgetExceeded { used: 5, budget: 5 }, line_num: 1, column: 0, context: Some(ErrorContext { name: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), reported: true }), stack_trace: [StackFrame { function_name: None, source: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), line: 1, defined_line: 0, tail_called: false }] })
+display=boundary-corpus:1: budget exceeded: used 5 cost with budget of 5
+stack traceback:
+	boundary-corpus:1: in main chunk
+kind=BudgetExceeded { used: 5, budget: 5 } source=Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]) position=1:0 traceback=[StackFrame { function_name: None, source: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), line: 1, defined_line: 0, tail_called: false }] vm_fault=None
+notifications=["boundary-corpus:1: budget exceeded: used 5 cost with budget of 5\nstack traceback:\n\tboundary-corpus:1: in main chunk"]
+top=2 values=["number=1234.0", "bytes=[115, 117, 114, 118, 105, 118, 111, 114]"] observed=nil
+cost=5
+reuse=7 notifications=[]
+gsub budget=6
 Ok(())
 notifications=[]
 top=3 values=["number=1234.0", "bytes=[115, 117, 114, 118, 105, 118, 111, 114]", "bytes=[98, 98, 98]"] observed=nil
-cost=4
+cost=6
 reuse=7 notifications=[]
 insert budget=0
 Err(ErrorRepr { kind: BudgetExceeded { used: 0, budget: 0 }, line_num: 1, column: 0, context: Some(ErrorContext { name: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), reported: true }), stack_trace: [StackFrame { function_name: None, source: Some([98, 111, 117, 110, 100, 97, 114, 121, 45, 99, 111, 114, 112, 117, 115]), line: 1, defined_line: 0, tail_called: false }] })

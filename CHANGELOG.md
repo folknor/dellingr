@@ -19,8 +19,9 @@ replays.
   table writes; `..` pays one join per boundary and one number-to-text
   conversion per number operand, as do `tostring(n)`, `print(n)`, numeric
   `string.format` directives and number arguments to the string library;
-  `tonumber` of a string pays a text-to-number conversion; `string.format`
-  and `table.concat` pay their joins; `table.insert`, `table.remove`,
+  `tonumber` of a string pays a text-to-number conversion; `string.format`,
+  `table.concat` and `string.gsub` pay their joins (a `gsub` template's
+  position captures pay their rendering as they are written); `table.insert`, `table.remove`,
   `table.pack` and `table.move` pay per write and element; `math.abs` pays a
   negation only when it negates, and `math.min`/`math.max` are free.
   Nothing is constant-folded, so `60 * 1000` and `-5` are charged. Bytes read

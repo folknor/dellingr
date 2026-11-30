@@ -88,9 +88,14 @@ fn basic_native_charges_are_exact() {
         ("return string.match('', '')", 2),
         ("return string.gmatch('', '')", 1),
         ("return string.gsub('', '', '')", 2),
-        ("return string.gsub('abc', '', '-')", 5),
-        ("return string.gsub('abc', '', '-', 2)", 3),
-        ("return string.gsub('abc', '', function() end)", 5),
+        // Output pieces pay a join each but the first: `-a-b-c-` is seven
+        // pieces, `-a-bc` four (the unreplaced `bc` one run), and a kept
+        // empty match is still a piece. A template pays its own pieces
+        // minus one per application (`x`, `%0`, `y`: two).
+        ("return string.gsub('abc', '', '-')", 11),
+        ("return string.gsub('abc', '', '-', 2)", 6),
+        ("return string.gsub('abc', '', function() end)", 11),
+        ("return string.gsub('', '', 'x%0y')", 4),
         (
             "local n = 0 for _ in string.gmatch('abc', '') do n = n + 1 end",
             9,
@@ -406,6 +411,38 @@ fn table_concat_cost_is_identical_with_or_without_a_budget() {
             }
             assert_eq!(state.cost_used(), expected_cost, "{source}");
         }
+    }
+}
+
+/// A template writing a position capture and a function returning it are
+/// the same work: equal totals, and under every budget the same admitted
+/// prefix, since both pay each rendering and join before the next search.
+#[test]
+fn gsub_position_template_and_function_admit_the_same_prefix() {
+    let template = "return string.gsub('a b c', '()%a', '%1')";
+    let function = "return string.gsub('a b c', '()%a', f)";
+    let outcome = |source: &str, budget: Option<i64>| {
+        let mut state = State::new();
+        support::run(&mut state, "function f(p) return p end");
+        state
+            .set_cost_budget(budget.unwrap_or(i64::MAX))
+            .expect("the State is metered");
+        support::load(&mut state, source);
+        let result = state.call(ArgCount::Fixed(0), RetCount::Fixed(1));
+        let text = result
+            .is_ok()
+            .then(|| state.to_string(-1).expect("gsub returns a string"));
+        (text, state.cost_used())
+    };
+    let (text, total) = outcome(template, None);
+    assert_eq!(text.as_deref(), Some("1 3 5"));
+    assert_eq!(outcome(function, None), (text, total));
+    for budget in 0..=i64::try_from(total).expect("a small cost") {
+        assert_eq!(
+            outcome(template, Some(budget)),
+            outcome(function, Some(budget)),
+            "budget {budget}"
+        );
     }
 }
 

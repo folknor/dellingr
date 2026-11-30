@@ -42,8 +42,9 @@ a codex spar, for the user to confirm or overturn:
 - **Admission:** multi-event sites admit one unit at a time in the order the
   explicit spellings would; `string.format` and `table.concat` charge their
   joins once the result is built, so a size-cap failure pays no joins where
-  the split `..` would have paid the ones before it, and a failure partway
-  through a `gsub` scan pays no position-capture renderings. Crossing-point
+  the split `..` would have paid the ones before it (`gsub` admits its
+  renderings and joins per match, as its function-replacement spelling
+  does). Crossing-point
   order relative to other code (a fused `..` charging its conversion after
   every operand is evaluated, unlike an explicit `tostring`) differs by
   construction and is not priced.
@@ -57,25 +58,12 @@ a codex spar, for the user to confirm or overturn:
   unit per input byte (an empty string 0): it scales as a per-byte
   spelling does but is not equal to any one spelling under every weighting,
   since those spellings differ from each other.
-
-Found while resolving it:
-
-- `gsub`'s template `%N` position renderings are tallied and charged after
-  the scan, while a replacement function returning the same position pays
-  each rendering before the next search: equal totals, different admitted
-  prefixes under a finite budget (the "Admission" choice above).
-- `gsub` builds its output from pieces and charges no `Join` on any path,
-  while `table.concat` and `string.format` pay theirs; a spelling of the
-  same result through `table.concat` pays joins `gsub` does not.
-- Library index arithmetic is free where the Lua spelling pays an
-  arithmetic event: `sub`'s and `find`'s negative-index normalisation
-  (`len + idx`), `select(-k, ...)`, `find`'s `start + len - 1`. Probably
-  outside the principle as part of each function's specified operation;
-  record it in `docs/budget.md` or price it.
-- `append_capture_bytes` (`src/lua_std/string.rs`) renders a
-  `LuaCapture::Position` with no `NumberToText`, but both callers pass the
-  whole match, which is always `Bytes`; the arm looks unreachable and could
-  be removed.
+- **`gsub` output pays joins:** each nonempty unreplaced run and each
+  replacement is a piece, every piece but the first paying one `Join` once
+  built, plus each template application's own pieces minus one; library
+  index arithmetic (negative indices, `find`'s end bound, shift keys) is
+  part of each call's specified operation and charges no arithmetic event
+  (`docs/budget.md`, "The event schedule").
 
 ### Housekeeping left from the `_G`-as-real-table change (2026-10-23)
 

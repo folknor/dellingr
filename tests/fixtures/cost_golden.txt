@@ -14,7 +14,7 @@ run|loop_and_calls|200|local function f(a) return a + 1 end local s = 0 for i = 
 run|tables|404|local t = {} for i = 1, 50 do t[i] = i end local n = 0 for _, v in ipairs(t) do n = n + v end table.insert(t, 1, 0) table.concat(t, ',')
 # One table creation and rawset's table write.
 run|rawset|2|local t = {}; rawset(t, 1, 2)
-run|strings_and_patterns|73|local s = 'hello world from lua' local a = s:find('wor') local b = s:gsub('o', '0') local c = s:match('(%a+) (%a+)') local u = s:upper()
+run|strings_and_patterns|79|local s = 'hello world from lua' local a = s:find('wor') local b = s:gsub('o', '0') local c = s:match('(%a+) (%a+)') local u = s:upper()
 run|gmatch|55|local n = 0 for w in string.gmatch('one two three four', '%a+') do n = n + #w end for w in string.gmatch('a b', '%a+') do n = n + 1 end
 # The literal caret is matched as the one literal byte it is: one call unit,
 # 12 matcher steps and two adds.

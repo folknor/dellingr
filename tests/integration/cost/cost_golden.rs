@@ -225,7 +225,7 @@ fn fixture_fingerprint(fixture: &str) -> u64 {
 /// version's fingerprint after review. The last entry must match the current
 /// version and fingerprint, and fingerprints are unique across versions.
 /// The history starts at version 8, when this fixture replaced the in-test corpus.
-const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0x660e_2792_9c77_9ac7)];
+const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0x68f2_3709_6230_e689)];
 
 const PIN_CONSUMER_SOURCES: &[(&str, &str)] = &[
     ("cost_golden", include_str!("cost_golden.rs")),

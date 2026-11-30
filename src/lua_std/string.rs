@@ -147,6 +147,10 @@ fn pattern_runtime_error(
         .with_pattern_function(function)
 }
 
+/// Index normalisation here and in `lua_end_index` charges no arithmetic
+/// event, by decision: a relative index picks a coordinate convention and
+/// the call prices what it does with it (docs/budget.md, "The event
+/// schedule"). Arithmetic a script writes to compute an index pays its own.
 fn lua_start_index(len: usize, idx: i64) -> usize {
     let len = i64::try_from(len).expect("string length fits in i64");
     if idx >= 0 {
@@ -322,26 +326,6 @@ fn check_captures_finished(
     Ok(())
 }
 
-fn append_capture_bytes(
-    state: &mut State,
-    out: &mut Vec<u8>,
-    subject: &StringArg,
-    capture: LuaCapture,
-    function: StringPatternFunction,
-) -> Result<()> {
-    match capture {
-        LuaCapture::Bytes { start, end } => {
-            append_subject_range(state, out, subject, start..end)?;
-        }
-        LuaCapture::Position(offset) => {
-            let position = (offset + 1).to_string();
-            append_bytes(out, position.as_bytes())?;
-        }
-        LuaCapture::Unfinished => return Err(unfinished_capture_error(state, function)),
-    }
-    Ok(())
-}
-
 /// `append_bytes` for a range of the subject, read in place.
 fn append_subject_range(
     state: &State,
@@ -426,19 +410,29 @@ fn gsub_stop_error(state: &State, stop: GsubStop) -> Error {
 /// invalid escape. Nothing is validated ahead of use: a capture or escape
 /// fails only when an application reaches it, after the output before it
 /// is appended, so a call with no match never looks at the replacement.
+///
+/// The application's own events are admitted on the scan's meter as they
+/// happen: a position capture's `NumberToText` once its digits are written
+/// (as a replacement function returning it pays after its result is
+/// appended), then one `Join` per boundary between the template's pieces
+/// (each maximal literal run, `%%` inside it, and each `%N`), once the
+/// application is built, as `string.format` counts its template.
 fn apply_string_replacement(
     out: &mut Vec<u8>,
     repl: &[u8],
     subject: &[u8],
     n_captures: usize,
     capture: impl Fn(usize) -> LuaCapture,
-    rendered: &mut u64,
+    meter: &mut CostMeter<'_>,
+    weights: GsubWeights,
 ) -> std::result::Result<(), GsubStop> {
     let mut i = 0usize;
+    let mut pieces = 0u64;
     // bounded: one pass over the replacement's bytes. The scans that apply
     // it repeatedly poll once per application (the empty-pattern position
     // loop, the matcher, `scan_subslice`).
     while i < repl.len() {
+        pieces += 1;
         if repl[i] != b'%' || repl.get(i + 1) == Some(&b'%') {
             i = append_literal_run(out, repl, i)?;
             continue;
@@ -454,15 +448,62 @@ fn apply_string_replacement(
         } else {
             return Err(GsubStop::InvalidCapture(idx));
         };
+        append_replacement_capture(out, subject, selected)?;
         if matches!(selected, LuaCapture::Position(_)) {
             // A position written as decimal digits is a number rendered as
             // text, as a replacement function returning it would be.
-            *rendered += 1;
+            admit_raw(meter, weights.render)?;
         }
-        append_replacement_capture(out, subject, selected)?;
         i += 2;
     }
+    // bounded: one join per template piece, at most the template's length.
+    for _ in 1..pieces {
+        admit_raw(meter, weights.join)?;
+    }
     Ok(())
+}
+
+/// Admit one unit of another charge, of weight `weight`, on a scan's meter.
+fn admit_raw(meter: &mut CostMeter<'_>, weight: u64) -> std::result::Result<(), GsubStop> {
+    if meter.consume(weight) {
+        Ok(())
+    } else {
+        Err(GsubStop::Match(MatchError::BudgetExceeded))
+    }
+}
+
+/// The weights of the events a string-replacement scan admits on its
+/// matcher's meter besides the matcher's own.
+#[derive(Clone, Copy)]
+struct GsubWeights {
+    join: u64,
+    render: u64,
+}
+
+/// What a string-replacement scan is given besides its strings, meter and
+/// interrupt flag.
+#[derive(Clone, Copy)]
+struct GsubScanTerms {
+    weights: GsubWeights,
+    max_replacements: Option<usize>,
+}
+
+/// The output pieces `gsub` has built, for its joins (docs/budget.md,
+/// "Native charges"): each nonempty run of unreplaced subject bytes and each
+/// accepted replacement (an empty one, or the whole match a nil result
+/// keeps, included) is a piece, and every piece but the first pays one
+/// `Join` once it is built. A call with no replacement returns its subject
+/// and pays none.
+#[derive(Default)]
+struct GsubPieces {
+    started: bool,
+}
+
+impl GsubPieces {
+    /// Record a piece just built: whether it pays a join.
+    fn joined(&mut self) -> bool {
+        std::mem::replace(&mut self.started, true)
+    }
 }
 
 /// Append the replacement's literal run from `start`: its bytes up to the
@@ -539,9 +580,6 @@ struct GsubScan {
     result: Vec<u8>,
     copied: usize,
     count: usize,
-    /// Position captures the template wrote as digits: `NumberToText`
-    /// events, charged once the scan's borrow has ended.
-    rendered: u64,
 }
 
 /// `string.gsub` with a string or number replacement. No Lua runs during
@@ -560,20 +598,20 @@ fn gsub_with_string(
     max_replacements: Option<usize>,
 ) -> Result<u8> {
     let repl = rendered_string_arg(state, 3)?;
+    let terms = GsubScanTerms {
+        weights: GsubWeights {
+            join: state.charge_weight(Charge::Join),
+            render: state.charge_weight(Charge::NumberToText),
+        },
+        max_replacements,
+    };
     let result = state.take_result_buffer();
     let scanned = if string_arg_len(state, pattern)? == 0 {
         state.with_string_arg_slices(
             [s, &repl],
             Charge::MatchStep,
             |[subject, repl], mut meter, interrupt| {
-                gsub_empty_with_string(
-                    result,
-                    subject,
-                    repl,
-                    &mut meter,
-                    interrupt,
-                    max_replacements,
-                )
+                gsub_empty_with_string(result, subject, repl, &mut meter, interrupt, terms)
             },
         )?
     } else if crate::patterns::is_plain(state.string_arg_bytes(pattern)?) {
@@ -581,15 +619,7 @@ fn gsub_with_string(
             [s, pattern, &repl],
             Charge::ScanCompare,
             |[subject, needle, repl], mut meter, interrupt| {
-                gsub_plain_with_string(
-                    result,
-                    subject,
-                    needle,
-                    repl,
-                    &mut meter,
-                    interrupt,
-                    max_replacements,
-                )
+                gsub_plain_with_string(result, subject, needle, repl, &mut meter, interrupt, terms)
             },
         )?
     } else {
@@ -605,13 +635,12 @@ fn gsub_with_string(
                     repl,
                     &mut meter,
                     interrupt,
-                    max_replacements,
+                    terms,
                 )
             },
         )?
     };
     let scan = scanned.map_err(|stop| gsub_stop_error(state, stop))?;
-    state.charge_units(Charge::NumberToText, scan.rendered)?;
     finish_gsub(state, s, scan.result, scan.copied, scan.count)
 }
 
@@ -648,10 +677,18 @@ fn gsub_empty_with_string(
     repl: &[u8],
     meter: &mut CostMeter<'_>,
     interrupt: &AtomicBool,
-    max_replacements: Option<usize>,
+    terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
+    let GsubScanTerms {
+        weights,
+        max_replacements,
+    } = terms;
     result.reserve(subject.len());
     let mut count = 0usize;
+    let mut pieces = GsubPieces::default();
+    // Whether the last subject byte appended extends a run already counted
+    // as a piece (no replacement since).
+    let mut run_open = false;
     for i in 0..=subject.len() {
         // A safepoint per position: a long replacement of empty captures
         // applies once per subject byte, and positions past the limit run
@@ -667,19 +704,29 @@ fn gsub_empty_with_string(
                 subject,
                 1,
                 |_| LuaCapture::Bytes { start: i, end: i },
-                &mut 0,
+                meter,
+                weights,
             )?;
+            if pieces.joined() {
+                admit_raw(meter, weights.join)?;
+            }
+            run_open = false;
             count += 1;
         }
         if i < subject.len() {
             append_bytes(&mut result, &subject[i..=i])?;
+            if !run_open {
+                run_open = true;
+                if pieces.joined() {
+                    admit_raw(meter, weights.join)?;
+                }
+            }
         }
     }
     Ok(GsubScan {
         result,
         copied: subject.len(),
         count,
-        rendered: 0,
     })
 }
 
@@ -692,10 +739,15 @@ fn gsub_plain_with_string(
     repl: &[u8],
     meter: &mut CostMeter<'_>,
     interrupt: &AtomicBool,
-    max_replacements: Option<usize>,
+    terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
+    let GsubScanTerms {
+        weights,
+        max_replacements,
+    } = terms;
     let mut pos = 0usize;
     let mut count = 0usize;
+    let mut pieces = GsubPieces::default();
     // safepoint: every iteration searches with `scan_subslice`, which polls
     // once per candidate, and a match advances past a non-empty needle.
     while pos < subject.len() {
@@ -715,14 +767,21 @@ fn gsub_plain_with_string(
             result.reserve(subject.len());
         }
         append_bytes(&mut result, &subject[pos..start])?;
+        if start > pos && pieces.joined() {
+            admit_raw(meter, weights.join)?;
+        }
         apply_string_replacement(
             &mut result,
             repl,
             subject,
             1,
             |_| LuaCapture::Bytes { start, end },
-            &mut 0,
+            meter,
+            weights,
         )?;
+        if pieces.joined() {
+            admit_raw(meter, weights.join)?;
+        }
         pos = end;
         count += 1;
     }
@@ -730,7 +789,6 @@ fn gsub_plain_with_string(
         result,
         copied: pos,
         count,
-        rendered: 0,
     })
 }
 
@@ -744,13 +802,17 @@ fn gsub_lua_with_string(
     repl: &[u8],
     meter: &mut CostMeter<'_>,
     interrupt: &AtomicBool,
-    max_replacements: Option<usize>,
+    terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
+    let GsubScanTerms {
+        weights,
+        max_replacements,
+    } = terms;
     let s_len = subject.len();
     let mut pos = 0usize;
     let mut copied = 0usize;
     let mut count = 0usize;
-    let mut rendered = 0u64;
+    let mut pieces = GsubPieces::default();
     let anchored = matcher.is_anchored();
     let mut lastmatch = None;
     // safepoint: every iteration runs the matcher, whose first step polls
@@ -778,14 +840,21 @@ fn gsub_lua_with_string(
             result.reserve(s_len);
         }
         append_bytes(&mut result, &subject[copied..range.start])?;
+        if range.start > copied && pieces.joined() {
+            admit_raw(meter, weights.join)?;
+        }
         apply_string_replacement(
             &mut result,
             repl,
             subject,
             matcher.num_matches(),
             |i| matcher.capture(i),
-            &mut rendered,
+            meter,
+            weights,
         )?;
+        if pieces.joined() {
+            admit_raw(meter, weights.join)?;
+        }
         count += 1;
         pos = range.end;
         copied = range.end;
@@ -798,7 +867,6 @@ fn gsub_lua_with_string(
         result,
         copied,
         count,
-        rendered,
     })
 }
 
@@ -809,6 +877,7 @@ fn append_function_replacement(
     state: &mut State,
     out: &mut Vec<u8>,
     subject: &StringArg,
+    whole: std::ops::Range<usize>,
     captures: &[LuaCapture],
 ) -> Result<()> {
     let args = if captures.len() > 1 {
@@ -839,13 +908,7 @@ fn append_function_replacement(
     let keep_original = gsub_replacement_keeps_original(state, -1);
     if keep_original {
         state.pop(1)?;
-        append_capture_bytes(
-            state,
-            out,
-            subject,
-            captures[0],
-            StringPatternFunction::Gsub,
-        )?;
+        append_subject_range(state, out, subject, whole)?;
     } else {
         append_gsub_result(state, out, 1)?;
     }
@@ -873,6 +936,7 @@ fn append_gsub_replacement(
     out: &mut Vec<u8>,
     repl_type: &LuaType,
     subject: &StringArg,
+    whole: std::ops::Range<usize>,
     captures: &[LuaCapture],
 ) -> Result<()> {
     // String and number replacements take `gsub_with_string`; only a table
@@ -894,13 +958,7 @@ fn append_gsub_replacement(
             let keep_original = gsub_replacement_keeps_original(state, -1);
             if keep_original {
                 state.pop(2)?;
-                append_capture_bytes(
-                    state,
-                    out,
-                    subject,
-                    captures[0],
-                    StringPatternFunction::Gsub,
-                )?;
+                append_subject_range(state, out, subject, whole)?;
             } else {
                 append_gsub_result(state, out, 2)?;
             }
@@ -908,7 +966,7 @@ fn append_gsub_replacement(
         _ => {
             crate::native_call!(
                 "append_gsub_replacement->append_function_replacement",
-                append_function_replacement(state, out, subject, captures)
+                append_function_replacement(state, out, subject, whole, captures)
             )?;
         }
     }
@@ -1253,6 +1311,10 @@ fn gsub_empty_pattern(
     let mut result = state.take_result_buffer();
     result.reserve(s_len);
     let mut count = 0usize;
+    let mut pieces = GsubPieces::default();
+    // Whether the last subject byte appended extends a run already counted
+    // as a piece (no replacement since).
+    let mut run_open = false;
     for i in 0..=s_len {
         // A safepoint per position: no matcher runs here, and a long
         // template of empty captures applies once per subject byte.
@@ -1262,12 +1324,18 @@ fn gsub_empty_pattern(
             let captures = [LuaCapture::Bytes { start: i, end: i }];
             crate::native_call!(
                 "gsub_empty_pattern->append_gsub_replacement",
-                append_gsub_replacement(state, &mut result, repl_type, s, &captures)
+                append_gsub_replacement(state, &mut result, repl_type, s, i..i, &captures)
             )?;
+            charge_gsub_piece(state, &mut pieces)?;
+            run_open = false;
             count += 1;
         }
         if i < s_len {
             append_subject_range(state, &mut result, s, i..i + 1)?;
+            if !run_open {
+                run_open = true;
+                charge_gsub_piece(state, &mut pieces)?;
+            }
         }
     }
 
@@ -1291,6 +1359,7 @@ fn gsub_plain_pattern(
     let mut result = state.take_result_buffer();
     let mut pos = 0usize;
     let mut count = 0usize;
+    let mut pieces = GsubPieces::default();
 
     // safepoint: every iteration searches with `find_subslice`, which polls
     // once per candidate, and a match advances past a non-empty pattern.
@@ -1309,12 +1378,16 @@ fn gsub_plain_pattern(
             result.reserve(s_len);
         }
         append_subject_range(state, &mut result, s, pos..start)?;
+        if start > pos {
+            charge_gsub_piece(state, &mut pieces)?;
+        }
 
         let captures = [LuaCapture::Bytes { start, end }];
         crate::native_call!(
             "gsub_plain_pattern->append_gsub_replacement",
-            append_gsub_replacement(state, &mut result, repl_type, s, &captures)
+            append_gsub_replacement(state, &mut result, repl_type, s, start..end, &captures)
         )?;
+        charge_gsub_piece(state, &mut pieces)?;
 
         pos = end;
         count += 1;
@@ -1327,6 +1400,14 @@ fn gsub_plain_pattern(
 /// `copied` on), and the replacement count. With no replacement the output
 /// is the subject itself, returned as the value it already is (a number's
 /// rendering interned), so the call copies, interns and collects nothing.
+/// Admit the join a `gsub` piece just built pays, if any (`GsubPieces`).
+fn charge_gsub_piece(state: &mut State, pieces: &mut GsubPieces) -> Result<()> {
+    if pieces.joined() {
+        state.charge_units(Charge::Join, 1)?;
+    }
+    Ok(())
+}
+
 fn finish_gsub(
     state: &mut State,
     s: &StringArg,
@@ -1341,6 +1422,10 @@ fn finish_gsub(
     } else {
         let s_len = string_arg_len(state, s)?;
         append_subject_range(state, &mut result, s, copied..s_len)?;
+        if copied < s_len {
+            // The tail follows at least one replacement, so it pays its join.
+            state.charge_units(Charge::Join, 1)?;
+        }
         state.set_top(0)?;
         state.push_result_buffer(result)?;
     }
@@ -1370,6 +1455,7 @@ fn gsub_lua_pattern(
     // `pos` are pending, appended at the next match or at the end.
     let mut copied = 0usize;
     let mut count = 0usize;
+    let mut pieces = GsubPieces::default();
     let anchored = program.is_anchored();
     // Lua 5.4 empty-match semantics (`lastmatch`): a match is rejected
     // when it is empty and ends where the previous accepted match ended,
@@ -1410,6 +1496,9 @@ fn gsub_lua_pattern(
             result.reserve(s_len);
         }
         append_subject_range(state, &mut result, s, copied..range.start)?;
+        if range.start > copied {
+            charge_gsub_piece(state, &mut pieces)?;
+        }
         // The capture buffer is reused across matches and is the only copy
         // of the captures: the search wrote it and kept no slots of its own.
         // Both replacement arms take the same slice, and a function
@@ -1417,8 +1506,9 @@ fn gsub_lua_pattern(
         // window.
         crate::native_call!(
             "gsub_lua_pattern->append_gsub_replacement",
-            append_gsub_replacement(state, &mut result, repl_type, s, &captures)
+            append_gsub_replacement(state, &mut result, repl_type, s, range.clone(), &captures)
         )?;
+        charge_gsub_piece(state, &mut pieces)?;
         count += 1;
         pos = range.end;
         copied = range.end;

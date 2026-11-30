@@ -53,7 +53,10 @@ Each event is one `Charge`, weight 1 under the default model:
   k - 1 (`"" .. s` pays 1); a `string.format` template pays its pieces minus
   one, by its grammar (each maximal literal run, `%%` escapes inside it, and
   each directive); `table.concat` pays its pieces minus one, a given
-  separator (an explicit `""` included) counted as a piece.
+  separator (an explicit `""` included) counted as a piece; `gsub` pays its
+  output's pieces minus one (each nonempty run of unreplaced subject bytes
+  and each replacement) plus, per template application, that template's
+  pieces minus one by `string.format`'s grammar (each `%N` a piece).
 - **Substring** (`Substring`): `string.sub`, and `%s` with a precision.
 - **Number to byte** (`NumberToByte`): `string.format`'s `%c`.
 - **Pattern matcher step** and **substring scan comparison** (`MatchStep`,
@@ -77,6 +80,18 @@ count is backed by the matcher steps or scan comparisons of its match, and
 a match is never free: matching the empty pattern (or an empty needle,
 plain or not) at a position is one `MatchStep`. Counting itself is not an
 event, as `#` and `select("#", ...)` are not.
+
+Index arithmetic inside a call is part of its specified operation and
+charges no arithmetic event: a negative index read from the end (`sub`,
+`find`, `match`, `gmatch` `init`, `select(-k, ...)`), the end bound `find`
+returns, and the keys a positional `table.insert` or `table.remove` shifts
+through. A relative index picks a coordinate convention; the call prices
+what it then does (its extraction, search or writes). Arithmetic the script
+writes to compute an index pays its own events (`s:sub(#s + i + 1)` pays two
+`Add`s that `s:sub(i)` does not), as the two are different spellings, not
+the same operation. The one exception is the two-argument
+`table.insert(t, v)`, whose operation is defined as the append
+`t[#t + 1] = v` and pays its `Add`.
 
 Outside the rule by its own terms: comparing a string against constant
 prefixes identifies its first byte for free (`sub(s, 1, 1)` costs 1), and
@@ -110,6 +125,9 @@ does not price this and does not try to.
   runs (all at once when they fit the pending batch, which nothing below the
   threshold can refuse); `string.format` and `table.concat` charge each
   conversion as its piece renders and their joins once the result is built;
+  `gsub` admits its steps as it searches, a template's position rendering as
+  it is written and the template's joins once the application is built, and
+  each output piece's join once that piece is built, before the next search;
   a library write is admitted before it is made, and a shift a budget stops
   partway leaves the writes it paid for, as the hand-written loop would.
 - Loading a snapshot restores the saved counters. Call `set_cost_budget`
@@ -398,10 +416,14 @@ A number argument pays one `NumberToText` when it is rendered:
   replacement for `gsub` (an empty program matches once per boundary, the
   next search starting at the next boundary, so `n + 1` replacements on an
   `n`-byte subject pay `n + 1`). A call that runs no search (`init` past
-  the end, a `gsub` limit of zero) costs its unit. Captures, `gsub` output and reading the replacement are free; a
-  `gsub` replacement that is a number, or a function or table result that is
-  one, pays its rendering, and a template's `%N` naming a position capture
-  pays one `NumberToText` per application (charged once the scan ends).
+  the end, a `gsub` limit of zero) costs its unit. Captures and reading the
+  replacement are free; a `gsub` replacement that is a number, or a function
+  or table result that is one, pays its rendering, and a template's `%N`
+  naming a position capture pays one `NumberToText` per application, as it
+  is written. `gsub` output pays its `Join`s ("The event schedule"): a
+  nonempty unreplaced run and each replacement (an empty one, or the whole
+  match a `nil`/`false` result keeps) is a piece, and a call with no
+  replacement returns its subject and pays none.
 - `gmatch`: its unit when the iterator is created, then the `MatchStep`s of
   each call. A leading `^`, which `gmatch` matches as a literal byte, runs
   the same steps as `%^`. An empty pattern's iterator runs no matcher and

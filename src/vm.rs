@@ -840,6 +840,13 @@ impl State {
         self.cost.charge_meter(charge)
     }
 
+    /// The cost of one unit of `charge` (0 when costing is off), for a scan
+    /// that holds a meter for one charge and admits another one on it raw
+    /// (`CostMeter::consume`), so both compete for the same budget in order.
+    pub(crate) fn charge_weight(&self, charge: Charge) -> u64 {
+        self.cost.weight(charge)
+    }
+
     /// The pending opcode cost at which dispatch settles its batch: the
     /// batching interval, lowered to what a configured budget has left so
     /// batching never hides its exhaustion.
