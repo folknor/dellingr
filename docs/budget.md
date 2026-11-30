@@ -17,7 +17,10 @@ control flow are not events and are free.
 
 Nothing is constant-folded: `60 * 1000` performs the multiplication at
 runtime and costs what `local k = 60; x = k * 1000` costs, and `-5` is a
-negation of `5`, like `-k`.
+negation of `5`, like `-k`. Every such operation is charged at its own
+site each time it runs. Inside a typed loop region the VM may compute a
+value from literals once per entry and reuse it on later passes; that
+saves time only, and changes no charge, refusal point or result.
 
 ## The event schedule
 

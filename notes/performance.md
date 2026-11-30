@@ -189,81 +189,18 @@ measured, and every payoff is a hypothesis. "Rewrite" and "local" are the
 hunters' own classifications. Where two hunters proposed different
 redesigns for one bottleneck, the entry records both.
 
-## PERF-005 - Literal arithmetic re-evaluated every pass in typed regions
+## PERF-005 - Literal arithmetic re-evaluated in control and call regions
 
-Raised by both literal hunters.
+Raised by both literal hunters; narrowed by the value program
+(`FastPass` in `src/vm/numeric_loop.rs`), which evaluates literal
+operations once per entry for straight-line loop regions without calls.
 
-**Bottleneck:** `constants.lua`'s loop is a typed region, so the hot path is
-`run_passes`' fast branch, not canonical dispatch. With folding gone its body
-is 16 `LoopOp`s per pass instead of 5 (`LOAD_NUM` plus an `RK` op for each
-literal pair, `LOAD_NUM` plus `UNM` for `-5`), and ten of them recompute the
-same values every iteration. The recognizer translates canonical
-instructions one to one and never rewrites the body; the fast path is tied
-to the exact path's granularity although it charges only `body.weight` once
-per pass.
-
-**Redesigns (two accounts):**
-
-- Opus: after `Layout::finish`, an optimization pass produces `fast_ops`, a
-  static write mask and entry seeds, leaving `ops` and `charges` untouched
-  for the exact path. It evaluates constant-operand ops with the runtime's
-  own functions (bit-identical, NaN and -0 included), drops writes a later
-  write in the same segment overwrites, and seeds loop-invariant constant
-  registers once. `constants.lua` becomes five accumulator updates.
-  `NumericLeaf::eval` can use the same pass. Afterwards: `MOVE` propagation,
-  CSE without reassociation, superinstructions.
-- Codex: two linked products from admitted bytecode, a value program
-  (reaching numeric definitions, literal chains evaluated once, constants
-  lowered before mirror slots are assigned so they stop consuming the
-  32-slot limit) and a charge schedule keeping every original event in order
-  with its cursor. Hand the one pass that can contain a refusal to canonical
-  execution with exactly the preceding passes charged. Keep accumulator
-  updates separate (merging them changes rounding and the refused states). A
-  higher-ceiling follow-up: compile profitable regions to straight-line
-  machine code with a real back edge, after benchmarking the first rewrite.
-
-**Payoff:** removes 11 of 16 evaluated ops per pass here; generalizes to
-literal chains (powers, modulo) in any region body.
-
-**Risks:** mirror slot pressure (skip a fold when full); segment boundaries
-at branch targets; the `written` mask in control regions; guarded registers
-must not be seeded; state reconstruction at handoffs (register reuse, joins,
-captures, clearing stale heap roots at the first taken back edge); the
-literal interner shares a key for both zeros, so synthesized results need
-their own; signed zero and canonical NaN.
-
-**Classification:** rewrite, high conviction (both).
-
-## PERF-006 - Literal chains cost extra dispatches in canonical execution
-
-Raised by the Opus literal hunter (rewrite) and the codex literal hunter
-(local).
-
-**Bottleneck:** outside typed regions (while loops, ordinary bodies, bodies
-with non-leaf calls, constructors) `60 * 1000` is `LOAD_NUM` plus `MUL_RK`,
-`-5` is `LOAD_NUM` plus `UNM`, and `2 * 3 * 7` is three instructions, each a
-full dispatch plus a fixed-cost accrue. Removing the value fold also removed
-the dispatch saving because charges were derived from opcodes.
-
-**Redesigns:**
-
-- Opus: `LOAD_FOLDED a k bundle`. The compiler evaluates the literal subtree
-  with the runtime's functions; the instruction carries the subtree's charges
-  in source order (about four inline in the spare bits, a per-chunk table for
-  longer chains); dispatch accrues each in order and writes the register.
-  Split bundles at line changes so a refusal reports the same line. Needs an
-  `OpcodeCharge::Bundle` for `analyze_cost`, a verifier change and a
-  `FORMAT_VERSION` bump; a sibling `RK` form covers `sum + -5`.
-- Codex: constant-constant arithmetic forms and a constant-source negate,
-  as derived execution forms rather than persisted opcodes, removing the
-  `LOAD_NUM` copies but not the per-pass computation.
-
-**Risks:** exact refusal inside a bundle; the `cost-fold-cap` trace
-records charges per ip and would need a bundle-aware mapping; number-pool
-overflow falls back to unfolded emission; the `FOR_PREP` pinned-write peek in
-`template_init_run` matches `OP_LOAD_NUM` and must accept the new form.
-
-**Classification:** Opus rewrite, high conviction; codex local.
+**Residue:** bodies run by `run_control_region` (branches, indexed reads,
+records, nested loops) and straight-line bodies with leaf calls still
+evaluate literal chains every pass, and `NumericLeaf` bodies every call.
+These passes have mid-pass exits, so a value program there needs every
+register materialized at each exit point (a segment rule), not only at the
+pass end. Build it when a registered workload spends time on such a body.
 
 ## PERF-007 - The pattern matcher's per-search setup and scalar stepping
 
@@ -479,6 +416,10 @@ Medium or small, each the hunter's own:
   (Opus strings).
 - Plain search computes a candidate's full prefix before learning how much
   the budget admits (codex cost and strings).
+
+- A doc paragraph sits on the wrong item near `finish_gsub` in
+  `src/lua_std/string.rs`, and a paragraph in `reference/performance.md` sits
+  in the wrong section (found by the native-kernel charging scout).
 
 ## PERF-015 - Residue of the one-live-balance meter
 

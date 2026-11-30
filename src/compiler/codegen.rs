@@ -1178,7 +1178,21 @@ impl Generator<'_> {
         let (operands, b, c, left) = match (left, rhs) {
             (Val::Num(lhs), Val::Num(rhs_idx)) => {
                 // Two literal operands: the parser never folds, so the
-                // operation runs, and is charged, at runtime.
+                // operation runs, and is charged, at runtime. A
+                // constant-constant opcode (or `-k`) was weighed and not
+                // built: it saves only the free `LOAD_NUM` dispatch, which
+                // overlaps its consumer (the fused literal load measured
+                // flat, at `Suffix::Index` below), and it would drop the
+                // scratch register's write before the charge that can
+                // refuse. A charge bundle in one instruction breaks the one
+                // charge per instruction static analysis and the cost trace
+                // read. If a workload ever spends time on literal chains
+                // outside typed regions, the shape is a sparse plan keyed
+                // by the chain's first pc, entered only when its whole
+                // charge sequence fits, restoring every register write
+                // (scratch included), with canonical dispatch as the
+                // fallback. Typed regions already compute literal values
+                // once per entry (`FastPass` in `vm/numeric_loop.rs`).
                 let reg = self.next_reg(Val::Num(lhs))?;
                 (ArithOperands::RegConst, reg, rhs_idx, Val::Reg(reg))
             }

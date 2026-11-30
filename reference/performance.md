@@ -1195,6 +1195,17 @@ it held.
   4.8 / 4.6 s to 4.4 / 4.4 / 4.5 s, `arithmetic` 1.9 s flat. No corpus cost
   row moved.
 
+## Literal values computed once per region entry, 2026-11-30
+
+A straight-line typed loop region without calls evaluates operations over
+literals once per entry (`FastPass` in `src/vm/numeric_loop.rs`) and keeps
+every charge per pass; `constants`' pass runs 6 operations instead of 16.
+Matched interleaved `--commit` pair on bygg, d664e22 against 6d71be5 (this
+change's code; the landed commit amended it with this note), 3
+rounds, one iteration per cell, count-only meter (invocation bba59306):
+`constants` median 1171 to 1004 ms, faster in all 3 pairs. No corpus cost
+row moved.
+
 ## Key-position hints for dynamic string keys, 2026-11-24
 
 A `GET_TABLE` site with a string key keeps the position its key last sat

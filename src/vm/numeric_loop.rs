@@ -290,6 +290,152 @@ struct Body {
     /// or method calls on a record, so it runs through
     /// `State::run_control_region` rather than as a straight line.
     control: bool,
+    /// The value program a straight-line loop without calls runs on a pass
+    /// whose charges were debited at once (`FastPass`). `None` when nothing
+    /// in the body is computed from literals alone, or the computed values
+    /// would not fit the mirror.
+    fast: Option<FastPass>,
+}
+
+/// A straight-line, call-free loop body with every operation whose
+/// operands are literals (directly or through registers written from
+/// literals earlier in the same pass) evaluated once per region entry
+/// instead of once per pass.
+///
+/// Only a pass whose whole weight was debited at once runs it, and such a
+/// pass observes nothing between its start and the back edge: no exit, no
+/// individual charge, no poll. So only the register and capture slots at
+/// the pass's end must equal what `ops` leaves there, and they do:
+/// - `prologue` writes computed mirror slots, numbered after the constant
+///   slots, that nothing else writes. Each is one of the body's own
+///   operations over literal slots or earlier computed slots, through the
+///   same `eval`, so it holds the bits that operation produces on every
+///   pass. It runs on the first such pass of an entry, so an entry that
+///   only charges per operation computes nothing extra.
+/// - `ops` holds every other operation in body order, each reading the
+///   slot holding its operand's value at that point: a register written
+///   from a literal earlier in the pass is read from that value's slot.
+///   No operation is merged, reordered or reassociated, so accumulator
+///   updates keep their rounding.
+/// - `ops` ends with one copy per register whose last write was folded,
+///   from its value's slot, so the back edge reads, publishes and keeps
+///   what canonical execution left. Nothing is assumed about a register
+///   at a pass's start: the previous pass, the back edge or the entry
+///   wrote it.
+///
+/// The charges are the body's own (`Body::weight`, `Body::record_charges`)
+/// and a pass that does not fit runs `Body::ops` with its per-operation
+/// charges, so no charge, cursor or refusal moves.
+#[derive(Debug)]
+struct FastPass {
+    prologue: Box<[LoopOp]>,
+    ops: Box<[LoopOp]>,
+    /// Every slot `Body::ops` writes in one pass, which `written` gains.
+    writes: u32,
+}
+
+impl FastPass {
+    fn build(body: &Body) -> Option<Self> {
+        if body.control || !body.calls.is_empty() {
+            return None;
+        }
+        let registers = body.registers.len();
+        let mut next = registers + body.constants.len();
+        // Constant slots holding literals, then computed slots: values fixed
+        // for the whole entry.
+        let mut fixed = [false; MIRROR_SLOTS];
+        // bounded: at most MIRROR_SLOTS constants
+        for &(slot, constant) in &body.constants {
+            if let Constant::Number(_) = constant {
+                fixed[at(slot)] = true;
+            }
+        }
+        // Per register slot, the fixed slot holding its value at this point
+        // of the pass, if its last write was folded.
+        let mut known: [Option<u8>; MIRROR_SLOTS] = [None; MIRROR_SLOTS];
+        let resolve = |known: &[Option<u8>; MIRROR_SLOTS], slot: u8| {
+            if usize::from(slot) < registers {
+                known[at(slot)].unwrap_or(slot)
+            } else {
+                slot
+            }
+        };
+        let mut prologue: Vec<LoopOp> = Vec::new();
+        let mut ops: Vec<LoopOp> = Vec::new();
+        let mut folded = false;
+        // bounded: one pass over the region body's operations
+        for op in &body.ops {
+            let b = resolve(&known, op.b);
+            let c = resolve(&known, op.c);
+            let unary = matches!(op.kind, OpKind::Copy | OpKind::Unm);
+            let foldable = matches!(op.kind, OpKind::Arith(_) | OpKind::Unm | OpKind::Copy)
+                && usize::from(op.a) < registers
+                && fixed[at(b)]
+                && (unary || fixed[at(c)]);
+            if !foldable {
+                ops.push(LoopOp { b, c, ..*op });
+                if usize::from(op.a) < registers {
+                    known[at(op.a)] = None;
+                }
+                continue;
+            }
+            folded = true;
+            let value = if let OpKind::Copy = op.kind {
+                b
+            } else {
+                let c = if unary { b } else { c };
+                // The same operation over the same slots computes the same
+                // bits, so one computed slot serves both.
+                let same = |p: &LoopOp| {
+                    let kind = match (p.kind, op.kind) {
+                        (OpKind::Arith(x), OpKind::Arith(y)) => x == y,
+                        (OpKind::Unm, OpKind::Unm) => true,
+                        _ => false,
+                    };
+                    kind && p.b == b && p.c == c
+                };
+                match prologue.iter().find(|p| same(p)) {
+                    Some(p) => p.a,
+                    None => {
+                        if next >= MIRROR_SLOTS {
+                            return None;
+                        }
+                        let slot = mirror_slot(next);
+                        next += 1;
+                        fixed[at(slot)] = true;
+                        prologue.push(LoopOp {
+                            kind: op.kind,
+                            a: slot,
+                            b,
+                            c,
+                        });
+                        slot
+                    }
+                }
+            };
+            known[at(op.a)] = Some(value);
+        }
+        if !folded {
+            return None;
+        }
+        // bounded: at most MIRROR_SLOTS registers
+        for (slot, value) in known.iter().enumerate().take(registers) {
+            if let Some(value) = *value {
+                ops.push(LoopOp {
+                    kind: OpKind::Copy,
+                    a: mirror_slot(slot),
+                    b: value,
+                    c: value,
+                });
+            }
+        }
+        let writes = body.ops.iter().fold(0u32, |mask, op| mask | 1 << op.a);
+        Some(Self {
+            prologue: prologue.into_boxed_slice(),
+            ops: ops.into_boxed_slice(),
+            writes,
+        })
+    }
 }
 
 /// A numeric `for` nested in a loop body: its `FOR_PREP` and `FOR_LOOP`
@@ -2157,6 +2303,7 @@ impl Layout {
                 inner: self.inner.into_boxed_slice(),
                 captures: captures.into_boxed_slice(),
                 control,
+                fast: None,
             },
             registers,
         ))
@@ -2285,7 +2432,8 @@ impl NumericLoop {
                 continue;
             }
             let tail = Layout::charge(cost, Instr::OP_FOR_LOOP, step_pc);
-            let (body, _) = layout.finish(4, tail)?;
+            let (mut body, _) = layout.finish(4, tail)?;
+            body.fast = FastPass::build(&body);
             return Some(Self {
                 prep,
                 body_pc: after,
@@ -2779,6 +2927,8 @@ impl State {
         let step_pc = region.step_pc;
         let mut written: u32 = 0;
         let mut published = false;
+        // The fast value program's computed slots hold their values.
+        let mut primed = false;
         // The call site whose callee is loaded and not yet called, which an
         // exit puts back in its register.
         let mut loaded: Option<usize> = None;
@@ -2795,10 +2945,25 @@ impl State {
                     #[cfg(feature = "cost-fold-cap")]
                     body.record_charges(FULL_PATH);
                 }
-                // bounded: one pass over the region body's operations
-                for op in &body.ops {
-                    x[at(op.a)] = eval(op, &x);
-                    written |= 1 << op.a;
+                if let Some(fast) = &body.fast {
+                    if !primed {
+                        // bounded: one pass over the computed slots
+                        for op in &fast.prologue {
+                            x[at(op.a)] = eval(op, &x);
+                        }
+                        primed = true;
+                    }
+                    // bounded: one pass over the value program's operations
+                    for op in &fast.ops {
+                        x[at(op.a)] = eval(op, &x);
+                    }
+                    written |= fast.writes;
+                } else {
+                    // bounded: one pass over the region body's operations
+                    for op in &body.ops {
+                        x[at(op.a)] = eval(op, &x);
+                        written |= 1 << op.a;
+                    }
                 }
             } else if !CALLS {
                 // bounded: one pass over the region body's operations and charges
@@ -4751,6 +4916,53 @@ mod tests {
     fn leaf(source: &str) -> bool {
         let chunk = crate::compiler::compile(source, None).expect("compiles");
         NumericLeaf::recognize(&chunk.nested[0], &cost()).is_some()
+    }
+
+    /// The fast value program of the only region of the first nested
+    /// function of `source`: (prologue operations, pass operations).
+    fn fast_pass(source: &str) -> Option<(usize, usize)> {
+        let chunk = crate::compiler::compile(source, None).expect("compiles");
+        let loops = NumericLoops::new(&chunk.nested[0], &cost()).loops;
+        assert_eq!(loops.len(), 1, "one region");
+        let fast = loops[0].body.fast.as_ref()?;
+        Some((fast.prologue.len(), fast.ops.len()))
+    }
+
+    #[test]
+    fn literal_operations_leave_the_pass_for_the_prologue() {
+        // constants.lua's body: sixteen operations, of which the five
+        // accumulator updates stay, and the scratch register's last literal
+        // value is copied back at the pass's end.
+        let constants = "local function f() local sum = 0 for i = 1, 9 do
+                sum = sum + 60 * 1000
+                sum = sum - 24 * 60
+                sum = sum + -5
+                sum = sum + 2 * 3 * 7
+                sum = sum + 1024 / 4
+            end return sum end";
+        assert_eq!(fast_pass(constants), Some((6, 6)));
+        // The integration differential's body (`literal_region_program`)
+        // takes the value program too.
+        let mixed = "local function f() local sum, last, k = 0.5, 0, 0
+            peek = function() return sum, last, k end
+            for i = 1, 30 do
+                sum = sum + 60 * 1000
+                k = 2 * 3 * 7
+                sum = sum - k + -5
+                k = i + 1
+                sum = sum + k
+                k = 7 % 3 ^ 2
+                last = (0 / 0) * 0 + 1
+                last = -(0 * -1) * 1
+                i = 2 ^ 0.5
+                sum = sum * 0.5 + i
+            end return sum end";
+        assert!(fast_pass(mixed).is_some());
+        // Nothing computed from literals alone: no value program.
+        assert_eq!(
+            fast_pass("local function f() local s = 0 for i = 1, 9 do s = s + i * 2 end end"),
+            None
+        );
     }
 
     #[test]

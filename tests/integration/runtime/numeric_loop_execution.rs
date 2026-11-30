@@ -132,6 +132,64 @@ fn numeric_loop_region_matches_canonical_dispatch_at_every_budget() {
     }
 }
 
+/// A loop whose body is mostly literal arithmetic: chains, a negated
+/// literal, a register written from literals then read and rewritten in
+/// the same pass, the loop variable overwritten, a NaN and a negative zero.
+/// The region's fast passes evaluate the literal parts once per entry, so
+/// this checks they leave every captured local, the meter and each refusal
+/// where canonical dispatch does.
+fn literal_region_program(twin: &str) -> String {
+    format!(
+        r#"
+        local up = 0
+        function run()
+            local sum, last, k = 0.5, 0, 0
+            peek = function() return sum, last, k end
+            for i = 1, 30 do
+                sum = sum + 60 * 1000
+                k = 2 * 3 * 7
+                sum = sum - k + -5
+                k = i + 1
+                sum = sum + k
+                k = 7 % 3 ^ 2
+                last = (0 / 0) * 0 + 1
+                last = -(0 * -1) * 1
+                i = 2 ^ 0.5
+                sum = sum * 0.5 + i
+                {twin}
+            end
+            return sum
+        end
+        "#
+    )
+}
+
+#[test]
+fn literal_region_matches_canonical_dispatch_at_every_budget() {
+    let region = support::compile(literal_region_program(""));
+    let canonical = support::compile(literal_region_program("local _u = up"));
+    let bits = |(completed, used, values): (bool, u64, [f64; 3])| {
+        (completed, used, values.map(f64::to_bits))
+    };
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Mul, 0)
+            .with(Charge::Pow, 4)
+            .with(Charge::Negate, 3),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for budget in -1..=700 {
+            assert_eq!(
+                bits(region_outcome(model, &region, budget)),
+                bits(region_outcome(model, &canonical, budget)),
+                "budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
 /// A loop reading fields of an upvalue table and of a local table it never
 /// writes, besides arithmetic, so it runs as a region with invariant reads.
 fn field_region_program(twin: &str) -> String {
