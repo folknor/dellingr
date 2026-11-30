@@ -100,6 +100,23 @@ standalone item any more (reasoning in the `Frame` doc). What is still open:
   temporary call window and admission order (reusing destination registers
   could change what fits the stack cap).
 
+The 2026-11-30 performance hunt's closure hunters (source-only) add, for
+calls to real closures: a Lua call reads the same closure three times
+(`call_from_lua`'s leaf probe, `classify_callee`, `admitted_frame`), writes
+`CallInfo` and `Frame` into two vectors, takes atomic refcounts on the
+`BytecodeRuntime` per call and per closure creation and death, and the
+return re-decodes the caller's `OP_CALL` for its result count. Opus proposes
+State-owned runtimes addressed by id (reclaimed only with no live
+invocation), one activation record carrying the expected result count, and
+one classification per call, with a weaker variant if `unsafe` for a
+stable-address store is refused (frames borrow the runtime from the closure
+their function slot already roots). Codex proposes the same direction:
+resolve the callee once, state-owned executable ids valid across
+collection, results written straight to the continuation's destination,
+explicit logical stack accounting, and interpreter continuations so the
+dispatch loop can release its frame borrow before re-entry. Both flag native
+frame size, GC rooting, snapshot rebuild and tail calls.
+
 Measurement lesson worth keeping: on plantasjen (Zen 3) the first flattened
 version moved frames and records by value and lost 14-22% to store-forwarding
 stalls although callgrind instruction counts were within 1-4% of the
