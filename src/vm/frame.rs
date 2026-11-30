@@ -262,46 +262,6 @@ impl Frame {
         return Self::charge_at(state, ip, units);
     }
 
-    /// Charge a `CONCAT` of the `count` registers from `first`: one
-    /// `NumberToText` per number operand, left to right, then its
-    /// `count - 1` joins (`Instr::CONCAT_JOIN_CHARGE`), each event one unit
-    /// as if made by its own operation. When their weighted sum fits the
-    /// balance (`State::cost_fits`) it is debited at once, which no event
-    /// of the sequence could have been refused; otherwise the events are
-    /// admitted one unit at a time, so a run that reaches the budget stops
-    /// at the event a split chain or an explicit `tostring` would. Out of
-    /// line: it runs once per concatenation, and its temporaries stay out of
-    /// the dispatch frame.
-    #[inline(never)]
-    fn charge_concat(
-        state: &mut State,
-        #[cfg(feature = "cost-fold-cap")] ip: usize,
-        first: usize,
-        count: usize,
-    ) -> Result<()> {
-        let numbers = state.stack[first..first + count]
-            .iter()
-            .filter(|value| value.as_num().is_some())
-            .count() as u64;
-        let joins = count.saturating_sub(1) as u64;
-        let total = state
-            .cost
-            .cost(Charge::NumberToText, numbers)
-            .saturating_add(state.cost.cost(Instr::CONCAT_JOIN_CHARGE, joins));
-        if total == 0 {
-            return Ok(());
-        }
-        if state.cost_fits(total) {
-            state.debit_folded(total);
-        } else {
-            state.charge_units(Charge::NumberToText, numbers)?;
-            state.charge_units(Instr::CONCAT_JOIN_CHARGE, joins)?;
-        }
-        #[cfg(feature = "cost-fold-cap")]
-        crate::cost_meter::fold_cap::record(ip, total);
-        Ok(())
-    }
-
     /// Continue a template constructor from the instruction after its
     /// `NEW_TABLE_TEMPLATE`, which has just allocated the table into
     /// register `table`: execute the leading run of static value loads and
@@ -431,7 +391,7 @@ impl Frame {
     /// State's weight. SET_LIST charges its live element count of
     /// `Instr::SET_LIST_ELEMENT_CHARGE` at once (the analyzer only knows its
     /// encoded count). CONCAT charges its number operands' conversions and
-    /// its joins (`Frame::charge_concat`; the analyzer knows only the joins),
+    /// its joins (`State::concat_values`; the analyzer knows only the joins),
     /// and an `ipairs` step the loop completes itself charges its index
     /// advance as one `Add`.
     /// Calls and access helpers can additionally charge native work, including
@@ -890,17 +850,18 @@ impl Frame {
 
                 // `..` charges its events, not its bytes (docs/budget.md,
                 // "String costs"): one `NumberToText` per number operand it
-                // renders and one `Join` per boundary, before it runs, as
-                // arithmetic charges before its type check. The size is
-                // bounded by `checked_string_growth` (MAX_STRING_BYTES).
+                // renders and one `Join` per boundary, before it renders,
+                // as arithmetic charges before its type check
+                // (`State::concat_values` prices them in its first pass).
+                // The size is bounded by `checked_string_growth`
+                // (MAX_STRING_BYTES).
                 Instr::OP_CONCAT => {
                     let first = base + inst.b() as usize;
                     let count = inst.c() as usize;
                     #[cfg(not(feature = "cost-fold-cap"))]
-                    Self::charge_concat(state, first, count)?;
-                    #[cfg(feature = "cost-fold-cap")]
-                    Self::charge_concat(state, *ip, first, count)?;
                     state.reg_concat(ra, first, count)?;
+                    #[cfg(feature = "cost-fold-cap")]
+                    state.reg_concat(*ip, ra, first, count)?;
                 }
 
                 // Comparisons

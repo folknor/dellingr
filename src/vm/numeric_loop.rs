@@ -295,6 +295,11 @@ struct Body {
     /// in the body is computed from literals alone, or the computed values
     /// would not fit the mirror.
     fast: Option<FastPass>,
+    /// Every slot one pass of a straight-line loop without calls writes,
+    /// which `written` gains once per pass a fast arm runs. Only such a
+    /// body has it: a call body's `Load` and a control body's branch name
+    /// no mirror slot in `a`. Zero for any other body, which never reads it.
+    writes: u32,
 }
 
 /// A straight-line, call-free loop body with every operation whose
@@ -330,8 +335,6 @@ struct Body {
 struct FastPass {
     prologue: Box<[LoopOp]>,
     ops: Box<[LoopOp]>,
-    /// Every slot `Body::ops` writes in one pass, which `written` gains.
-    writes: u32,
 }
 
 impl FastPass {
@@ -429,11 +432,9 @@ impl FastPass {
                 });
             }
         }
-        let writes = body.ops.iter().fold(0u32, |mask, op| mask | 1 << op.a);
         Some(Self {
             prologue: prologue.into_boxed_slice(),
             ops: ops.into_boxed_slice(),
-            writes,
         })
     }
 }
@@ -2307,6 +2308,13 @@ impl Layout {
             .iter()
             .fold(tail.1, |sum, &(_, weight)| sum.saturating_add(weight));
         let registers = self.registers.clone();
+        // After the operand fixup: a `Copy` into an upvalue's constant slot
+        // names its final slot.
+        let writes = if control || !self.calls.is_empty() {
+            0
+        } else {
+            self.ops.iter().fold(0u32, |mask, op| mask | 1 << op.a)
+        };
         Some((
             Body {
                 registers: self.registers.into_boxed_slice(),
@@ -2325,6 +2333,7 @@ impl Layout {
                 captures: captures.into_boxed_slice(),
                 control,
                 fast: None,
+                writes,
             },
             registers,
         ))
@@ -2642,6 +2651,12 @@ pub(super) struct NumericLeaf {
     pub(super) captures: bool,
     /// The callee's frame size, which admission would reserve.
     max_stack: usize,
+    /// The constant slots' entry values, from the first constant slot
+    /// (`Body::registers.len()`) on: each literal's value, and 0 for an
+    /// upvalue or field slot, which a direct call's entry fills. Every call
+    /// starts its mirror from this (`NumericLeaf::mirror`) rather than
+    /// walking the constants.
+    seed: Box<[f64]>,
 }
 
 impl NumericLeaf {
@@ -2721,13 +2736,38 @@ impl NumericLeaf {
                 return None;
             }
         }
+        debug_assert!(
+            body.constants
+                .iter()
+                .enumerate()
+                .all(|(index, &(slot, _))| { usize::from(slot) == body.registers.len() + index })
+        );
+        let seed = body
+            .constants
+            .iter()
+            .map(|&(_, constant)| match constant {
+                Constant::Number(value) => value,
+                Constant::Upvalue(_) | Constant::Field { .. } => 0.0,
+            })
+            .collect();
         Some(Self {
             body,
             result,
             sites,
             captures,
             max_stack: usize::from(bytecode.max_stack),
+            seed,
         })
+    }
+
+    /// A fresh mirror holding the literal constants (`seed`), zero
+    /// elsewhere.
+    #[inline(always)]
+    fn mirror(&self) -> [f64; MIRROR_SLOTS] {
+        let mut y = [0.0f64; MIRROR_SLOTS];
+        let first = self.body.registers.len();
+        y[first..first + self.seed.len()].copy_from_slice(&self.seed);
+        y
     }
 }
 
@@ -3008,14 +3048,15 @@ impl State {
                     for op in &fast.ops {
                         x[at(op.a)] = eval(op, &x);
                     }
-                    written |= fast.writes;
                 } else {
                     // bounded: one pass over the region body's operations
                     for op in &body.ops {
                         x[at(op.a)] = eval(op, &x);
-                        written |= 1 << op.a;
                     }
                 }
+                // Nothing exits mid-pass here, so the whole pass's writes
+                // are published at once.
+                written |= body.writes;
             } else if !CALLS {
                 // bounded: one pass over the region body's operations and charges
                 for (op, &(cursor, charge)) in body.ops.iter().zip(&body.charges) {
@@ -4474,7 +4515,7 @@ impl State {
         {
             return false;
         }
-        let mut x = [0.0f64; MIRROR_SLOTS];
+        let mut x = leaf.mirror();
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
@@ -4487,10 +4528,12 @@ impl State {
                 }
             }
         }
+        // The literals are in place from the seed; only captures are read
+        // per call.
         // bounded: at most MIRROR_SLOTS constants
         for &(slot, constant) in &body.constants {
             x[at(slot)] = match constant {
-                Constant::Number(value) => value,
+                Constant::Number(_) => continue,
                 // A number upvalue of the called closure, read once: the
                 // body writes no cell and no register a cell may name, so
                 // every load in the body would read this value. An open
@@ -4678,17 +4721,11 @@ impl State {
         argument: impl Fn(u16) -> f64,
     ) -> (f64, LeafPath) {
         let body = &leaf.body;
-        let mut y = [0.0f64; MIRROR_SLOTS];
+        let mut y = leaf.mirror();
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
                 y[slot] = argument(register);
-            }
-        }
-        // bounded: at most MIRROR_SLOTS constants
-        for &(slot, constant) in &body.constants {
-            if let Constant::Number(value) = constant {
-                y[at(slot)] = value;
             }
         }
         let path = self.run_fields(body, fields, &mut y);
@@ -4802,14 +4839,19 @@ fn holds(compare: CompareOp, x: f64, y: f64) -> bool {
 #[inline(always)]
 fn eval(op: &LoopOp, x: &[f64; MIRROR_SLOTS]) -> f64 {
     let lhs = x[at(op.b)];
-    let rhs = x[at(op.c)];
     match op.kind {
-        OpKind::Arith(ArithOp::Add) => lua_add(lhs, rhs),
-        OpKind::Arith(ArithOp::Sub) => lua_sub(lhs, rhs),
-        OpKind::Arith(ArithOp::Mul) => lua_mul(lhs, rhs),
-        OpKind::Arith(ArithOp::Div) => lua_div(lhs, rhs),
-        OpKind::Arith(ArithOp::Mod) => lua_modulo(lhs, rhs),
-        OpKind::Arith(ArithOp::Pow) => crate::crmath::pow(lhs, rhs),
+        // Only arithmetic reads operand `c`.
+        OpKind::Arith(kind) => {
+            let rhs = x[at(op.c)];
+            match kind {
+                ArithOp::Add => lua_add(lhs, rhs),
+                ArithOp::Sub => lua_sub(lhs, rhs),
+                ArithOp::Mul => lua_mul(lhs, rhs),
+                ArithOp::Div => lua_div(lhs, rhs),
+                ArithOp::Mod => lua_modulo(lhs, rhs),
+                ArithOp::Pow => crate::crmath::pow(lhs, rhs),
+            }
+        }
         OpKind::Unm => -lhs,
         // Calls and loads are run by the region loop, and field reads and
         // stores by a field leaf, never through here.
@@ -4845,17 +4887,11 @@ impl NumericLeaf {
     fn eval<const CONTROL: bool>(&self, argument: impl Fn(u16) -> f64) -> (f64, LeafPath) {
         debug_assert_eq!(CONTROL, self.body.control);
         let body = &self.body;
-        let mut y = [0.0f64; MIRROR_SLOTS];
+        let mut y = self.mirror();
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
                 y[slot] = argument(register);
-            }
-        }
-        // bounded: at most MIRROR_SLOTS constants
-        for &(slot, constant) in &body.constants {
-            if let Constant::Number(value) = constant {
-                y[at(slot)] = value;
             }
         }
         let path = run_pure::<CONTROL>(body, &mut y);

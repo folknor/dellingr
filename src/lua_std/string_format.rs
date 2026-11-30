@@ -58,6 +58,12 @@ enum FloatKind {
     HexFloatUpper,
 }
 
+/// `string.format`. The template is parsed on every call. A cache of parsed
+/// templates was weighed and not taken: a directive's parse is a few byte
+/// compares beside its argument's State round trip, type check and
+/// rendering, which such a cache keeps, and it would add a per-call lookup
+/// keyed by the interned template (held weakly, so it does not extend the
+/// template's life through the result's interning).
 pub(crate) fn format(state: &mut State) -> Result<u8> {
     if state.get_top() == 0 {
         return Err(format_arg_type_error(state, 1, LuaType::String, None));
@@ -65,17 +71,24 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
     state.check_type_in(1, &[LuaType::String, LuaType::Number], "format")?;
     // A string template is read in place from slot 1, which stays rooted and
     // unchanged for the whole call: a `%s` argument's `__tostring` runs above
-    // this frame's arguments. The slice is reacquired after every call that
-    // takes `&mut State`, so only offsets live across a re-entry. A numeric
-    // template is coerced once into an owned buffer.
+    // this frame's arguments. The loop reacquires the slice on each scan
+    // iteration, because a directive may call `format_argument`, which takes
+    // `&mut State`; only offsets live across a re-entry. A run of `%%`
+    // escapes could share one borrow, but the reacquire is a stack read and
+    // a heap dereference beside a directive's parse, poll and rendering, so
+    // the loop is not restructured around it. A numeric template is rendered
+    // once into inline storage.
     let coerced_template = if state.typ(1) == LuaType::Number {
-        let template = state.bytes_with_default_string_coercion(1)?;
+        let template = crate::number_text::number_to_text(state.to_number(1)?);
         state.charge(Charge::NumberToText, 1)?;
         Some(template)
     } else {
         None
     };
-    let template_len = template(state, coerced_template.as_deref())?.len();
+    let coerced = coerced_template
+        .as_ref()
+        .map(crate::number_text::NumberText::as_bytes);
+    let template_len = template(state, coerced)?.len();
     let argument_count = state.get_top();
     let mut output = state.take_result_buffer();
     let mut argument = 1usize;
@@ -97,7 +110,7 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
     // bounded: one pass over the capped format string's bytes. Each `%`
     // polls before its directive is parsed and its argument rendered.
     while cursor < template_len {
-        let bytes = template(state, coerced_template.as_deref())?;
+        let bytes = template(state, coerced)?;
         let Some(offset) = memchr::memchr(b'%', &bytes[cursor..]) else {
             break;
         };
@@ -131,7 +144,7 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
         literal_start = next;
         cursor = next;
     }
-    let bytes = template(state, coerced_template.as_deref())?;
+    let bytes = template(state, coerced)?;
     let run = &bytes[literal_start..];
     if !run.is_empty() && !in_literal {
         pieces += 1;

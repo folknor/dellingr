@@ -63,16 +63,18 @@ fn find_subslice(
 }
 
 /// The bill is the naive scan's comparison count: per candidate, its shared
-/// prefix with the needle plus one, or the needle's length on a match. A
-/// needle sharing a long prefix with many candidates recompares that prefix
-/// per candidate, and each prefix is compared in full before its bill is
-/// admitted, so a nearly spent budget can stop after a long comparison. A
-/// linear-time kernel (a Z-function or KMP table yields every candidate's
-/// prefix length exactly) could keep this bill and only cut host time on
-/// such inputs; it was considered and not taken, since the common case
-/// already skips to first-byte candidates and the pathological case is
-/// billed per compared byte when costing is on. It stays open as pure host
-/// work, never as a cost change.
+/// prefix with the needle plus one, or the needle's length on a match. When
+/// the balance does not cover a whole needle's comparisons, a candidate
+/// compares only as many bytes as the budget admits (`Fuel::admissible`):
+/// if they all match and the needle goes on, the next comparison is the
+/// refused one whatever its outcome, so a nearly spent budget never pays
+/// host work for comparisons it refuses.
+///
+/// A needle sharing a long prefix with many candidates still recompares
+/// that prefix per candidate. A linear-time kernel (an extended Z-function
+/// yields every candidate's prefix length) could keep this bill, in
+/// candidate order, and cut that host work; it is not built, since the
+/// common case already skips to first-byte candidates.
 fn scan_subslice(
     fuel: &mut Fuel,
     compare: u64,
@@ -114,7 +116,13 @@ fn scan_subslice(
             return Err(MatchError::Interrupted);
         }
         let cand = start + offset;
-        let window = &haystack[cand..cand + needle.len()];
+        // The comparisons the budget admits, at most the needle's.
+        let limit = if fuel.fits((needle.len() as u64).saturating_mul(compare)) {
+            needle.len()
+        } else {
+            saturating_cast::<usize, u64>(fuel.admissible(compare)).min(needle.len())
+        };
+        let window = &haystack[cand..cand + limit];
         let prefix = window
             .iter()
             .zip(needle)
@@ -124,6 +132,9 @@ fn scan_subslice(
             charge(fuel, needle.len())?;
             return Ok(Some(cand));
         }
+        // A mismatch inside the limit bills its prefix and the failed
+        // comparison; a prefix filling the limit bills one comparison past
+        // it, which the budget refuses.
         charge(fuel, prefix + 1)?;
         start = cand + 1;
     }
@@ -207,18 +218,25 @@ fn map_ascii_case(
     map: fn(&mut [u8]),
 ) -> Result<u8> {
     check_string_or_number(state, 1, function_name)?;
-    if state.typ(1) == LuaType::String && !state.to_bytes(1)?.iter().any(changes) {
-        let len = state.to_bytes(1)?.len();
-        charge_per_byte(state, charge, len)?;
-        state.set_top(1)?;
-        return Ok(1);
-    }
-    let mut s = BytesCopy::of_string_or_number(state, 1)?;
-    if state.typ(1) == LuaType::Number {
+    // A string is read once: the first byte the mapping changes, if any,
+    // decides between returning it and copying it, and the copy is mapped
+    // from there (the bytes before it map to themselves).
+    let (mut s, first) = if state.typ(1) == LuaType::String {
+        let bytes = state.to_bytes(1)?;
+        let Some(first) = bytes.iter().position(changes) else {
+            let len = bytes.len();
+            charge_per_byte(state, charge, len)?;
+            state.set_top(1)?;
+            return Ok(1);
+        };
+        (BytesCopy::new(bytes), first)
+    } else {
+        let s = BytesCopy::of_string_or_number(state, 1)?;
         charge_call(state, Charge::NumberToText)?;
-    }
+        (s, 0)
+    };
     charge_per_byte(state, charge, s.as_mut_slice().len())?;
-    map(s.as_mut_slice());
+    map(&mut s.as_mut_slice()[first..]);
     state.set_top(0)?;
     s.push(state)?;
     Ok(1)
@@ -811,34 +829,26 @@ fn gsub_with_string(
     finish_gsub(state, s, scan.result, scan.copied, scan.count)
 }
 
-/// Admit the one `MatchStep` that matching the empty pattern at a position
-/// is (docs/budget.md, "Native charges"), polling first as a matcher step
-/// does. An empty program matches once per boundary: the next search starts
-/// at the next boundary, since it could only rediscover the previous match
+/// Matching the empty pattern at a position is one `MatchStep`
+/// (docs/budget.md, "Native charges"), polled first as a matcher step is.
+/// An empty program matches once per boundary: the next search starts at
+/// the next boundary, since it could only rediscover the previous match
 /// there, so `n + 1` matches on an `n`-byte subject pay `n + 1` steps.
-fn empty_match_step(
-    fuel: &mut Fuel,
-    step: u64,
-    interrupt: &AtomicBool,
-) -> std::result::Result<(), MatchError> {
-    if crate::vm::interrupt_requested(interrupt) {
-        return Err(MatchError::Interrupted);
-    }
-    if fuel.charge(step) {
-        Ok(())
-    } else {
-        Err(MatchError::BudgetExceeded)
-    }
-}
-
-/// `empty_match_step` outside a borrow: poll, then admit one `MatchStep`.
 fn charge_empty_match(state: &mut State) -> Result<()> {
     state.poll_interrupt()?;
     state.charge(Charge::MatchStep, 1)
 }
 
 /// The empty pattern: a replacement at every position up to the limit, each
-/// one empty match paying its `MatchStep` (`empty_match_step`).
+/// one empty match paying its `MatchStep` (`charge_empty_match`), under the
+/// position's one poll.
+///
+/// The subject after the replacement limit is still appended a byte per
+/// position. Copying that tail at once was weighed and not taken: to stay
+/// exact it must keep a poll per position and, on an oversized result,
+/// report the size a byte append reports (`MAX_STRING_BYTES + 1`) after
+/// the polls through the offending byte, so it saves only the append work
+/// of a call with an explicit limit, which no workload makes.
 fn gsub_empty_with_string(
     mut result: Vec<u8>,
     subject: &[u8],
@@ -866,7 +876,10 @@ fn gsub_empty_with_string(
             return Err(GsubStop::Match(MatchError::Interrupted));
         }
         if max_replacements.is_none_or(|max| count < max) {
-            empty_match_step(fuel, weights.step, interrupt).map_err(GsubStop::Match)?;
+            // The poll above is this match step's: one per position.
+            if !fuel.charge(weights.step) {
+                return Err(GsubStop::Match(MatchError::BudgetExceeded));
+            }
             template.apply(
                 &mut result,
                 subject,
@@ -1305,12 +1318,16 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // string.reverse(s)
     ("string.reverse", |state| {
         check_string_or_number(state, 1, "reverse")?;
-        let mut s = BytesCopy::of_string_or_number(state, 1)?;
-        if state.typ(1) == LuaType::Number {
+        // Copied straight into final order: one pass over the bytes.
+        let s = if state.typ(1) == LuaType::Number {
+            let text = crate::number_text::number_to_text(state.to_number(1)?);
+            let s = BytesCopy::reversed(text.as_bytes());
             charge_call(state, Charge::NumberToText)?;
-        }
-        charge_per_byte(state, Charge::StringReverse, s.as_mut_slice().len())?;
-        s.as_mut_slice().reverse();
+            s
+        } else {
+            BytesCopy::reversed(state.to_bytes(1)?)
+        };
+        charge_per_byte(state, Charge::StringReverse, s.as_slice().len())?;
         state.set_top(0)?;
         s.push(state)?;
         Ok(1)
@@ -1474,7 +1491,8 @@ fn gsub_empty_pattern(
         // template of empty captures applies once per subject byte.
         state.poll_interrupt()?;
         if max_replacements.is_none_or(|max| count < max) {
-            charge_empty_match(state)?;
+            // The poll above is this match step's: one per position.
+            state.charge(Charge::MatchStep, 1)?;
             let captures = [LuaCapture::Bytes { start: i, end: i }];
             crate::native_call!(
                 "gsub_empty_pattern->append_gsub_replacement",
@@ -1686,7 +1704,9 @@ fn gsub_lua_pattern(
 fn pattern_program(state: &mut State, pattern: &StringArg) -> Result<SharedPattern> {
     match pattern {
         StringArg::Slot(idx) => state.cached_pattern_program(*idx),
-        StringArg::Rendered(bytes) => Ok(SharedPattern::compile(bytes, AnchorMode::Honour)),
+        StringArg::Rendered(text) => {
+            Ok(SharedPattern::compile(text.as_bytes(), AnchorMode::Honour))
+        }
     }
 }
 
@@ -1696,8 +1716,8 @@ fn pattern_program(state: &mut State, pattern: &StringArg) -> Result<SharedPatte
 fn lend_pattern(state: &mut State, pattern: &StringArg) -> Result<LentPattern> {
     match pattern {
         StringArg::Slot(idx) => state.lend_cached_pattern(*idx),
-        StringArg::Rendered(bytes) => Ok(LentPattern::Owned(SharedPattern::compile(
-            bytes,
+        StringArg::Rendered(text) => Ok(LentPattern::Owned(SharedPattern::compile(
+            text.as_bytes(),
             AnchorMode::Honour,
         ))),
     }
@@ -1996,11 +2016,12 @@ mod tests {
         Ok(None)
     }
 
-    /// `find_subslice` over owned arguments, which read as a stack slot does.
+    /// `find_subslice` over arguments pushed as strings, read in their slots.
     fn fast_find(state: &mut State, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>> {
-        let haystack = StringArg::Rendered(haystack.to_vec());
-        let needle = StringArg::Rendered(needle.to_vec());
-        find_subslice(state, &haystack, 0, &needle)
+        state.set_top(0)?;
+        state.push_bytes(haystack)?;
+        state.push_bytes(needle)?;
+        find_subslice(state, &StringArg::Slot(1), 0, &StringArg::Slot(2))
     }
 
     #[test]

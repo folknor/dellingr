@@ -28,7 +28,10 @@
 //! - A committed leaf takes the callback's steps in the callback's order: the
 //!   entry interrupt poll `invoke_rust_fn` takes, then its charge (as
 //!   `State::charge`, whose poison and environment checks cannot fail while
-//!   dispatch runs library code), then the computation, then a stack-slot
+//!   dispatch runs library code), then the computation (except where the
+//!   computation is the argument validation itself, `math.min` and
+//!   `math.max`'s comparison fold, or a free lookup, `rawget`: both are
+//!   pure, so computing first is not observable), then a stack-slot
 //!   check at each length the callback pushed at (`check_stack_slot_at`),
 //!   then the writes. Its results land where a callback's do, from the
 //!   callee's slot, and never need more slots than the call window held.
@@ -137,36 +140,92 @@ impl State {
             Some(ValKind::Num(x)) => Some(Some(x)),
             Some(_) => None,
         };
-        let unary = |state: &Self, charge: Charge, f: fn(f64) -> f64| {
-            num(state, 0).map(|x| (Some(charge), f(x)))
-        };
+        // Each arm validates its arguments, then commits (poll and charge,
+        // `leaf_number`) before it computes, as the callback charges before
+        // it computes: a refused or interrupted call does no work.
         let number = match leaf {
-            Leaf::Floor => unary(self, Charge::MathFloor, f64::floor),
-            Leaf::Ceil => unary(self, Charge::MathCeil, f64::ceil),
-            Leaf::Sqrt => unary(self, Charge::MathSqrt, f64::sqrt),
-            Leaf::Abs => {
-                num(self, 0).map(|x| (math::abs_negates(x).then_some(Charge::Negate), x.abs()))
+            Leaf::Floor => {
+                return self.leaf_number(idx, Some(Charge::MathFloor), num(self, 0), f64::floor);
             }
-            Leaf::Deg => unary(self, Charge::MathDeg, f64::to_degrees),
-            Leaf::Rad => unary(self, Charge::MathRad, f64::to_radians),
-            Leaf::Sin => unary(self, Charge::MathSin, crate::crmath::sin),
-            Leaf::Cos => unary(self, Charge::MathCos, crate::crmath::cos),
-            Leaf::Tan => unary(self, Charge::MathTan, crate::crmath::tan),
-            Leaf::Asin => unary(self, Charge::MathAsin, crate::crmath::asin),
-            Leaf::Acos => unary(self, Charge::MathAcos, crate::crmath::acos),
-            Leaf::Exp => unary(self, Charge::MathExp, crate::crmath::exp),
-            Leaf::Atan => num(self, 0)
-                .zip(opt_num(self, 1))
-                .map(|(y, x)| (Some(Charge::MathAtan), math::atan_of(y, x))),
-            Leaf::Log => num(self, 0)
-                .zip(opt_num(self, 1))
-                .map(|(x, base)| (Some(Charge::MathLog), math::log_of(x, base))),
-            Leaf::Atan2 => num(self, 0)
-                .zip(num(self, 1))
-                .map(|(y, x)| (Some(Charge::MathAtan2), crate::crmath::atan2(y, x))),
-            Leaf::Fmod => num(self, 0)
-                .zip(num(self, 1))
-                .map(|(x, y)| (Some(Charge::MathFmod), x % y)),
+            Leaf::Ceil => {
+                return self.leaf_number(idx, Some(Charge::MathCeil), num(self, 0), f64::ceil);
+            }
+            Leaf::Sqrt => {
+                return self.leaf_number(idx, Some(Charge::MathSqrt), num(self, 0), f64::sqrt);
+            }
+            Leaf::Abs => {
+                let x = num(self, 0);
+                let charge = x.and_then(|x| math::abs_negates(x).then_some(Charge::Negate));
+                return self.leaf_number(idx, charge, x, f64::abs);
+            }
+            Leaf::Deg => {
+                return self.leaf_number(idx, Some(Charge::MathDeg), num(self, 0), f64::to_degrees);
+            }
+            Leaf::Rad => {
+                return self.leaf_number(idx, Some(Charge::MathRad), num(self, 0), f64::to_radians);
+            }
+            Leaf::Sin => {
+                return self.leaf_number(
+                    idx,
+                    Some(Charge::MathSin),
+                    num(self, 0),
+                    crate::crmath::sin,
+                );
+            }
+            Leaf::Cos => {
+                return self.leaf_number(
+                    idx,
+                    Some(Charge::MathCos),
+                    num(self, 0),
+                    crate::crmath::cos,
+                );
+            }
+            Leaf::Tan => {
+                return self.leaf_number(
+                    idx,
+                    Some(Charge::MathTan),
+                    num(self, 0),
+                    crate::crmath::tan,
+                );
+            }
+            Leaf::Asin => {
+                let x = num(self, 0);
+                return self.leaf_number(idx, Some(Charge::MathAsin), x, crate::crmath::asin);
+            }
+            Leaf::Acos => {
+                let x = num(self, 0);
+                return self.leaf_number(idx, Some(Charge::MathAcos), x, crate::crmath::acos);
+            }
+            Leaf::Exp => {
+                return self.leaf_number(
+                    idx,
+                    Some(Charge::MathExp),
+                    num(self, 0),
+                    crate::crmath::exp,
+                );
+            }
+            Leaf::Atan => {
+                let args = num(self, 0).zip(opt_num(self, 1));
+                return self.leaf_number(idx, Some(Charge::MathAtan), args, |(y, x)| {
+                    math::atan_of(y, x)
+                });
+            }
+            Leaf::Log => {
+                let args = num(self, 0).zip(opt_num(self, 1));
+                return self.leaf_number(idx, Some(Charge::MathLog), args, |(x, base)| {
+                    math::log_of(x, base)
+                });
+            }
+            Leaf::Atan2 => {
+                let args = num(self, 0).zip(num(self, 1));
+                return self.leaf_number(idx, Some(Charge::MathAtan2), args, |(y, x)| {
+                    crate::crmath::atan2(y, x)
+                });
+            }
+            Leaf::Fmod => {
+                let args = num(self, 0).zip(num(self, 1));
+                return self.leaf_number(idx, Some(Charge::MathFmod), args, |(x, y)| x % y);
+            }
             Leaf::Min | Leaf::Max => {
                 let step: fn(f64, f64) -> f64 = if leaf == Leaf::Min {
                     math::min_step
@@ -216,19 +275,17 @@ impl State {
                 if arg(self, 1).is_some_and(|value| !value.is_nil()) {
                     return Ok(None);
                 }
-                // A string is parsed (`TextToNumber`); a number or any
-                // other value converts for free.
-                let (charge, result) = match value.kind() {
-                    ValKind::Num(_) => (None, value),
-                    _ => match value.as_string(&self.heap) {
-                        Some(bytes) => (
-                            Some(Charge::TextToNumber),
-                            parse_lua_numeral(bytes).map_or(Val::NIL, Val::num),
-                        ),
-                        None => (None, Val::NIL),
-                    },
+                // A string is parsed (`TextToNumber`), after the commit; a
+                // number or any other value converts for free.
+                let string = value.as_string(&self.heap).is_some();
+                self.enter_leaf(string.then_some(Charge::TextToNumber))?;
+                let result = match value.kind() {
+                    ValKind::Num(_) => value,
+                    _ => value
+                        .as_string(&self.heap)
+                        .and_then(parse_lua_numeral)
+                        .map_or(Val::NIL, Val::num),
                 };
-                self.enter_leaf(charge)?;
                 self.leaf_result(idx, result)?;
                 return Ok(Some(1));
             }
@@ -261,6 +318,25 @@ impl State {
         };
         self.enter_leaf(charge)?;
         self.leaf_result(idx, Val::num(result))?;
+        Ok(Some(1))
+    }
+
+    /// A number leaf whose validated arguments are `args` (`None` declines):
+    /// commit (`enter_leaf`), then compute `f(args)` and return it. Generic
+    /// over `f`, so each leaf's function is called directly.
+    #[inline(always)]
+    fn leaf_number<T>(
+        &mut self,
+        idx: usize,
+        charge: Option<Charge>,
+        args: Option<T>,
+        f: impl FnOnce(T) -> f64,
+    ) -> Result<Option<u8>> {
+        let Some(args) = args else {
+            return Ok(None);
+        };
+        self.enter_leaf(charge)?;
+        self.leaf_result(idx, Val::num(f(args)))?;
         Ok(Some(1))
     }
 

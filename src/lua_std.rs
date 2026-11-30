@@ -566,6 +566,22 @@ impl BytesCopy {
         }
     }
 
+    /// `source` in reverse byte order, written in final order.
+    pub(super) fn reversed(source: &[u8]) -> Self {
+        let mut bytes = [0u8; crate::vm::INLINE_STRING_BYTES];
+        match bytes.get_mut(..source.len()) {
+            Some(dest) => {
+                // bounded: at most INLINE_STRING_BYTES bytes
+                for (to, from) in dest.iter_mut().zip(source.iter().rev()) {
+                    *to = *from;
+                }
+                let len = u8::try_from(source.len()).expect("the inline cap fits a u8");
+                Self::Inline { len, bytes }
+            }
+            None => Self::Heap(source.iter().rev().copied().collect()),
+        }
+    }
+
     /// The argument at `idx`, which the caller has type-gated as a string or
     /// a number: a string's bytes, a number's default spelling.
     pub(super) fn of_string_or_number(state: &State, idx: isize) -> Result<Self> {

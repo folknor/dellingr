@@ -927,17 +927,18 @@ impl State {
             }
             self.held_patterns.swap_remove(&key);
         }
-        let pattern_len = bytes.len();
         let compiled = SharedPattern::compile(bytes, key.1);
+        // The FIFO's byte bound is a decoded payload budget: the compiled
+        // program's retained size, which insertion, eviction and the
+        // collector's pruning all read from the entry.
+        let pattern_len = compiled.program().retained_bytes();
         #[cfg(test)]
         {
             self.pattern_compilations = self.pattern_compilations.saturating_add(1);
         }
         // The cache is only an optimization. An entry that cannot fit by
-        // itself must bypass it rather than evicting every cached pattern.
-        // With the shipped tuning (the byte bound is the string-size cap and
-        // the entry bound is nonzero) no pattern string reaches this; it
-        // guards a retuned constant.
+        // itself must bypass it rather than evicting every cached pattern:
+        // a program decoded from a pattern string of a few MiB does.
         if PATTERN_CACHE_ENTRIES == 0 || pattern_len > PATTERN_CACHE_BYTES {
             self.held_patterns.insert(key, compiled.downgrade());
             return LentPattern::Owned(compiled);

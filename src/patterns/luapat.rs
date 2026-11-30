@@ -323,6 +323,15 @@ pub(crate) struct CompiledPattern {
 }
 
 impl CompiledPattern {
+    /// The bytes this program keeps: the struct and its item and class
+    /// arrays. The pattern cache's byte bound counts this, not the source
+    /// string, since a decoded program is several times its source.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.items.capacity() * std::mem::size_of::<Item>()
+            + self.classes.capacity() * std::mem::size_of::<ByteClass>()
+    }
+
     /// Whether a match may start only at the initial position.
     pub(super) fn is_anchored(&self) -> bool {
         self.anchored

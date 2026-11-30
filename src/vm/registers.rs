@@ -486,9 +486,19 @@ impl State {
     }
 
     /// `R[dst] = R[first] .. ... .. R[first + count - 1]`, read from the
-    /// registers in place.
-    pub(super) fn reg_concat(&mut self, dst: usize, first: usize, count: usize) -> Result<()> {
-        let val = self.concat_values(first, count)?;
+    /// registers in place, charged as the `CONCAT` opcode
+    /// (`State::concat_values`); `ip` is its cursor.
+    pub(super) fn reg_concat(
+        &mut self,
+        #[cfg(feature = "cost-fold-cap")] ip: usize,
+        dst: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<()> {
+        #[cfg(not(feature = "cost-fold-cap"))]
+        let val = self.concat_values::<true>(first, count)?;
+        #[cfg(feature = "cost-fold-cap")]
+        let val = self.concat_values::<true>(ip, first, count)?;
         self.stack[dst] = val;
         Ok(())
     }

@@ -13,7 +13,8 @@ use super::object::{Captures, Upvalue, UpvalueRef};
 use super::{
     Bytecode, CallInfo, ChainUnits, Error, ErrorKind, MAX_CALL_DEPTH, Result, State, TypeError,
 };
-use crate::instr::{ArgCount, RetCount};
+use crate::cost_model::Charge;
+use crate::instr::{ArgCount, Instr, RetCount};
 use crate::limits::{MAX_ARGUMENTS, MAX_METAMETHOD_DEPTH, MAX_NATIVE_CALL_DEPTH};
 
 /// Stack slots a Lua frame's admission reserves, unfilled, above its
@@ -319,14 +320,23 @@ impl State {
         method: bool,
     ) -> Result<bool> {
         let idx = self.call_base(num_args)?;
-        // Only a closure with a leaf plan pays for the out-of-line numeric
-        // leaf attempt, and `try_numeric_leaf` still owns every reason to
-        // decline (`vm/numeric_loop.rs`).
-        if let Some(ptr) = self.stack[idx].as_closure_ptr()
-            && self.heap.closure(ptr).runtime.numeric_leaf.is_some()
-            && self.try_numeric_leaf(idx, num_args, num_ret_expected)
-        {
-            return Ok(false);
+        // A closure is read once here for both the leaf gate and admission,
+        // and is admitted directly: `begin_call`'s closure arm with no entry
+        // observer and no tail is exactly `admit_lua_call`. Only a closure
+        // with a leaf plan pays for the out-of-line numeric leaf attempt,
+        // and `try_numeric_leaf` still owns every reason to decline
+        // (`vm/numeric_loop.rs`). `admitted_frame` reads the closure again
+        // once the dispatch loop has exited.
+        if let Some(ptr) = self.stack[idx].as_closure_ptr() {
+            let closure = self.heap.closure(ptr);
+            let leaf = closure.runtime.numeric_leaf.is_some();
+            let callee = LuaCallee::of(closure.bytecode());
+            if leaf && self.try_numeric_leaf(idx, num_args, num_ret_expected) {
+                return Ok(false);
+            }
+            let old_stack_bottom = self.in_flight.stack_bottom;
+            self.admit_lua_call(callee, num_args, old_stack_bottom, false)?;
+            return Ok(true);
         }
         // A library leaf runs here without a callback (`vm/leaf.rs`).
         if matches!(self.stack[idx].kind(), ValKind::RustFn(_))
@@ -896,7 +906,11 @@ impl State {
             }));
         }
         let idx = self.stack.len() - n;
-        let val = self.concat_values(idx, n)?;
+        // A host rendering API charges nothing.
+        #[cfg(not(feature = "cost-fold-cap"))]
+        let val = self.concat_values::<false>(idx, n)?;
+        #[cfg(feature = "cost-fold-cap")]
+        let val = self.concat_values::<false>(0, idx, n)?;
         self.stack.truncate(idx);
         self.push_unchecked(val); // Replaces the concatenation operands just removed.
         Ok(())
@@ -904,24 +918,61 @@ impl State {
 
     /// The concatenation of the `n` stack values from `idx`, read in place.
     /// A rejection leaves them as they were; the caller consumes them.
+    ///
+    /// `CHARGE` is the `CONCAT` opcode's form, whose cursor `ip` is (under
+    /// `cost-fold-cap`): it charges one `NumberToText` per number operand,
+    /// left to right, then its `n - 1` joins (`Instr::CONCAT_JOIN_CHARGE`),
+    /// each event one unit as if made by its own operation, after the
+    /// non-failing first pass and before any type or size error. When their
+    /// weighted sum fits the balance (`State::cost_fits`) it is debited at
+    /// once, which no event of the sequence could have been refused;
+    /// otherwise the events are admitted one unit at a time, so a run that
+    /// reaches the budget stops at the event a split chain or an explicit
+    /// `tostring` would. The host's `State::concat` charges nothing.
+    ///
     /// Outlined: inlined into `OP_CONCAT`'s arm, its rendering and buffer
     /// temporaries grow `Frame::run`, a frame live across every native
     /// re-entry.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
-    pub(super) fn concat_values(&mut self, idx: usize, n: usize) -> Result<Val> {
+    pub(super) fn concat_values<const CHARGE: bool>(
+        &mut self,
+        #[cfg(feature = "cost-fold-cap")] ip: usize,
+        idx: usize,
+        n: usize,
+    ) -> Result<Val> {
         let operands = idx..idx + n;
 
         // Capacity hint only: exact string lengths plus the longest number
         // spelling, clamped to the cap. It rejects nothing (an operand of
         // another type contributes 0), and it is at least the length of any
-        // accepted result, so the buffer never grows.
+        // accepted result, so the buffer never grows. The same pass counts
+        // the number operands the charge prices.
         let mut hint = 0usize;
+        let mut numbers = 0u64;
         for val in &self.stack[operands.clone()] {
             if let Some(s) = val.as_string(&self.heap) {
                 hint = hint.saturating_add(s.len());
             } else if val.as_num().is_some() {
                 hint = hint.saturating_add(crate::number_text::MAX_NUMBER_TEXT);
+                numbers += 1;
+            }
+        }
+        if CHARGE {
+            let joins = n.saturating_sub(1) as u64;
+            let total = self
+                .cost
+                .cost(Charge::NumberToText, numbers)
+                .saturating_add(self.cost.cost(Instr::CONCAT_JOIN_CHARGE, joins));
+            if total != 0 {
+                if self.cost_fits(total) {
+                    self.debit_folded(total);
+                } else {
+                    self.charge_units(Charge::NumberToText, numbers)?;
+                    self.charge_units(Instr::CONCAT_JOIN_CHARGE, joins)?;
+                }
+                #[cfg(feature = "cost-fold-cap")]
+                crate::cost_meter::fold_cap::record(ip, total);
             }
         }
         // One ordered pass decides the outcome: each operand is type-checked,
@@ -1514,13 +1565,19 @@ impl State {
         // executing frame captures new locals, every frame exit closes what it
         // opened, so entries above the insertion point are this frame's own
         // (at most MAX_FRAME_SLOTS - 1 of them).
-        let pos = match self
-            .in_flight
-            .open_upvalues
-            .binary_search_by_key(&stack_idx, |(idx, _)| *idx)
-        {
-            Ok(pos) => return self.in_flight.open_upvalues[pos].1,
-            Err(pos) => pos,
+        //
+        // The newest entry is tested first: a capture usually names it (a
+        // hit) or a slot above it (an append, the same position the search
+        // would find). Only a lower slot searches.
+        let open = &self.in_flight.open_upvalues;
+        let pos = match open.last().copied() {
+            Some((idx, uv_ref)) if idx == stack_idx => return uv_ref,
+            Some((idx, _)) if idx < stack_idx => open.len(),
+            None => 0,
+            Some(_) => match open.binary_search_by_key(&stack_idx, |(idx, _)| *idx) {
+                Ok(pos) => return open[pos].1,
+                Err(pos) => pos,
+            },
         };
         let uv_ref = self.upvalue_pool.alloc(Upvalue::Open(stack_idx));
         self.in_flight
@@ -1532,6 +1589,13 @@ impl State {
     /// Close all open upvalues at or above the given stack level.
     /// This is called when a function returns to capture the values from the stack
     /// before they are popped.
+    ///
+    /// A return that opened nothing pays one test here: the newest open
+    /// upvalue's index against `level`. Skipping the call for frames that
+    /// captured nothing was weighed and not taken: a maintained per-frame
+    /// bit or a static prototype fact (no child captures a local of this
+    /// activation) trades this test for another one, and the static fact
+    /// would need its own proof across tail replacement and unwind.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn close_upvalues(&mut self, level: usize) {
         // Upvalues are sorted ascending by stack index, so highest indices are at the end.

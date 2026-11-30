@@ -31,7 +31,9 @@ pub(crate) mod tuning;
 /// Maximum cached compiled string patterns per State.
 pub const PATTERN_CACHE_ENTRIES: usize = tuning::PATTERN_CACHE_ENTRIES;
 
-/// Maximum total source-pattern bytes in the compiled-pattern cache per State.
+/// Maximum total retained bytes of the compiled programs in the
+/// compiled-pattern cache per State (each program's decoded size, not its
+/// source string's length).
 pub const PATTERN_CACHE_BYTES: usize = tuning::PATTERN_CACHE_BYTES;
 
 // Recursive parser entry points share this budget. Visible nesting costs vary

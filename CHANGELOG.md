@@ -12,6 +12,10 @@ replays.
 
 ### Changed (breaking)
 
+- `limits::PATTERN_CACHE_BYTES` now bounds the compiled programs' retained
+  size rather than the pattern strings' length, so the cache holds what it
+  claims to bound; a program too large for it alone bypasses the cache. No
+  cost or result changes.
 - `limits::COST_CHECK_INTERVAL` is gone: the dispatch loop no longer batches
   opcode charges. Every charge is debited from one live balance as it is
   made, so costs, refusal points and errors are unchanged and the meter read

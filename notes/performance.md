@@ -235,51 +235,25 @@ how much of the fuel chain the table writes hide; measure on
 
 **Classification:** local to constructors, medium.
 
-## PERF-013 - Local changes raised by this hunt
+## PERF-013 - Residue of the hunt's local changes
 
-Medium or small, each the hunter's own:
+What the local changes left open:
 
-- Region fast path: OR a precomputed write mask once per straight-line pass
-  instead of `written |= 1 << op.a` per op (both literal hunters); split
-  `Copy` and `Unm` into their own `eval` arms so they skip a wasted operand
-  load (Opus literal).
-- `CONCAT`: fuse `charge_concat`'s number count into `concat_values`' capacity
-  pass, admitting before any type or size error (codex cost).
-- Joins: debit contiguous template joins as one repeated-unit charge; let
-  `insert`, `remove` and `pack` leaves decide from their ordered charges
-  whether they can finish, keeping `pack`'s final atomic array-element
-  charge (codex cost).
-- Leaves: `Leaf::ToNumber` parses and several math leaves compute before
-  `enter_leaf` polls and charges; move the work after admission (codex
-  cost).
-- Calls: read the closure once in `call_from_lua` and pass it through
-  `begin_call` and admission (Opus closure); check the newest open upvalue
-  before the binary search in `find_or_create_upvalue`; skip
-  `close_upvalues` on return for frames that captured nothing (Opus
-  closure).
-- `NumericLeaf::eval` rebuilds the constant part of its mirror from
-  `body.constants` on every call; copy a prebuilt template (Opus literal).
-- Strings: `gmatch` builds an owning `LuaPattern` and stages slots per step;
-  borrow the held program and return a minimal result (codex strings).
-  `StringArg::Rendered` and the numeric format template copy `NumberText`
-  through `.to_vec()`; keep it inline (codex strings). Case conversion can
-  copy from the first changed byte and `reverse` write in final order (codex
-  strings). Empty-pattern `gsub` appends one byte at a time with a growth
-  check and reserve each and polls twice per position (Opus strings).
-  `map_ascii_case` reads its argument twice on the unchanged path; `format`
-  re-fetches its template per `%` (Opus strings).
-- `string.format` templates could be compiled for reuse if formatting
-  throughput warrants it, keeping deferred faults, `%s`'s `__tostring`, `%p`
-  identity and end-of-build joins in order (codex strings).
-- Plain substring search recomputes overlapping prefixes and computes a
-  candidate's full prefix before admitting it; an extended Z scan could keep
-  the comparison bill in candidate order with linear host work (both codex
-  hunters; the code comment already names it).
-- The compiled-pattern cache sizes entries by source bytes, while compiled
-  programs hold item and class arrays and live iterators can retain evicted
-  ones; track decoded size before adding execution plans (codex strings).
-- `SharedPattern` clones are atomic; `Rc` would do if nothing needs `Send`
-  (Opus strings, unchecked).
+- Plain substring search still recompares a long shared prefix at every
+  candidate. An extended Z scan could compute candidate prefix lengths in
+  linear host work while billing the same comparisons in candidate order,
+  stopping logically at each `gsub` replacement boundary. Build when a
+  workload searches with such needles.
+- `string.format` could execute a predecoded template in segments (literal
+  spans and directives, ordinary conversions through split State access)
+  rather than parse every call; a parse-only cache is refused (reasoning at
+  `format`). Constraints: `%s` may run `__tostring`, `%p` assigns an
+  identity, some numeric conversions read and charge numerals, a bad spec
+  is reported only after the preceding literal append, poll and
+  argument-presence check (`string.format("%z")` reports the missing
+  argument), joins follow construction, and a cache keyed by the interned
+  template must not extend its life. Build if formatting throughput
+  warrants it (`format_literals`).
 
 ## PERF-014 - Lateral findings of this hunt
 
@@ -298,8 +272,6 @@ Medium or small, each the hunter's own:
 - Long `gsub`/`format` results are adopted as string storage, so the next
   `take_result_buffer` is empty and long subjects reallocate every call
   (Opus strings).
-- Plain search computes a candidate's full prefix before learning how much
-  the budget admits (codex cost and strings).
 - Release `native_bytes_per_level` `move_read` moved 1104 to 1248 with a
   change confined to the string library and matcher (its path untouched;
   `#[inline(never)]` on `move_element` did not move it): at least one row
@@ -331,6 +303,14 @@ Left by the commit that replaced the pending batch with `Fuel`
 - Sequence admission is strict (`total < fuel`); admitting a sequence whose
   last positive event crosses the budget would keep more sequences on fast
   paths at the edge.
+  For the `insert`, `remove` and `pack` leaves this means deciding from
+  their ordered charges whether they finish: the last *positive* event
+  matters (an append with `Add` 2 and `TableWrite` 0 finishes on one unit
+  left; with `TableWrite` 1 it charges `Add` and refuses the write), a
+  positional shift is a homogeneous run `Fuel::admissible` answers, a
+  prefix that fits must still be applied by the callback in its shift order
+  (so a failed probe leaves fuel untouched), `pack`'s final array batch
+  stays atomic, and `remove`'s result-slot check stays after admission.
 
 ## PERF-016 - Residue of value captures and captured-number leaves
 

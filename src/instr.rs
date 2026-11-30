@@ -259,7 +259,7 @@ pub(crate) enum OpcodeCharge {
     /// also charges one `NumberToText` per number operand, which only the
     /// run can see, and admits the whole instruction's events in one step
     /// when they fit the live balance, else one unit at a time
-    /// (`Frame::charge_concat`).
+    /// (`State::concat_values`).
     PerJoin(Charge),
 }
 

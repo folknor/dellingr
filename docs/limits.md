@@ -132,7 +132,9 @@ These values preserve the current Lua library behavior and error paths:
 
 `PATTERN_CACHE_ENTRIES` and `PATTERN_CACHE_BYTES`
 are available through `dellingr::limits`. The cache values bound the per-State
-compiled-pattern cache shared by `string.find`, `string.match`, `string.gsub`
+compiled-pattern cache (`PATTERN_CACHE_BYTES` counts each program's decoded
+size, not its source string's length; a program too large for it by itself
+bypasses the cache) shared by `string.find`, `string.match`, `string.gsub`
 and `string.gmatch`. A `string.gmatch` iterator also holds its own compiled
 program while it lives, outside that bound; the cache shares one program per
 pattern string and anchoring among all its holders (a pattern with a leading

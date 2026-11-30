@@ -11,7 +11,7 @@
 //! string, `gsub` output) is copied out of the range it needs, never the
 //! whole argument.
 //!
-//! A number argument is rendered once into an owned buffer instead of being
+//! A number argument is rendered once into inline storage instead of being
 //! interned: its bytes are needed only during the call, and interning them
 //! would add a heap allocation (and with it a collection point) that the call
 //! never had. Only `gmatch` interns a number argument, because its iterator
@@ -24,14 +24,15 @@ use super::object::GcHeap;
 use super::{Fuel, LentPattern, Result, State, Val};
 use crate::cost_model::Charge;
 use crate::error::InternalFault;
+use crate::number_text::NumberText;
 use crate::patterns::CompiledPattern;
 
 /// A string-library argument accepted as a string or a number.
 pub(crate) enum StringArg {
     /// A string, read in place at this callback-relative stack index.
     Slot(isize),
-    /// A number's rendering, owned for the duration of the call.
-    Rendered(Vec<u8>),
+    /// A number's rendering, held inline for the duration of the call.
+    Rendered(NumberText),
 }
 
 impl StringArg {
@@ -52,9 +53,9 @@ impl State {
         if self.typ(idx) == super::LuaType::String {
             Ok(StringArg::Slot(idx))
         } else {
-            Ok(StringArg::Rendered(
-                self.bytes_with_default_string_coercion(idx)?,
-            ))
+            Ok(StringArg::Rendered(crate::number_text::number_to_text(
+                self.to_number(idx)?,
+            )))
         }
     }
 
@@ -63,7 +64,7 @@ impl State {
     pub(crate) fn string_arg_bytes<'a>(&'a self, arg: &'a StringArg) -> Result<&'a [u8]> {
         match arg {
             StringArg::Slot(idx) => self.to_bytes(*idx),
-            StringArg::Rendered(bytes) => Ok(bytes),
+            StringArg::Rendered(text) => Ok(text.as_bytes()),
         }
     }
 
@@ -178,8 +179,8 @@ impl State {
     ) -> Result<()> {
         match arg {
             StringArg::Slot(idx) => self.push_bytes_from_stack_range(*idx, range),
-            StringArg::Rendered(bytes) => {
-                let bytes = bytes.get(range).ok_or_else(|| {
+            StringArg::Rendered(text) => {
+                let bytes = text.as_bytes().get(range).ok_or_else(|| {
                     super::Error::internal_fault(InternalFault::CaptureRangeOutsideString)
                 })?;
                 self.push_bytes(bytes)
@@ -192,7 +193,7 @@ impl State {
     pub(crate) fn push_string_arg(&mut self, arg: &StringArg) -> Result<()> {
         match arg {
             StringArg::Slot(idx) => self.push_value(*idx),
-            StringArg::Rendered(bytes) => self.push_bytes(bytes),
+            StringArg::Rendered(text) => self.push_bytes(text.as_bytes()),
         }
     }
 }
@@ -206,7 +207,7 @@ fn resolved_bytes<'a>(
     heap: &'a GcHeap,
 ) -> &'a [u8] {
     match (arg, slot) {
-        (StringArg::Rendered(bytes), _) => bytes,
+        (StringArg::Rendered(text), _) => text.as_bytes(),
         (StringArg::Slot(_), Some(slot)) => stack[slot]
             .as_string(heap)
             .expect("expect_string_at validated the slot's string type"),

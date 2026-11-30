@@ -49,6 +49,11 @@ pub(crate) fn is_plain_for_find(pattern: &[u8]) -> bool {
 /// state is fresh per scan, not per search or start position: they share
 /// it, which is sound because a path reads only capture slots it wrote
 /// itself (`luapat::MatchState::captures` states the rule).
+///
+/// An `Arc`, not an `Rc`, although the clones are then atomic: the State
+/// that holds these is `Send` (`src/lib.rs` asserts it). Cache hits are
+/// borrowed by index and `gmatch` borrows its iterator's program, so a
+/// clone is made only where a holder outlives a scan that can run Lua.
 #[derive(Clone)]
 pub(crate) struct SharedPattern(Arc<CompiledPattern>);
 
