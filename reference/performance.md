@@ -1506,6 +1506,27 @@ forced inline only without debug assertions. Measured on bygg against
 every release and release-snapshot row unchanged. The growth was the
 per-arm expansion, as presumed when it was filed.
 
+### 2026-11-30: one live cost balance
+
+The dispatch loop's pending cost batch (an escaped `&mut u64` of
+`Frame::run`, threaded through every helper and settled every 64 units, at
+every call out of the loop and on exit) is gone: every charge debits
+`CostState`'s live balance (`Fuel`) in place, and typed regions, folded
+leaves and `..` fold a sequence into one debit when it is strictly below the
+balance. Matched interleaved `--commit` pairs on bygg, 183b8ea against the
+variant, 3 rounds, count-only then `--meter finite`: `constants` 1499 to
+1169 ms and 1496 to 1164 (its region no longer drops to the per-operation
+path once per interval), `arithmetic` 1558 to 1421 and 1538 to 1436,
+`method` 545 to 524 and 542 to 522, `rust_boundary` 3206 to 3080 and 3197
+to 3175, `library_leaves` 2992 to 2912 and 3035 to 2903, `closure`, `ipairs`
+and `static_records` count-only flat to 2% faster; `closed_mode` 4208 to 4268
+and 4195 to 4243 (3 of 3 slower both meters, cause not separated from
+layout) and `static_records` finite 1166 to 1179 (1 of 3 faster). Native
+bytes per level: every dev row about 240 smaller (`callable_rust` 10800 to
+10560); release rows 32 to 80 larger (most 48, `tfor_lua` 64, the gsub
+pattern rows 80); release-snapshot rows within 16 either way except the gsub
+pattern rows, 96 larger.
+
 The typed gmatch iterator's dev growth on re-entry through `begin_call`
 and `instr_tfor_call` (96 to 256 bytes a level when it landed, 16 to 32
 of it recovered by `classify_callee`) is left as it is: outlining

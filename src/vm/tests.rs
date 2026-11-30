@@ -1279,7 +1279,7 @@ fn length_metamethod_preflights_three_slots_at_the_stack_cap() {
     for entry_size in [MAX_STACK_SIZE - 2, MAX_STACK_SIZE] {
         state.set_top(entry_size as isize).unwrap();
         let error = state
-            .resolve_length(table, &mut 0)
+            .resolve_length(table)
             .expect_err("three slots do not fit");
         assert!(matches!(
             error.kind(),
@@ -1291,9 +1291,7 @@ fn length_metamethod_preflights_three_slots_at_the_stack_cap() {
     }
 
     state.set_top((MAX_STACK_SIZE - 3) as isize).unwrap();
-    let pending = state
-        .resolve_length(table, &mut 0)
-        .expect("three free slots");
+    let pending = state.resolve_length(table).expect("three free slots");
     assert!(pending.is_none(), "the handler's window is pushed");
     assert_eq!(state.get_top(), MAX_STACK_SIZE);
     state

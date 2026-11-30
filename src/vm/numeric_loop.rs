@@ -82,10 +82,11 @@
 //!   later checkpoints see the roots canonical execution would, and `%p`
 //!   identities and collection timing are unchanged.
 //! - Charges. Each iteration's fixed weights, body operations then
-//!   `FOR_LOOP`, are added in one step when their sum stays below the flush
-//!   threshold, which leaves the pending batch exactly where per-operation
-//!   charging would. Otherwise the iteration charges operation by operation,
-//!   through dispatch's own `Frame::accrue`, with the cursor naming each
+//!   `FOR_LOOP`, are debited in one step when their sum fits the live
+//!   balance (`State::cost_fits`: strictly below it, so no charge of the
+//!   sequence could meet a spent budget), which leaves `cost_used` exactly
+//!   where per-operation charging would. Otherwise the iteration charges
+//!   operation by operation, through dispatch's own `Frame::charge_at`, with the cursor naming each
 //!   operation before its charge, so a refusal names the same instruction and leaves the same
 //!   completed prefix. Zero weights are skipped as dispatch skips them. A
 //!   fused field read's two instructions are both free, so no refusal falls
@@ -2195,12 +2196,12 @@ impl Body {
 
     /// Record every positive charge of one pass (of a leaf, along `path`)
     /// in the charge-site trace, as per-instruction dispatch would.
-    #[cfg(feature = "cost-check-interval")]
+    #[cfg(feature = "cost-fold-cap")]
     fn record_charges(&self, path: LeafPath) {
         // bounded: one body's charge sites plus its tail charge
         for (cursor, weight) in self.path_charges(path) {
             if weight != 0 {
-                crate::cost_meter::interval_test::record(cursor, weight);
+                crate::cost_meter::fold_cap::record(cursor, weight);
             }
         }
     }
@@ -2591,7 +2592,7 @@ impl State {
     /// start from, as `FOR_PREP` leaves a numeric region's. The step that
     /// edge followed may be the dispatch loop's own or the iterator
     /// callback's; either leaves the stack, the call-site record and the
-    /// batch as canonical dispatch continues from, and the region proves
+    /// meter as canonical dispatch continues from, and the region proves
     /// at entry what it relies on (the iterator at its own registers, the
     /// table, the guards). Returns with `ip` past `TFOR_LOOP` once the loop
     /// ends, at the `TFOR_CALL` for a step the callback must make, or
@@ -2603,12 +2604,7 @@ impl State {
     /// attempted again at every element. The entry would be exact at any
     /// step; the key only bounds the attempts.
     #[inline(never)]
-    pub(super) fn enter_ipairs_region(
-        &mut self,
-        frame: &Frame,
-        ip: &mut usize,
-        local_cost: &mut u64,
-    ) -> Result<()> {
+    pub(super) fn enter_ipairs_region(&mut self, frame: &Frame, ip: &mut usize) -> Result<()> {
         let Some(region) = frame.runtime.numeric_loops.get_ipairs(*ip) else {
             return Ok(());
         };
@@ -2621,7 +2617,7 @@ impl State {
         if !matches!(iterator.kind(), ValKind::RustFn(f) if f == crate::lua_std::IPAIRS_ITER) {
             return Ok(());
         }
-        self.run_numeric_loop(region, frame, ip, local_cost)
+        self.run_numeric_loop(region, frame, ip)
     }
 
     /// Run the numeric region `region` of `frame` after its `FOR_PREP`
@@ -2637,19 +2633,16 @@ impl State {
         region: &NumericLoop,
         frame: &Frame,
         ip: &mut usize,
-        local_cost: &mut u64,
     ) -> Result<()> {
         if region.body.control {
             match region.head {
-                Head::Numeric => self.run_control_shape::<false>(region, frame, ip, local_cost),
-                Head::Ipairs { .. } => {
-                    self.run_control_shape::<true>(region, frame, ip, local_cost)
-                }
+                Head::Numeric => self.run_control_shape::<false>(region, frame, ip),
+                Head::Ipairs { .. } => self.run_control_shape::<true>(region, frame, ip),
             }
         } else if region.body.calls.is_empty() {
-            self.run_region::<false>(region, frame, ip, local_cost)
+            self.run_region::<false>(region, frame, ip)
         } else {
-            self.run_region::<true>(region, frame, ip, local_cost)
+            self.run_region::<true>(region, frame, ip)
         }
     }
 
@@ -2666,7 +2659,6 @@ impl State {
         region: &NumericLoop,
         frame: &Frame,
         ip: &mut usize,
-        local_cost: &mut u64,
     ) -> Result<()> {
         let body = &region.body;
         match (
@@ -2674,28 +2666,29 @@ impl State {
             body.calls.is_empty(),
             body.inner.is_empty(),
         ) {
-            (true, true, true) => self
-                .run_control_region::<false, false, false, IPAIRS>(region, frame, ip, local_cost),
+            (true, true, true) => {
+                self.run_control_region::<false, false, false, IPAIRS>(region, frame, ip)
+            }
             (true, true, false) => {
-                self.run_control_region::<false, false, true, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<false, false, true, IPAIRS>(region, frame, ip)
             }
             (false, true, true) => {
-                self.run_control_region::<true, false, false, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<true, false, false, IPAIRS>(region, frame, ip)
             }
             (false, true, false) => {
-                self.run_control_region::<true, false, true, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<true, false, true, IPAIRS>(region, frame, ip)
             }
             (true, false, true) => {
-                self.run_control_region::<false, true, false, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<false, true, false, IPAIRS>(region, frame, ip)
             }
             (true, false, false) => {
-                self.run_control_region::<false, true, true, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<false, true, true, IPAIRS>(region, frame, ip)
             }
             (false, false, true) => {
-                self.run_control_region::<true, true, false, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<true, true, false, IPAIRS>(region, frame, ip)
             }
             (false, false, false) => {
-                self.run_control_region::<true, true, true, IPAIRS>(region, frame, ip, local_cost)
+                self.run_control_region::<true, true, true, IPAIRS>(region, frame, ip)
             }
         }
     }
@@ -2709,7 +2702,6 @@ impl State {
         region: &NumericLoop,
         frame: &Frame,
         ip: &mut usize,
-        local_cost: &mut u64,
     ) -> Result<()> {
         let base = frame.stack_bottom;
         let body = &region.body;
@@ -2741,8 +2733,7 @@ impl State {
         {
             drop(callees);
             debug_assert!(matches!(region.head, Head::Numeric) && body.records.is_empty());
-            return self
-                .run_control_region::<false, true, false, false>(region, frame, ip, local_cost);
+            return self.run_control_region::<false, true, false, false>(region, frame, ip);
         }
         if CALLS
             && callees
@@ -2750,9 +2741,9 @@ impl State {
                 .flatten()
                 .any(|resolved| resolved.fields.is_some())
         {
-            self.run_passes::<CALLS, true>(region, frame, ip, local_cost, x, &callees)
+            self.run_passes::<CALLS, true>(region, frame, ip, x, &callees)
         } else {
-            self.run_passes::<CALLS, false>(region, frame, ip, local_cost, x, &callees)
+            self.run_passes::<CALLS, false>(region, frame, ip, x, &callees)
         }
     }
 
@@ -2766,7 +2757,6 @@ impl State {
         region: &NumericLoop,
         frame: &Frame,
         ip: &mut usize,
-        local_cost: &mut u64,
         mut x: [f64; MIRROR_SLOTS],
         callees: &[Option<Resolved>; MAX_CALLS],
     ) -> Result<()> {
@@ -2793,15 +2783,16 @@ impl State {
         // exit puts back in its register.
         let mut loaded: Option<usize> = None;
         let result = 'pass: loop {
-            // Below the threshold no charge of the pass settles the batch,
-            // so its sum, or the prefix before an exit, is added at once.
+            // When the pass's sum fits the balance no charge of it can be
+            // refused, so its sum, or the prefix before an exit, is debited
+            // at once.
             // Every leaf here is straight-line (`run_region`), so its whole
             // weight is what it charges.
-            let fast = weight == 0 || weight < self.cost_flush_at().saturating_sub(*local_cost);
+            let fast = self.cost_fits(weight);
             if !CALLS && fast {
                 if weight != 0 {
-                    *local_cost += weight;
-                    #[cfg(feature = "cost-check-interval")]
+                    self.debit_folded(weight);
+                    #[cfg(feature = "cost-fold-cap")]
                     body.record_charges(FULL_PATH);
                 }
                 // bounded: one pass over the region body's operations
@@ -2814,7 +2805,7 @@ impl State {
                 for (op, &(cursor, charge)) in body.ops.iter().zip(&body.charges) {
                     if charge != 0 {
                         *ip = cursor;
-                        if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
+                        if let Err(error) = self.charge_dispatch(cursor, charge) {
                             break 'pass Err(error);
                         }
                     }
@@ -2824,7 +2815,7 @@ impl State {
                 let (cursor, charge) = body.tail;
                 if charge != 0 {
                     *ip = cursor;
-                    if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
+                    if let Err(error) = self.charge_dispatch(cursor, charge) {
                         break Err(error);
                     }
                 }
@@ -2835,7 +2826,7 @@ impl State {
                 {
                     if !fast && charge != 0 {
                         *ip = cursor;
-                        if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
+                        if let Err(error) = self.charge_dispatch(cursor, charge) {
                             break 'pass Err(error);
                         }
                     }
@@ -2854,12 +2845,11 @@ impl State {
                             // per-operation path a callee charge that could be
                             // refused, hand the call to canonical dispatch.
                             if self.heap.gc_poll_requested()
-                                || (!fast
-                                    && !self.cost.admits_charges(*local_cost, callee.body.weight))
+                                || (!fast && !self.cost_fits(callee.body.weight))
                             {
                                 if fast {
-                                    *local_cost += prefix_weight(body, &leaf, index);
-                                    #[cfg(feature = "cost-check-interval")]
+                                    self.debit_folded(prefix_weight(body, &leaf, index));
+                                    #[cfg(feature = "cost-fold-cap")]
                                     record_pass(body, &leaf, index, false);
                                 }
                                 *ip = site.pc;
@@ -2889,8 +2879,7 @@ impl State {
                                     .chain(std::iter::once(&callee.body.tail))
                                 {
                                     if charge != 0
-                                        && let Err(error) =
-                                            self.charge_dispatch(local_cost, cursor, charge)
+                                        && let Err(error) = self.charge_dispatch(cursor, charge)
                                     {
                                         break 'pass Err(error);
                                     }
@@ -2913,15 +2902,15 @@ impl State {
                 }
                 if fast {
                     if weight != 0 {
-                        *local_cost += weight;
-                        #[cfg(feature = "cost-check-interval")]
+                        self.debit_folded(weight);
+                        #[cfg(feature = "cost-fold-cap")]
                         record_pass(body, &leaf, body.ops.len(), true);
                     }
                 } else {
                     let (cursor, charge) = body.tail;
                     if charge != 0 {
                         *ip = cursor;
-                        if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
+                        if let Err(error) = self.charge_dispatch(cursor, charge) {
                             break Err(error);
                         }
                     }
@@ -2986,8 +2975,8 @@ impl State {
     ///   pass's checkpoint (`published`), so every checkpoint sees numbers
     ///   where canonical execution would have overwritten the old values.
     /// - The pass bound is the sum of every operation's weight, which
-    ///   bounds any path, so below the flush threshold each executed
-    ///   operation's weight is added with no settlement test.
+    ///   bounds any path, so when it fits the balance each executed
+    ///   operation's weight is debited with no admission test.
     ///
     /// Records (`RECORDS`, compiled apart so other bodies keep passes free
     /// of their arms): a `GET_TABLE` whose next use of its destination is
@@ -3043,7 +3032,7 @@ impl State {
     ///
     /// Calls (`CALLS`): as in the straight-line runner, a call runs its
     /// leaf on the mirror after reading the poll flag and, in a
-    /// per-operation segment, after `CostState::admits_charges` admits the
+    /// per-operation segment, after `State::cost_fits` admits the
     /// whole leaf, else exits at the `CALL` with the callee and receiver
     /// put back last. The recognizer tracks per path which registers a
     /// call left nil, so a branch beside a call is exact. A method call on
@@ -3088,7 +3077,6 @@ impl State {
         region: &NumericLoop,
         frame: &Frame,
         ip: &mut usize,
-        local_cost: &mut u64,
     ) -> Result<()> {
         let base = frame.stack_bottom;
         let body = &region.body;
@@ -3193,8 +3181,7 @@ impl State {
             // bounded: each segment ends at a back edge, which polls, or at
             // the pass's end
             'segment: loop {
-                let fast = !slow
-                    && (weight == 0 || weight < self.cost_flush_at().saturating_sub(*local_cost));
+                let fast = !slow && (self.cost_fits(weight));
                 // bounded: branches only advance the operation index within this pass
                 while let Some(op) = body.ops.get(k) {
                     let (cursor, charge) = body.charges[k];
@@ -3216,12 +3203,12 @@ impl State {
                     }
                     if charge != 0 {
                         if fast {
-                            *local_cost += charge;
-                            #[cfg(feature = "cost-check-interval")]
-                            crate::cost_meter::interval_test::record(cursor, charge);
+                            self.debit_folded(charge);
+                            #[cfg(feature = "cost-fold-cap")]
+                            crate::cost_meter::fold_cap::record(cursor, charge);
                         } else {
                             *ip = cursor;
-                            if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
+                            if let Err(error) = self.charge_dispatch(cursor, charge) {
                                 break 'pass Err(error);
                             }
                         }
@@ -3428,8 +3415,7 @@ impl State {
                             if fast
                                 && site.callee.dynamic()
                                 && leaf_weight != 0
-                                && leaf_weight.saturating_add(weight)
-                                    >= self.cost_flush_at().saturating_sub(*local_cost)
+                                && !self.cost_fits(leaf_weight.saturating_add(weight))
                             {
                                 // Nothing of the call is done yet, and `CALL` is
                                 // free: make it again, per-operation.
@@ -3441,7 +3427,7 @@ impl State {
                             // per-operation segment a leaf charge that could be
                             // refused, hand the call to canonical dispatch.
                             if self.heap.gc_poll_requested()
-                                || (!fast && !self.cost.admits_charges(*local_cost, leaf_weight))
+                                || (!fast && !self.cost_fits(leaf_weight))
                             {
                                 *ip = site.pc;
                                 break 'pass Ok(());
@@ -3458,8 +3444,8 @@ impl State {
                             // The leaf's whole weight bounded the segment or
                             // was admitted; the charges made are the path's.
                             if fast {
-                                *local_cost += leaf.body.path_weight(path);
-                                #[cfg(feature = "cost-check-interval")]
+                                self.debit_folded(leaf.body.path_weight(path));
+                                #[cfg(feature = "cost-fold-cap")]
                                 if leaf_weight != 0 {
                                     leaf.body.record_charges(path);
                                 }
@@ -3467,8 +3453,7 @@ impl State {
                                 // bounded: one leaf body's charge sites plus its tail charge
                                 for (cursor, charge) in leaf.body.path_charges(path) {
                                     if charge != 0
-                                        && let Err(error) =
-                                            self.charge_dispatch(local_cost, cursor, charge)
+                                        && let Err(error) = self.charge_dispatch(cursor, charge)
                                     {
                                         break 'pass Err(error);
                                     }
@@ -3492,22 +3477,21 @@ impl State {
                 }
                 break;
             }
-            let fast =
-                !slow && (weight == 0 || weight < self.cost_flush_at().saturating_sub(*local_cost));
+            let fast = !slow && (self.cost_fits(weight));
             let (cursor, charge) = body.tail;
             // The tail charge: one unit of what the pass's step charges. A
             // numeric step's `FOR_LOOP` is charged here, before its add; an
             // `ipairs` step's index advance (`Add`, at `TFOR_CALL`) only
             // once the step is known to complete here, below.
-            let mut charge_tail = |state: &mut Self, ip: &mut usize| -> Result<()> {
+            let charge_tail = |state: &mut Self, ip: &mut usize| -> Result<()> {
                 if charge != 0 {
                     if fast {
-                        *local_cost += charge;
-                        #[cfg(feature = "cost-check-interval")]
-                        crate::cost_meter::interval_test::record(cursor, charge);
+                        state.debit_folded(charge);
+                        #[cfg(feature = "cost-fold-cap")]
+                        crate::cost_meter::fold_cap::record(cursor, charge);
                     } else {
                         *ip = cursor;
-                        state.charge_dispatch(local_cost, cursor, charge)?;
+                        state.charge_dispatch(cursor, charge)?;
                     }
                 }
                 Ok(())
@@ -4177,23 +4161,15 @@ impl State {
     }
 
     /// One fixed charge of `weight` (nonzero) at cursor `ip`, through the
-    /// dispatch loop's own rule (`Frame::accrue`).
-    fn charge_dispatch(&mut self, local_cost: &mut u64, ip: usize, weight: u64) -> Result<()> {
-        #[cfg(not(feature = "cost-check-interval"))]
+    /// dispatch loop's own rule (`Frame::charge_at`).
+    fn charge_dispatch(&mut self, ip: usize, weight: u64) -> Result<()> {
+        #[cfg(not(feature = "cost-fold-cap"))]
         {
             let _ = ip;
-            Frame::accrue(self, local_cost, *local_cost + weight)
+            Frame::charge_at(self, weight)
         }
-        #[cfg(feature = "cost-check-interval")]
-        {
-            Frame::accrue(
-                self,
-                local_cost,
-                ip,
-                weight,
-                (*local_cost).saturating_add(weight),
-            )
-        }
+        #[cfg(feature = "cost-fold-cap")]
+        Frame::charge_at(self, ip, weight)
     }
 
     fn publish_mirror(&mut self, body: &Body, base: usize, x: &[f64], written: u32) {
@@ -4224,8 +4200,8 @@ impl State {
     ///   number where the body reads it (`State::resolve_sites`), so no read
     ///   or store consults a metamethod or fails;
     /// - the callee's charges, body then `RETURN`, sum strictly below the
-    ///   flush threshold minus the pending batch, so adding them at once
-    ///   leaves the batch where per-instruction charging would. A body with
+    ///   live balance (`State::cost_fits`), so debiting them at once leaves
+    ///   `cost_used` where per-instruction charging would. A body with
     ///   forward branches is bounded by the sum over all its operations and
     ///   adds the charges of the operations it ran (`Body::path_weight`).
     ///
@@ -4262,7 +4238,6 @@ impl State {
         idx: usize,
         num_args: u8,
         expected: RetCount,
-        local_cost: &mut u64,
     ) -> bool {
         // Off under fault injection, whose call-depth and stack-space sites
         // count every admission.
@@ -4279,7 +4254,7 @@ impl State {
         if self.in_flight.call_depth >= MAX_CALL_DEPTH
             || self.heap.gc_poll_requested()
             || idx + 1 + leaf.max_stack + FRAME_HEADROOM > MAX_STACK_SIZE
-            || (body.weight != 0 && body.weight >= self.cost_flush_at().saturating_sub(*local_cost))
+            || !self.cost_fits(body.weight)
         {
             return false;
         }
@@ -4304,14 +4279,14 @@ impl State {
         }
         // The admission test above bounds every path by `body.weight`; the
         // charges added are those of the path run, which per-instruction
-        // dispatch would make with no settlement between them.
+        // dispatch would make with none of them refused.
         let (result, weight) = if leaf.sites.is_empty() {
             let path = if body.control {
                 run_pure::<true>(body, &mut x)
             } else {
                 run_pure::<false>(body, &mut x)
             };
-            #[cfg(feature = "cost-check-interval")]
+            #[cfg(feature = "cost-fold-cap")]
             if body.weight != 0 {
                 body.record_charges(path);
             }
@@ -4336,7 +4311,7 @@ impl State {
                 .as_ref()
                 .expect("the closure's runtime holds the plan just read");
             let path = self.run_fields(&leaf.body, &fields, &mut x);
-            #[cfg(feature = "cost-check-interval")]
+            #[cfg(feature = "cost-fold-cap")]
             if leaf.body.weight != 0 {
                 leaf.body.record_charges(path);
             }
@@ -4345,7 +4320,7 @@ impl State {
                 leaf.body.path_weight(path),
             )
         };
-        *local_cost += weight;
+        self.debit_folded(weight);
         match result {
             Some(result) if expected != RetCount::Fixed(0) => {
                 self.stack[idx] = Val::num(result);
@@ -4704,19 +4679,19 @@ fn prefix_weight<'a>(body: &Body, leaf: &impl Fn(usize) -> &'a NumericLeaf, end:
 /// Record the positive charges of a straight-line pass's operations before
 /// `end`, each call's leaf charges after the call's own, then `FOR_LOOP`'s
 /// if `tail`, in the charge-site trace, as per-instruction dispatch would.
-#[cfg(feature = "cost-check-interval")]
+#[cfg(feature = "cost-fold-cap")]
 fn record_pass<'a>(body: &Body, leaf: &impl Fn(usize) -> &'a NumericLeaf, end: usize, tail: bool) {
     // bounded: at most one pass over the body's operation and charge lists
     for (op, &(cursor, weight)) in body.ops.iter().zip(&body.charges).take(end) {
         if weight != 0 {
-            crate::cost_meter::interval_test::record(cursor, weight);
+            crate::cost_meter::fold_cap::record(cursor, weight);
         }
         if let OpKind::Call = op.kind {
             leaf(usize::from(op.b)).body.record_charges(FULL_PATH);
         }
     }
     if tail && body.tail.1 != 0 {
-        crate::cost_meter::interval_test::record(body.tail.0, body.tail.1);
+        crate::cost_meter::fold_cap::record(body.tail.0, body.tail.1);
     }
 }
 

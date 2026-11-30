@@ -36,8 +36,8 @@
 compile_error!("the fault-injection feature requires debug assertions");
 #[cfg(all(feature = "disable-inline-caches", not(debug_assertions)))]
 compile_error!("the disable-inline-caches feature requires debug assertions");
-#[cfg(all(feature = "cost-check-interval", not(debug_assertions)))]
-compile_error!("the cost-check-interval feature requires debug assertions");
+#[cfg(all(feature = "cost-fold-cap", not(debug_assertions)))]
+compile_error!("the cost-fold-cap feature requires debug assertions");
 #[cfg(all(feature = "native-call-trace", not(debug_assertions)))]
 compile_error!("the native-call-trace feature requires debug assertions");
 
@@ -141,9 +141,9 @@ pub mod error;
 
 pub use cost_analysis::{CostAnalysis, ScopeCost};
 pub use cost_meter::COST_MODEL_VERSION;
-#[cfg(feature = "cost-check-interval")]
+#[cfg(feature = "cost-fold-cap")]
 #[doc(hidden)]
-pub use cost_meter::interval_test::with_cost_check_interval;
+pub use cost_meter::fold_cap::with_cost_fold_cap;
 pub use cost_model::{Charge, CostModel, Costing};
 pub use disassemble::Disassembly;
 pub use globals::{AccessKind, GlobalAccess};

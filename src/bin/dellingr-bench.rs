@@ -208,9 +208,8 @@ enum Meter {
     Count,
     /// `set_cost_budget(i64::MAX)` on the fresh State. That is a finite
     /// budget (it does not return the State to count-only), never reached:
-    /// the meter's room arithmetic saturates, and the flush threshold stays
-    /// at the check interval as it does for a real budget far from
-    /// exhaustion. A smaller "large" budget would risk running out, because
+    /// the meter's room arithmetic saturates, and every folded sequence
+    /// fits as it does for a real budget far from exhaustion. A smaller "large" budget would risk running out, because
     /// setup, cold and warm calls share the one budget.
     Finite,
 }

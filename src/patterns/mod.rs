@@ -250,8 +250,10 @@ impl LuaPattern {
 mod tests {
     use super::*;
 
-    fn count_only(used: &mut u64) -> CostMeter<'_> {
-        CostMeter::count_only(used)
+    use crate::cost_meter::Fuel;
+
+    fn count_only(fuel: &mut Fuel) -> CostMeter<'_> {
+        CostMeter::new(fuel)
     }
 
     static NO_INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -261,13 +263,13 @@ mod tests {
     #[test]
     fn a_set_interrupt_stops_the_first_step_uncharged() {
         let set = AtomicBool::new(true);
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut matcher = LuaPattern::new(b"a+b");
         assert_eq!(
             matcher.matches_bytes_from(b"aaab", 0, &mut count_only(&mut used), &set),
             Err(MatchError::Interrupted)
         );
-        assert_eq!(used, 0);
+        assert_eq!(used.used(), 0);
     }
 
     #[test]
@@ -287,7 +289,7 @@ mod tests {
                     vec![b'a', byte],
                     vec![b'a', b'x'],
                 ] {
-                    let mut used = 0;
+                    let mut used = Fuel::count_only();
                     let result = matcher.matches_bytes(&subject, &mut count_only(&mut used));
                     let exact = matches!(result, Ok(true)) && matcher.range() == (0..bytes.len());
                     if result.is_err() || exact != subject.starts_with(&bytes) {
@@ -305,7 +307,7 @@ mod tests {
     /// Compile `pattern` (which never fails) and return the error matching it
     /// against `subject` raises.
     fn match_err(pattern: &[u8], subject: &[u8]) -> PatternError {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut matcher = LuaPattern::new(pattern);
         match matcher.matches_bytes(subject, &mut meter) {
@@ -316,7 +318,7 @@ mod tests {
 
     /// Whether `pattern` compiles and finds no match in `subject` without error.
     fn no_match_no_error(pattern: &[u8], subject: &[u8]) -> bool {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut matcher = LuaPattern::new(pattern);
         matches!(matcher.matches_bytes(subject, &mut meter), Ok(false))
@@ -405,7 +407,7 @@ mod tests {
                 if init > subject.len() {
                     continue;
                 }
-                let mut used = 0;
+                let mut used = Fuel::count_only();
                 let mut matcher = LuaPattern::new(pattern);
                 let outcome = matcher.matches_bytes_from(
                     subject,
@@ -413,6 +415,7 @@ mod tests {
                     &mut count_only(&mut used),
                     &NO_INTERRUPT,
                 );
+                let used = used.used();
                 let mut record = format!("{outcome:?} {used}");
                 if outcome == Ok(true) {
                     for i in 0..matcher.num_matches() {
@@ -433,14 +436,13 @@ mod tests {
                         .collect()
                 };
                 for budget in budgets {
-                    let mut spent = 0;
-                    let mut flush_at = u64::MAX;
                     let limit = i64::try_from(budget).expect("test budgets are small");
-                    let mut meter = CostMeter::finite_budget(limit, &mut spent, &mut flush_at);
+                    let mut spent = Fuel::finite(limit);
+                    let mut meter = CostMeter::new(&mut spent);
                     let mut matcher = LuaPattern::new(pattern);
                     let result =
                         matcher.matches_bytes_from(subject, init, &mut meter, &NO_INTERRUPT);
-                    assert_eq!(spent, budget, "{at} at budget {budget}");
+                    assert_eq!(spent.used(), budget, "{at} at budget {budget}");
                     if budget < used {
                         assert_eq!(
                             result,
@@ -466,29 +468,24 @@ mod tests {
     fn assert_exact_finite_cost(pattern: &[u8], subject: &[u8], cost: u64) {
         let mut matcher = LuaPattern::new(pattern);
         let cost_i64 = i64::try_from(cost).expect("test cost must fit in i64");
-        // A spent budget leaves the flush threshold at 0.
-        let mut flush_at = u64::MAX;
-        let mut used = 0;
-        let mut meter = CostMeter::finite_budget(cost_i64, &mut used, &mut flush_at);
+        let mut used = Fuel::finite(cost_i64);
+        let mut meter = CostMeter::new(&mut used);
         assert!(matcher.matches_bytes(subject, &mut meter).unwrap());
-        assert_eq!(used, cost);
-        assert_eq!(flush_at, 0);
+        assert_eq!(used.used(), cost);
 
         let mut matcher = LuaPattern::new(pattern);
-        let mut flush_at = u64::MAX;
-        let mut used = 0;
-        let mut meter = CostMeter::finite_budget(cost_i64 - 1, &mut used, &mut flush_at);
+        let mut used = Fuel::finite(cost_i64 - 1);
+        let mut meter = CostMeter::new(&mut used);
         assert!(matches!(
             matcher.matches_bytes(subject, &mut meter),
             Err(MatchError::BudgetExceeded)
         ));
-        assert_eq!(used, cost - 1);
-        assert_eq!(flush_at, 0);
+        assert_eq!(used.used(), cost - 1);
     }
 
     #[test]
     fn byte_captures_and_matching() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"^(%a+)");
         assert!(pattern.matches_bytes(b"one dog", &mut meter).unwrap());
@@ -500,7 +497,7 @@ mod tests {
 
     #[test]
     fn multiple_byte_captures() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"%s*(%d+)%s+(%S+)");
         assert!(
@@ -518,7 +515,7 @@ mod tests {
     /// captures before `z` fails. The later searches run on the same matcher.
     #[test]
     fn captures_carry_nothing_across_start_positions_or_searches() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"(x)(y?)()z");
         assert!(pattern.matches_bytes(b"xyq xz", &mut meter).unwrap());
@@ -548,7 +545,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "the latest successful search published captures 0..n_match")]
     fn a_failed_search_publishes_no_captures() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"(a)b");
         assert!(pattern.matches_bytes(b"ab", &mut meter).unwrap());
@@ -656,7 +653,7 @@ mod tests {
 
     #[test]
     fn unclosed_captures_are_reported_as_values() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         for (pattern, subject) in [
             (b"(".as_slice(), b"a".as_slice()),
@@ -681,7 +678,7 @@ mod tests {
 
     #[test]
     fn class_close_follows_reference_do_while() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         // A class consumes at least one byte before ']' can close it, so `[]]`
         // is a class containing ']'.
@@ -711,7 +708,7 @@ mod tests {
 
     #[test]
     fn position_captures_are_typed() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"()(a)()");
         assert!(pattern.matches_bytes(b"abc", &mut meter).unwrap());
@@ -722,7 +719,7 @@ mod tests {
 
     #[test]
     fn escaped_percent_patterns_match_and_dangling_percent_is_rejected() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         for (pattern, subject, range) in [
             (b"%%".as_slice(), b"%".as_slice(), 0..1),
@@ -741,7 +738,7 @@ mod tests {
 
     #[test]
     fn validator_counts_position_captures_and_preserves_closed_lengths() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut matcher = LuaPattern::new(b"()(a)%2");
         assert!(matcher.matches_bytes(b"aa", &mut meter).unwrap());
@@ -751,7 +748,7 @@ mod tests {
 
     #[test]
     fn capture_limit_allows_32_and_rejects_33() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let position = b"()".repeat(LUA_MAXMATCHES - 1);
         let mut position_matcher = LuaPattern::new(&position);
@@ -796,7 +793,7 @@ mod tests {
 
     #[test]
     fn escaped_uppercase_literals_match_their_original_byte() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         for class in b"BEFHIJKMNOQRTVY" {
             for pattern in [vec![b'%', *class], vec![b'[', b'%', *class, b']']] {
@@ -816,7 +813,7 @@ mod tests {
 
     #[test]
     fn space_class_includes_vertical_tab() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         for byte in [0x0b, 0x0c] {
             let mut space = LuaPattern::new(b"%s");
@@ -828,7 +825,7 @@ mod tests {
 
     #[test]
     fn empty_pattern_matches_the_initial_empty_range() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         for subject in [b"".as_slice(), b"abc".as_slice()] {
             let mut matcher = LuaPattern::new(b"");
@@ -840,7 +837,7 @@ mod tests {
 
     #[test]
     fn position_capture_backreference_does_not_match() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut matcher = LuaPattern::new(b"()%1");
         assert!(!matcher.matches_bytes(b"abc", &mut meter).unwrap());
@@ -854,7 +851,7 @@ mod tests {
 
     #[test]
     fn end_anchors_try_the_end_position() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"$");
         assert!(pattern.matches_bytes(b"abc", &mut meter).unwrap());
@@ -869,7 +866,7 @@ mod tests {
 
     #[test]
     fn validator_skips_both_balance_delimiters() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         // `%b((` is valid because both `(` bytes are balance delimiters, not
         // captures.
@@ -880,7 +877,7 @@ mod tests {
 
     #[test]
     fn frontier_at_end_is_safe() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut pattern = LuaPattern::new(b"%f[%z]");
         assert!(pattern.matches_bytes(b"abc", &mut meter).unwrap());
@@ -889,7 +886,7 @@ mod tests {
 
     #[test]
     fn runtime_match_errors_are_not_swallowed() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let pattern = b"a?".repeat(200);
         let mut pattern = LuaPattern::new(&pattern);
@@ -901,7 +898,7 @@ mod tests {
 
     #[test]
     fn tail_transitions_do_not_consume_or_leak_match_depth() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let literal_pattern = vec![b'a'; 201];
         let mut literals = LuaPattern::new(&literal_pattern);
@@ -921,7 +918,7 @@ mod tests {
 
     #[test]
     fn position_captures_consume_a_depth_level() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         // Reference routes `()` through `start_capture`, which recurses. One
         // initial frame + 32 position captures + N optionals must therefore hit
@@ -942,7 +939,7 @@ mod tests {
 
     #[test]
     fn resumed_matches_keep_absolute_offsets_and_left_context() {
-        let mut used = 0;
+        let mut used = Fuel::count_only();
         let mut meter = count_only(&mut used);
         let mut frontier = LuaPattern::new(b"%f[%a]%a");
         assert!(
@@ -1000,7 +997,8 @@ mod tests {
             assert!(!literal.matcher().is_anchored(), "{pattern:?}");
             for subject in subjects {
                 for init in 0..=subject.len() {
-                    let (mut used_literal, mut used_escaped) = (0, 0);
+                    let (mut used_literal, mut used_escaped) =
+                        (Fuel::count_only(), Fuel::count_only());
                     let mut literal = literal.matcher();
                     let mut escaped = LuaPattern::new(&escaped);
                     let a = literal.matches_bytes_from(
@@ -1063,14 +1061,12 @@ mod tests {
     #[test]
     fn finite_budget_stops_pathological_nested_greedies() {
         let mut matcher = LuaPattern::new(b"^a*a*a*b");
-        let mut flush_at = u64::MAX;
-        let mut used = 0;
-        let mut meter = CostMeter::finite_budget(20, &mut used, &mut flush_at);
+        let mut used = Fuel::finite(20);
+        let mut meter = CostMeter::new(&mut used);
         assert!(matches!(
             matcher.matches_bytes(b"aaaa", &mut meter),
             Err(MatchError::BudgetExceeded)
         ));
-        assert_eq!(used, 20);
-        assert_eq!(flush_at, 0);
+        assert_eq!(used.used(), 20);
     }
 }

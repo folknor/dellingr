@@ -374,14 +374,12 @@ impl State {
         let top = self.stack.len();
         let key = self.pop_val();
         let receiver = self.stack[idx];
-        let mut local_cost = 0;
         let mut handler_called = false;
         let result = match self.resolve_index(
             receiver,
             super::metamethod::IndexStart::Receiver,
             key,
             None,
-            &mut local_cost,
         ) {
             Ok(super::metamethod::IndexOutcome::Value(val)) => Ok(val),
             Ok(super::metamethod::IndexOutcome::Call(units)) => {
@@ -550,12 +548,11 @@ impl State {
         let top = self.stack.len();
         let key = self.stack[top - 2];
         let val = self.stack[top - 1];
-        let mut local_cost = 0;
         let mut handler_entered = false;
         let ptr = self.stack[idx]
             .as_table_ptr()
             .expect("table_operand_below_top validated the table");
-        let stored = self.store_into_table(ptr, key, val, &mut local_cost);
+        let stored = self.store_into_table(ptr, key, val);
         let result = match stored {
             Ok(Some(units)) => {
                 let called = crate::native_call!(
@@ -602,7 +599,6 @@ impl State {
         ptr: super::object::TablePtr,
         key: Val,
         val: Val,
-        local_cost: &mut u64,
     ) -> Result<Option<u32>> {
         let raw = self.newindex_absent(self.heap.table(ptr).get_metatable());
         let mut tbl = self.heap.edit_table(ptr);
@@ -618,7 +614,7 @@ impl State {
             }
             return Ok(None);
         }
-        self.store_new_key(ptr, key, val, local_cost)
+        self.store_new_key(ptr, key, val)
     }
 
     /// Returns the next key-value pair from a table, for use with `pairs`.

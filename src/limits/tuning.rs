@@ -3,9 +3,6 @@
 //! These values size internal batches, caches, default per-State GC policy,
 //! and initial allocations. They are not fixed script-level resource limits.
 
-/// Cost-accounting batch size, forwarded through the public `limits` module.
-pub(crate) const COST_CHECK_INTERVAL: u64 = 64;
-
 /// Maximum cached patterns per State, forwarded through the public `limits` module.
 pub(crate) const PATTERN_CACHE_ENTRIES: usize = 256;
 

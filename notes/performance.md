@@ -189,83 +189,18 @@ measured, and every payoff is a hypothesis. "Rewrite" and "local" are the
 hunters' own classifications. Where two hunters proposed different
 redesigns for one bottleneck, the entry records both.
 
-## PERF-003 - The 64-unit settlement interval and the two-counter meter
-
-Raised by both cost-machinery hunters; the literal, strings and closure
-hunters each asked the meter for the same thing.
-
-**Bottleneck:** cost lives in two counters, the dispatch loop's
-invocation-local `pending` batch (an escaped stack slot threaded as
-`local_cost: &mut u64` through every region and helper) and `CostState`'s
-`used`/limit/`flush_at`. `flush_threshold` is `min(COST_CHECK_INTERVAL = 64,
-room)`, so dispatch settles through the full `charge_cost` chain every 64
-units even with no budget. Every Rust call, leaf, metamethod, iterator and
-table-helper fallback flushes first, and a leaf then charges its own event in
-a second meter round trip. A charged opcode costs a weight load, a zero test,
-a load and store of `pending` and a `flush_at` compare.
-
-The interval also decides which executor runs. `run_passes` takes its fast
-pass only while `weight < flush_at - local_cost`, so a body of pass weight W
-drops to the per-operation path about once every 64/W passes and a body of 64
-or more never runs fast. `run_control_region`'s segment bound and the method
-leaf bound share the cap, and the inline numeric leaf declines outright when
-`body.weight >= flush_at - local_cost`, even count-only. Model 9 raised pass
-weights (every `for` step is an `Add`), so more regions hit the cap: the Opus
-hunter names this a plausible direct cause of the matched regressions.
-
-**Redesigns (two accounts, compatible):**
-
-- Opus, staged. First, set the threshold to the room for a finite budget and
-  a huge sentinel otherwise: every reader already flushes and a finite
-  threshold is already at most the room, so the interval protects nothing.
-  Then replace `pending` with one live fuel counter in `State` (`used` derived
-  from a base): a charge is `if fuel > w { fuel -= w } else { cold(w) }`, the
-  zero-weight branch disappears, off and count-only share the path, and
-  `flush_local_cost`, `settle_cost`, `accrue` and the `local_cost` parameter
-  go. Leaf charges become the same inline test.
-- Codex. Execute weighted spans against the real budget: build metering into
-  the executable plan at `BytecodeRuntime` construction (span totals,
-  cumulative costs at exits, weighted blocks for branching regions), run as
-  many passes as the budget proves admissible and settle from the count
-  executed, drop the branching leaf's path bitmap and rescan, and enter
-  precise execution only near refusal. Give dispatch and native code one
-  live balance with separate off, count-only and finite kernels selected at
-  entry and after a callback that can reset the budget.
-
-**Admission rule both rely on:** an ordered sequence of positive charges is
-fully admissible when the cost before its last positive event is strictly
-below the room; the last may cross. `admits_charges` today requires the whole
-total below the room, and the hot paths also require it below the interval.
-
-**Payoff:** region-heavy and short-call workloads keep their fast paths;
-every boundary loses a meter round trip; each charge loses a load and a
-branch. Model 9 multiplied charged events, so the per-event constant is now
-what matters.
-
-**Risks:** the fuel lives in `State` memory, not a register; a recorded
-experiment moving `pending` into a register displaced other dispatch state
-and grew native frames, so judge by generated code and
-`native_bytes_per_level` (measure `closed_mode`, `method`,
-`static_records`). Crossing completes and the next positive event refuses;
-keep the slow path the only writer of overshoot; saturation at `u64::MAX`
-through host `consume_cost`. The `cost-check-interval` differential loses its
-meaning; both hunters propose replacing it with a budget sweep against a
-unit-at-a-time reference meter. Exact exit accounting at the `FOR_LOOP`
-terminal step, the `ipairs` tail and a declined record store.
-
-**Classification:** rewrite, high conviction (both).
-
 ## PERF-004 - Native kernels charge through the shared meter per event
 
 Raised by the strings and cost-machinery hunters (both models).
 
-**Bottleneck:** `CostMeter` is an enum rebuilt per operation; each matcher
-step (`MatchState::charge` -> `consume_units(1)`), scan comparison, join and
-inline rendering is a separate read-modify-write of `used` through the enum,
+**Bottleneck:** `CostMeter` (a borrow of the live balance plus a unit) is
+rebuilt per operation; each matcher step (`MatchState::charge` ->
+`consume_units(1)`), scan comparison, join and inline rendering is a separate
+read-modify-write of the balance through it,
 serialised through store forwarding because `match_at` and the search entry
 points are out of line. On a finite budget `consume_units` divides
-(`room.div_ceil(unit)`) on every call, `n == 1` included, and every admitted
-event recomputes and stores `flush_at`; `admissible_units` divides again at
+(`fuel.div_ceil(unit)`) on every call, `n == 1` included; `admissible_units`
+divides again at
 each kernel entry. One meter carries a `unit` for one charge kind and other
 kinds are admitted "raw" beside it (`admit_raw`, `GsubWeights`).
 Model 9 added two to five such events per `gsub` match.
@@ -276,7 +211,7 @@ Model 9 added two to five such events per `gsub` match.
   its room (or the count of admissible units); events are a compare and add
   on locals; settle once on exit and before any re-entry, which a borrow of
   `CostState` enforces. Weight is per event, read once per scan; the
-  `unit`/raw split and the per-event enum match go. Kernels can scan first
+  `unit`/raw split goes. Kernels can scan first
   and admit after, computing the exact prefix only when the batch fails.
   `find_subslice_matches_the_naive_scan_at_every_budget` and the
   unit-at-a-time test become the oracle.
@@ -284,7 +219,7 @@ Model 9 added two to five such events per `gsub` match.
   a direct single-event operation for scalar steps, `(n - 1) * weight < room`
   before any quotient, and mixed events debited in order on one balance
   across a callback-free scan; publish the prefix at errors and before user
-  callbacks, and update the flush threshold only at publication.
+  callbacks.
 
 **Payoff:** removes the serial memory chain from every string event and, on
 a finite budget, a divide and a store per event. The Opus hunter expects most
@@ -368,7 +303,7 @@ the dispatch saving because charges were derived from opcodes.
   as derived execution forms rather than persisted opcodes, removing the
   `LOAD_NUM` copies but not the per-pass computation.
 
-**Risks:** exact refusal inside a bundle; the `cost-check-interval` trace
+**Risks:** exact refusal inside a bundle; the `cost-fold-cap` trace
 records charges per ip and would need a bundle-aware mapping; number-pool
 overflow falls back to unfolded emission; the `FOR_PREP` pinned-write peek in
 `template_init_run` matches `OP_LOAD_NUM` and must accept the new form.
@@ -496,7 +431,8 @@ first-use effects; allocation pressure moves collection points.
 The two closure hunters disagree on attribution; neither measured.
 
 - Codex: the only new charge on the path is `FOR_LOOP`'s `Add` (25.5 million
-  more meter operations and about 400,000 more settlements per wall run), a
+  more meter operations per wall run; the settlements it also counted are gone
+  with the pending batch), a
   credible contributor; the code cannot say how much of the delta it is.
 - Opus: the extra charge is a few loads and a store against an iteration
   that allocates and calls, low single digits at most; no mechanism found
@@ -515,7 +451,7 @@ Raised by the Opus closure hunter.
 **Redesign:** precompute each basic block's summed fixed weight at runtime
 resolve (runtimes already take the cost model for `NumericLoops::new`); the
 block leader charges once when it fits, falling back to per-op charges
-otherwise, the rule the typed regions use. The `accrue` doc records this was
+otherwise, the rule the typed regions use. The `Frame::charge_at` doc records this was
 weighed for `fib` and found nothing to batch; model 9 changed that calculus
 for loop bodies.
 
@@ -570,16 +506,6 @@ Medium or small, each the hunter's own:
 
 ## PERF-014 - Lateral findings of this hunt
 
-- `leaf.rs` module docs say folding a library charge into the batched opcode
-  cost "would move a budget failure"; the Opus cost hunter says that holds
-  only at the budget edge (the `charge_concat` rule folds exactly when
-  `pending + c < flush_at`), so folded leaf charges were rejected on a false
-  premise.
-- `CostMeter::consume` and `consume_units_admitted` recompute `flush_at` on
-  every finite charge, including native-kernel charges dispatch never sees
-  before returning (Opus cost).
-- `Frame::run`'s exit settle asserts `admitted` only under `debug_assert`
-  (Opus cost).
 - `ParserFault::FoldedLiteralOutOfRange` in `Generator::arith` is named for
   folding, which no longer exists; that arm is a "rhs was not a register"
   invariant (Opus literal).
@@ -608,8 +534,6 @@ them:
 
 - `optimizations.md` "Register access bounds checks": dispatch hunter's
   verified register window with explicit slow exits.
-- `optimizations.md` "Cost accounting on every arithmetic op": cost-charging
-  hunter's region accounting.
 - `optimizations.md` "Call path after the frame-stack flattening": calls
   hunter's single activation record and VM-owned continuations, with the heap,
   host and codegen hunters' overlapping points.

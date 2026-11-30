@@ -3,7 +3,6 @@ use super::Result;
 use super::State;
 use super::Val;
 use super::caches::{FieldLookupCacheEntry, SetFieldLookupCacheSlot};
-use super::frame::Frame;
 use super::object::TablePtr;
 
 impl State {
@@ -82,7 +81,7 @@ impl State {
 
     /// `#val` up to the point where it answers or must call a handler: a
     /// string's byte count, a table's border, or, for a table whose
-    /// metatable has a non-nil `__len`, `None` with cost settled and the
+    /// metatable has a non-nil `__len`, `None` with the
     /// window `[handler, val, val]` pushed for a call with two arguments and
     /// one result (`__len(t, t)`, as Lua 5.4's luaT_callTMres and the table
     /// library's `sequence_len` call it). Any non-nil handler is called:
@@ -90,7 +89,7 @@ impl State {
     /// in call resolution.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
-    pub(super) fn resolve_length(&mut self, val: Val, local_cost: &mut u64) -> Result<Option<Val>> {
+    pub(super) fn resolve_length(&mut self, val: Val) -> Result<Option<Val>> {
         if let Some(s) = val.as_string(&self.heap) {
             return Ok(Some(Val::num(s.len() as f64)));
         }
@@ -102,7 +101,6 @@ impl State {
         if handler.is_nil() {
             return Ok(Some(Val::num(tbl.array_len() as f64)));
         }
-        Frame::flush_local_cost(self, local_cost)?;
         self.push_len_window(handler, val)?;
         Ok(None)
     }

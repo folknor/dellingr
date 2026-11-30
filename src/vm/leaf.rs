@@ -49,9 +49,8 @@
 //!
 //! Dedicated guarded library opcodes (Luau's FASTCALL) were weighed against
 //! this identity path and not pursued: over it they would skip only the
-//! call-site record, the call window and one out-of-line call, the cost
-//! flush before the call must stay (folding the library charge into the
-//! batched opcode cost would move a budget failure), and they would change
+//! call-site record, the call window and one out-of-line call, and they
+//! would change
 //! persisted opcode encodings. A `table.insert` or `table.remove` on a table
 //! with sequence metamethods stays a callback: it calls Lua.
 //!
@@ -274,13 +273,13 @@ impl State {
 
     /// A committed leaf's entry with a weighted `cost` summed over several
     /// one-unit events: the leaf commits only when the whole of it is
-    /// admissible (`CostState::admits_charges`), where admitting the sum
+    /// admissible (`CostState::fits`), where admitting the sum
     /// at once is what admitting each event in turn would do. Otherwise it
     /// declines, before any side effect, and the callback charges event by
     /// event. `Ok(false)` is that decline.
     #[inline(always)]
     fn enter_leaf_events(&mut self, cost: u64) -> Result<bool> {
-        if cost != 0 && !self.cost.admits_charges(0, cost) {
+        if !self.cost.fits(cost) {
             return Ok(false);
         }
         self.enter_leaf_cost(cost)?;

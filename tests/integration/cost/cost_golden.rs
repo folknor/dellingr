@@ -358,12 +358,12 @@ fn changelog_declares_the_current_cost_model_once() {
     assert_eq!(models.unreleased, [COST_MODEL_VERSION]);
 }
 
-/// A Rust callback running under a Lua caller always sees that caller's opcode
-/// cost fully flushed: `OP_CALL` (and every metamethod call out of the
-/// dispatch loop) settles the pending batch first. A mid-run
-/// `set_cost_budget` therefore resets a complete meter, and `cost_used`
-/// afterwards counts only post-reset work, whatever the batching interval
-/// made of the prefix.
+/// A Rust callback running under a Lua caller always sees that caller's
+/// opcode cost in full: every charge is debited from the one live balance as
+/// it is made, whether the callback is reached by `OP_CALL`, a metamethod or
+/// an iterator. A mid-run `set_cost_budget` therefore resets a complete
+/// meter, and `cost_used` afterwards counts only post-reset work, whatever
+/// the prefix (a typed region's folded passes included).
 #[test]
 fn mid_run_budget_reset_sees_a_flushed_meter() {
     fn reset(state: &mut State) -> dellingr::Result<u8> {
@@ -380,7 +380,6 @@ fn mid_run_budget_reset_sees_a_flushed_meter() {
     }
 
     let mut results = Vec::new();
-    let interval = dellingr::limits::COST_CHECK_INTERVAL;
     for (setup, call_site, setup_cost) in [
         ("", "reset()", 0),
         (
@@ -417,7 +416,7 @@ fn mid_run_budget_reset_sees_a_flushed_meter() {
         ),
         ("", "for v in reset, nil, nil do end", 0),
     ] {
-        for prefix in [0, 1, 7, interval - 1, interval, interval + 1, 20_000] {
+        for prefix in [0_u64, 1, 7, 63, 64, 65, 20_000] {
             let mut state = State::new();
             state
                 .set_cost_budget(1_000_000)

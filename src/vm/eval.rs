@@ -317,26 +317,16 @@ impl State {
         num_args: u8,
         num_ret_expected: RetCount,
         method: bool,
-        local_cost: &mut u64,
     ) -> Result<bool> {
         let idx = self.call_base(num_args)?;
-        // One look at the callee decides both the cost publication (as
-        // `publish_cost_unless_lua_callee` states it, judged on the operand
-        // as written, so a callable object publishes) and whether the
-        // out-of-line numeric leaf attempt is worth calling: only a closure
-        // with a leaf plan pays for it, and `try_numeric_leaf` still owns
-        // every reason to decline (`vm/numeric_loop.rs`).
-        let has_leaf = self.stack[idx]
-            .as_closure_ptr()
-            .map(|ptr| self.heap.closure(ptr).runtime.numeric_leaf.is_some());
-        match has_leaf {
-            None => Frame::flush_local_cost(self, local_cost)?,
-            Some(true) => {
-                if self.try_numeric_leaf(idx, num_args, num_ret_expected, local_cost) {
-                    return Ok(false);
-                }
-            }
-            Some(false) => {}
+        // Only a closure with a leaf plan pays for the out-of-line numeric
+        // leaf attempt, and `try_numeric_leaf` still owns every reason to
+        // decline (`vm/numeric_loop.rs`).
+        if let Some(ptr) = self.stack[idx].as_closure_ptr()
+            && self.heap.closure(ptr).runtime.numeric_leaf.is_some()
+            && self.try_numeric_leaf(idx, num_args, num_ret_expected)
+        {
+            return Ok(false);
         }
         // A library leaf runs here without a callback (`vm/leaf.rs`).
         if matches!(self.stack[idx].kind(), ValKind::RustFn(_))
@@ -361,21 +351,6 @@ impl State {
                 Ok(false)
             }
             None => Ok(true),
-        }
-    }
-
-    /// Publish the dispatch loop's pending cost unless the callee at `idx` is
-    /// a Lua function. Lua admission never touches the meter, so the batch
-    /// carries into the callee; every other callee (a Rust function, a
-    /// library leaf, a callable object, a non-callable value's error) sees a
-    /// complete meter. A callable object publishes even when its `__call`
-    /// resolves to a Lua function: resolution is not inspected here.
-    #[inline(always)]
-    fn publish_cost_unless_lua_callee(&mut self, idx: usize, local_cost: &mut u64) -> Result<()> {
-        if self.stack[idx].is_lua_closure() {
-            Ok(())
-        } else {
-            Frame::flush_local_cost(self, local_cost)
         }
     }
 
@@ -406,8 +381,8 @@ impl State {
     /// `State::replace_tail_frame` replaces the caller's frame.
     ///
     /// The arm's whole body, from recording the call site (`inst` at
-    /// register `ra`, the cursor `ip` past it) on, including publishing the
-    /// pending cost for a callee that is not a Lua function: out of line, so the dispatch loop's frame, live
+    /// register `ra`, the cursor `ip` past it) on: out of line, so the
+    /// dispatch loop's frame, live
     /// across every native re-entry, holds none of its temporaries. The
     /// result stays register-sized for the same reason: handing back a
     /// whole `Leave` made the loop reserve a separate return slot for it.
@@ -417,12 +392,10 @@ impl State {
         inst: crate::instr::Instr,
         ra: usize,
         ip: usize,
-        local_cost: &mut u64,
     ) -> Result<Option<u8>> {
         self.record_call_site(ip);
         let num_args = self.call_window(ra, inst.call_args())?;
         let callee = self.call_base(num_args)?;
-        self.publish_cost_unless_lua_callee(callee, local_cost)?;
         let caller_bottom = self.in_flight.stack_bottom;
         let destination = caller_bottom - 1;
         self.close_upvalues(caller_bottom);

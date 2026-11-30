@@ -22,7 +22,6 @@ impl State {
         slot: usize,
         ip: &mut usize,
         body_len: i32,
-        local_cost: &mut u64,
     ) -> Result<()> {
         let start_val = self.stack[slot];
         let end_val = self.stack[slot + 1];
@@ -41,7 +40,7 @@ impl State {
                 self.stack[local_slot] = Val::num(n);
             }
             if let Some(region) = frame.runtime.numeric_loops.get(*ip - 1) {
-                self.run_numeric_loop(region, frame, ip, local_cost)?;
+                self.run_numeric_loop(region, frame, ip)?;
             }
         } else {
             // Admission requires a forward offset here, so this jump is
@@ -135,7 +134,7 @@ impl State {
     /// TForCall: Call iterator(state, control) from the registers at `base`,
     /// store results in the loop variable registers after them. The
     /// dispatch arm tries `tfor_fast_step` first, then records the call site
-    /// and publishes the cost batch before this runs. A Lua iterator runs as
+    /// before this runs. A Lua iterator runs as
     /// a nested invocation; running it as an activation of the calling loop
     /// was measured and not built (`State::index_call` has the numbers and
     /// the shape to reopen with).

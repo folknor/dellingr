@@ -1,5 +1,5 @@
 mod budget_and_iterator_charges;
-mod cost_check_interval;
+mod cost_fold_cap;
 mod cost_golden;
 mod cost_model;
 mod reentrant_opcode_accounting;

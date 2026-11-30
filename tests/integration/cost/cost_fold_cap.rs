@@ -1,14 +1,14 @@
-//! The opcode batching interval must not change budget outcomes.
+//! Charging against the live balance, and folding a sequence of charges
+//! into one debit, must not change budget outcomes.
 
 use dellingr::error::ErrorKind;
-use dellingr::limits::COST_CHECK_INTERVAL;
 use dellingr::{ArgCount, RetCount, State};
 
 use crate::support;
 
-/// Reference behavior when each unit-cost opcode flushes immediately:
-/// `charges` one-unit charges in a row.
-fn immediate_flush_reference(budget: i64, charges: usize) -> (bool, u64) {
+/// Reference behavior of `charges` one-unit charges in a row, each admitted
+/// while anything is left.
+fn one_at_a_time_reference(budget: i64, charges: usize) -> (bool, u64) {
     let mut remaining = budget;
     let mut used = 0_u64;
 
@@ -42,21 +42,10 @@ fn reset_interval_value(state: &mut State) {
 }
 
 #[test]
-fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
+fn opcode_charges_match_the_one_at_a_time_reference_across_budgets() {
     // Each statement emits one charged addition and one charged global
-    // write; global reads are free. These sizes put charges immediately
-    // before, at, and after interval boundaries, including a second batch.
-    let interval = usize::try_from(COST_CHECK_INTERVAL).expect("cost interval fits in usize");
-    for additions in [
-        1,
-        2,
-        interval - 1,
-        interval,
-        interval + 1,
-        2 * interval - 1,
-        2 * interval,
-        2 * interval + 1,
-    ] {
+    // write; global reads are free.
+    for additions in [1, 2, 63, 64, 65, 127, 128, 129] {
         let source = arithmetic_program(additions);
 
         let charges = 2 * additions;
@@ -70,7 +59,7 @@ fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
 
         let max_budget = i64::try_from(charges).expect("test program size fits in i64") + 1;
         for budget in -1..=max_budget {
-            let (should_complete, expected_used) = immediate_flush_reference(budget, charges);
+            let (should_complete, expected_used) = one_at_a_time_reference(budget, charges);
             let mut state = State::new();
             reset_interval_value(&mut state);
             state.set_cost_budget(budget).expect("the State is metered");
@@ -104,13 +93,19 @@ fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
     }
 }
 
-/// Keep the sweep bounded in charged work, including stress examples. Compile
-/// each example once and reuse its Program in both modes and every budget.
-#[cfg(feature = "cost-check-interval")]
+/// The folding differential: every corpus program, boundary case and
+/// natural failure run with a fold cap of 1, where every positive-cost
+/// sequence admission fails so typed regions, folded leaves, `..` and
+/// multi-event library leaves charge one event at a time, against the
+/// uncapped build, comparing prints, cost, errors and the accepted opcode
+/// charge sites. Keep the sweep bounded in charged work, including stress
+/// examples. Compile each example once and reuse its Program in both modes
+/// and every budget.
+#[cfg(feature = "cost-fold-cap")]
 #[test]
-fn corpus_cost_check_interval_differential() {
+fn corpus_cost_fold_cap_differential() {
     use crate::support::PushNewRustFn;
-    use dellingr::{Program, with_cost_check_interval};
+    use dellingr::{Program, with_cost_fold_cap};
 
     fn execute(
         program: &Program,
@@ -142,37 +137,21 @@ fn corpus_cost_check_interval_differential() {
         (recorder.prints(), state.cost_used(), error)
     }
 
-    let interval = i64::try_from(COST_CHECK_INTERVAL).expect("interval fits in i64");
-    let budgets = [
-        -1,
-        0,
-        1,
-        2,
-        3,
-        7,
-        interval - 1,
-        interval,
-        interval + 1,
-        2 * interval - 1,
-        2 * interval,
-        2 * interval + 1,
-        4 * interval + 1,
-    ];
+    let budgets = [-1, 0, 1, 2, 3, 7, 63, 64, 65, 127, 128, 129, 257];
     for example in support::examples::EXAMPLES {
         let source = std::fs::read(example.path).unwrap();
-        let program = Program::compile(&source, Some(b"interval-corpus")).unwrap();
+        let program = Program::compile(&source, Some(b"fold-cap-corpus")).unwrap();
         for budget in budgets {
-            let immediate = with_cost_check_interval(1, || execute(&program, budget, None));
-            let batched =
-                with_cost_check_interval(COST_CHECK_INTERVAL, || execute(&program, budget, None));
-            assert_eq!(immediate, batched, "{} budget={budget}", example.relative);
+            let unfolded = with_cost_fold_cap(1, || execute(&program, budget, None));
+            let folded = with_cost_fold_cap(u64::MAX, || execute(&program, budget, None));
+            assert_eq!(unfolded, folded, "{} budget={budget}", example.relative);
         }
     }
 
     // The shared boundary runner also checks surviving operands, handler
     // writes, notification counts and reuse after each failed call. These
     // cases are small, so walk every prefix up to completion, as the boundary
-    // sweep does, rather than only the interval edges.
+    // sweep does, rather than only a few budgets.
     for &(name, source) in support::error_boundary_cases::CASES {
         let complete = support::error_boundary_cases::run(name, source, None, None).cost;
         let complete = i64::try_from(complete).expect("boundary case cost fits in i64");
@@ -182,21 +161,21 @@ fn corpus_cost_check_interval_differential() {
                 (outcome.cost, outcome.transcript)
             };
             assert_eq!(
-                with_cost_check_interval(1, run),
-                with_cost_check_interval(COST_CHECK_INTERVAL, run),
+                with_cost_fold_cap(1, run),
+                with_cost_fold_cap(u64::MAX, run),
                 "boundary {name} budget={budget}"
             );
         }
     }
     for (name, source, setup) in support::error_boundary_cases::natural() {
-        let program = Program::compile(&source, Some(b"interval-natural")).unwrap();
+        let program = Program::compile(&source, Some(b"fold-cap-natural")).unwrap();
         // Include unbounded execution so each natural failure actually occurs;
         // small budgets also exercise the prefixes that stop before it.
         for budget in budgets.into_iter().chain([i64::MAX]) {
             let run = || execute(&program, budget, Some(setup));
             assert_eq!(
-                with_cost_check_interval(1, run),
-                with_cost_check_interval(COST_CHECK_INTERVAL, run),
+                with_cost_fold_cap(1, run),
+                with_cost_fold_cap(u64::MAX, run),
                 "natural failure {name} budget={budget}"
             );
         }

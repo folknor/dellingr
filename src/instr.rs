@@ -258,7 +258,7 @@ pub(crate) enum OpcodeCharge {
     /// below), because only its operand encodes an operand count. Its arm
     /// also charges one `NumberToText` per number operand, which only the
     /// run can see, and admits the whole instruction's events in one step
-    /// when they fit the pending batch, else one unit at a time
+    /// when they fit the live balance, else one unit at a time
     /// (`Frame::charge_concat`).
     PerJoin(Charge),
 }

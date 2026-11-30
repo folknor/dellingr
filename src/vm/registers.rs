@@ -143,7 +143,6 @@ impl State {
         inst: Instr,
         dst: usize,
         receiver: Val,
-        local_cost: &mut u64,
         call_site: usize,
     ) -> Result<()> {
         let cache_slot = inst.cache_slot();
@@ -153,7 +152,7 @@ impl State {
             return Ok(());
         }
         let cache = frame.runtime.caches.field(cache_slot);
-        match self.resolve_index(receiver, IndexStart::Receiver, key, cache, local_cost)? {
+        match self.resolve_index(receiver, IndexStart::Receiver, key, cache)? {
             IndexOutcome::Value(val) => self.stack[dst] = val,
             IndexOutcome::Call(units) => crate::native_call!(
                 "reg_get_field->index_call",
@@ -182,8 +181,7 @@ impl State {
     /// frame on the same vector and a continuation record saves the old
     /// boundary, the destination, the resolver units and the logical native
     /// depth (tail calls replace the frame at that depth, so it survives
-    /// them, unlike `CallInfo.chain`). The completion settles the cost batch,
-    /// validates the count while the callee is live and restores the
+    /// them, unlike `CallInfo.chain`). The completion validates the count while the callee is live and restores the
     /// boundary. Reopen with that build measured against this one on the
     /// same probes, then plain calls and `rust_boundary` in a matched A/B.
     #[inline(never)]
@@ -239,7 +237,6 @@ impl State {
         inst: Instr,
         dst: usize,
         base: usize,
-        local_cost: &mut u64,
         call_site: usize,
     ) -> Result<()> {
         let tbl_val = self.stack[base + inst.b() as usize];
@@ -265,7 +262,7 @@ impl State {
             }
             None => IndexStart::Receiver,
         };
-        match self.resolve_index(tbl_val, start, key_val, None, local_cost)? {
+        match self.resolve_index(tbl_val, start, key_val, None)? {
             IndexOutcome::Value(val) => self.stack[dst] = val,
             IndexOutcome::Call(units) => crate::native_call!(
                 "reg_get_table->index_call",
@@ -285,7 +282,6 @@ impl State {
         inst: Instr,
         table: usize,
         src: usize,
-        local_cost: &mut u64,
         call_site: usize,
     ) -> Result<()> {
         let (name, cache_slot) = (inst.b(), inst.cache_slot());
@@ -300,7 +296,7 @@ impl State {
         {
             return Ok(());
         }
-        if let Some(units) = self.store_field(receiver, key, val, cache, local_cost)? {
+        if let Some(units) = self.store_field(receiver, key, val, cache)? {
             crate::native_call!(
                 "reg_set_field->newindex_call",
                 self.newindex_call(units, call_site)
@@ -330,7 +326,6 @@ impl State {
         table: usize,
         key: usize,
         src: usize,
-        local_cost: &mut u64,
         call_site: usize,
     ) -> Result<()> {
         let key_val = self.stack[key];
@@ -341,7 +336,7 @@ impl State {
         let ptr = self.stack[table]
             .as_table_ptr()
             .expect("the direct store accepted only a table");
-        if let Some(units) = self.store_absent_key(ptr, key_val, val, local_cost)? {
+        if let Some(units) = self.store_absent_key(ptr, key_val, val)? {
             crate::native_call!(
                 "reg_set_table->newindex_call",
                 self.newindex_call(units, call_site)
@@ -358,9 +353,8 @@ impl State {
         ptr: super::object::TablePtr,
         key: Val,
         val: Val,
-        local_cost: &mut u64,
     ) -> Result<Option<u32>> {
-        self.store_new_key(ptr, key, val, local_cost)
+        self.store_new_key(ptr, key, val)
     }
 
     /// The constructor table in register `table`. Verification proves
@@ -457,13 +451,7 @@ impl State {
     }
 
     /// `R[dst] = #R[src]`.
-    pub(super) fn reg_len(
-        &mut self,
-        dst: usize,
-        src: usize,
-        local_cost: &mut u64,
-        call_site: usize,
-    ) -> Result<()> {
+    pub(super) fn reg_len(&mut self, dst: usize, src: usize, call_site: usize) -> Result<()> {
         let val = self.stack[src];
         if let Some(s) = val.as_string(&self.heap) {
             self.stack[dst] = Val::num(s.len() as f64);
@@ -475,7 +463,7 @@ impl State {
             self.stack[dst] = Val::num(tbl.array_len() as f64);
             return Ok(());
         }
-        match self.resolve_length(val, local_cost)? {
+        match self.resolve_length(val)? {
             Some(len) => self.stack[dst] = len,
             None => crate::native_call!("reg_len->len_call", self.len_call(dst, call_site))?,
         }

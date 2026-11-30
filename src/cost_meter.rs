@@ -54,77 +54,60 @@ use crate::cost_model::{Charge, CostModel, Costing};
 /// pattern charge is gone.
 pub const COST_MODEL_VERSION: u16 = 9;
 
-/// Debug-only dispatch batching controls and charged-opcode observations.
-#[cfg(feature = "cost-check-interval")]
-pub(crate) mod interval_test {
+/// Debug-only fold cap and charged-site observations.
+#[cfg(feature = "cost-fold-cap")]
+pub(crate) mod fold_cap {
     use std::cell::{Cell, RefCell};
 
     // process-global: thread-local test controls isolate concurrent test runs.
-    // Outside a `with_cost_check_interval` scope the production interval
-    // applies, so the feature alone changes no test's behavior.
+    // Outside a `with_cost_fold_cap` scope no cap applies, so the feature
+    // alone changes no test's behavior.
     thread_local! {
-        static INTERVAL: Cell<u64> =
-            const { Cell::new(crate::limits::tuning::COST_CHECK_INTERVAL) };
-        static PREFIX: RefCell<Option<Vec<(usize, u64)>>> = const { RefCell::new(None) };
+        static CAP: Cell<u64> = const { Cell::new(u64::MAX) };
+        static SITES: RefCell<Option<Vec<(usize, u64)>>> = const { RefCell::new(None) };
     }
 
-    pub(crate) fn interval() -> u64 {
-        INTERVAL.get()
+    pub(crate) fn cap() -> u64 {
+        CAP.get()
     }
 
     pub(crate) fn record(ip: usize, cost: u64) {
-        PREFIX.with_borrow_mut(|prefix| {
-            if let Some(prefix) = prefix {
-                prefix.push((ip, cost));
+        SITES.with_borrow_mut(|sites| {
+            if let Some(sites) = sites {
+                sites.push((ip, cost));
             }
         });
     }
 
     struct Restore {
-        interval: u64,
-        prefix: Option<Vec<(usize, u64)>>,
+        cap: u64,
+        sites: Option<Vec<(usize, u64)>>,
     }
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            INTERVAL.set(self.interval);
-            PREFIX.set(self.prefix.take());
+            CAP.set(self.cap);
+            SITES.set(self.sites.take());
         }
     }
 
-    /// Runs test work with a batching interval, returning its accepted opcode
-    /// charge sites (instruction cursor and units) in execution order.
-    /// Thread-local controls are restored on return or panic, including nesting.
+    /// Runs test work with sequence admission ([`super::Fuel::fits`]) seeing
+    /// at most `cap` of the balance, returning its accepted opcode charge
+    /// sites (instruction cursor and units) in execution order. A cap of 1
+    /// refuses every positive-cost sequence, so typed regions, folded leaves,
+    /// `..` and multi-event library leaves all take their one-event-at-a-time
+    /// paths: the reference arm of the folding differential. Thread-local
+    /// controls are restored on return or panic, including nesting.
     #[doc(hidden)]
-    pub fn with_cost_check_interval<T>(
-        interval: u64,
-        work: impl FnOnce() -> T,
-    ) -> (T, Vec<(usize, u64)>) {
-        assert!(interval > 0, "a batching interval must be positive");
+    pub fn with_cost_fold_cap<T>(cap: u64, work: impl FnOnce() -> T) -> (T, Vec<(usize, u64)>) {
+        assert!(cap > 0, "a fold cap must be positive");
         let _restore = Restore {
-            interval: INTERVAL.replace(interval),
-            prefix: PREFIX.replace(Some(Vec::new())),
+            cap: CAP.replace(cap),
+            sites: SITES.replace(Some(Vec::new())),
         };
         let result = work();
-        let prefix = PREFIX
-            .take()
-            .expect("the observation scope owns its prefix");
-        (result, prefix)
-    }
-}
-
-/// The opcode batching interval: the production constant, or under the
-/// debug `cost-check-interval` feature the current scope's override, read
-/// when a [`CostState`] recomputes its flush threshold.
-#[inline(always)]
-fn batch_interval() -> u64 {
-    #[cfg(not(feature = "cost-check-interval"))]
-    {
-        crate::limits::tuning::COST_CHECK_INTERVAL
-    }
-    #[cfg(feature = "cost-check-interval")]
-    {
-        interval_test::interval()
+        let sites = SITES.take().expect("the observation scope owns its sites");
+        (result, sites)
     }
 }
 
@@ -135,41 +118,152 @@ fn room(limit: i64, used: u64) -> u64 {
     u64::try_from(limit).map_or(0, |limit| limit.saturating_sub(used))
 }
 
-/// The pending opcode cost at which dispatch settles its batch: the interval,
-/// or for a finite budget the room left if that is smaller, so the batch is
-/// settled before it would reach the budget edge. Zero once the budget is
-/// spent, so the next positive charge goes straight to admission and fails.
-#[inline(always)]
-fn flush_threshold(limit: Option<i64>, used: u64) -> u64 {
-    let interval = batch_interval();
-    limit.map_or(interval, |limit| interval.min(room(limit, used)))
+/// The live cost balance: one counter every charge site, dispatch and native
+/// alike, reads and debits in place, so no charge is ever pending anywhere
+/// else and every reader sees an exact meter.
+///
+/// `fuel` counts down from `cap`, and `used = base + (cap - fuel)`. A rebase
+/// (construction, a budget, a snapshot load, any charge that reaches the cold
+/// path) sets `base` to the current `used` and `cap` to the balance: the room
+/// left for a finite budget, `u64::MAX - used` without one (so fuel reaching 0
+/// is exactly `used` saturating at `u64::MAX`), and `u64::MAX` when costing
+/// is off. A charge of `w` below the fuel only subtracts; anything else (the
+/// crossing charge, a charge at a spent budget, a saturating count) goes
+/// through [`Fuel::charge_cold`].
+#[derive(Clone, Debug)]
+pub(crate) struct Fuel {
+    /// Costing is off: raw charges are bypassed, and dispatch never debits
+    /// because every effective weight is 0.
+    off: bool,
+    /// The finite budget's limit. Always `None` when costing is off.
+    limit: Option<i64>,
+    base: u64,
+    cap: u64,
+    fuel: u64,
 }
 
-/// Owned runtime accounting: the State's fixed costing, and its counters with
-/// one representation of an optional budget.
-///
-/// `used` is the one authoritative counter. A finite budget stores only its
-/// limit; what remains is derived as `limit - used` (saturating), which is
-/// exactly what a separately decremented remainder would hold, saturation at
-/// `u64::MAX` used and `i64::MIN` remaining included.
+impl PartialEq for Fuel {
+    fn eq(&self, other: &Self) -> bool {
+        (self.off, self.limit, self.used()) == (other.off, other.limit, other.used())
+    }
+}
+
+impl Eq for Fuel {}
+
+impl Fuel {
+    fn at(off: bool, limit: Option<i64>, used: u64) -> Self {
+        let cap = match (off, limit) {
+            (true, _) => u64::MAX,
+            (false, Some(limit)) => room(limit, used),
+            (false, None) => u64::MAX - used,
+        };
+        Self {
+            off,
+            limit,
+            base: used,
+            cap,
+            fuel: cap,
+        }
+    }
+
+    /// A balance with nothing used and no budget.
+    pub(crate) fn count_only() -> Self {
+        Self::at(false, None, 0)
+    }
+
+    /// A balance with nothing used against a finite budget of `limit`.
+    pub(crate) fn finite(limit: i64) -> Self {
+        Self::at(false, Some(limit), 0)
+    }
+
+    fn off() -> Self {
+        Self::at(true, None, 0)
+    }
+
+    /// Everything charged since the last budget reset, saturating.
+    #[inline(always)]
+    pub(crate) fn used(&self) -> u64 {
+        self.base + (self.cap - self.fuel)
+    }
+
+    /// Admit one atomic charge of `w`: it completes when the budget has
+    /// anything left (crossing it included), and a positive charge at a
+    /// spent budget is refused, changing nothing. A zero weight is always
+    /// admitted. Off is not bypassed here: dispatch reaches this only with
+    /// effective weights, which are all 0 when costing is off.
+    #[inline(always)]
+    pub(crate) fn charge(&mut self, w: u64) -> bool {
+        if w < self.fuel {
+            self.fuel -= w;
+            true
+        } else {
+            self.charge_cold(w)
+        }
+    }
+
+    /// [`Fuel::charge`] when `w` reaches the fuel: the crossing charge, a
+    /// refusal at a spent budget, or a count saturating at `u64::MAX`.
+    #[cold]
+    #[inline(never)]
+    fn charge_cold(&mut self, w: u64) -> bool {
+        if w == 0 || self.off {
+            return true;
+        }
+        if self.limit.is_some() && self.fuel == 0 {
+            return false;
+        }
+        *self = Self::at(self.off, self.limit, self.used().saturating_add(w));
+        true
+    }
+
+    /// Whether an ordered sequence of charges summing to `total` all
+    /// complete without any of them meeting a spent budget: a total strictly
+    /// below the balance leaves something after every event. A zero total
+    /// always fits. A site that folds several charges into one debit
+    /// ([`Fuel::debit`]) tests this first and otherwise admits them one at a
+    /// time, so folding never moves a refusal. Under the debug
+    /// `cost-fold-cap` feature the balance seen here is capped
+    /// ([`fold_cap::with_cost_fold_cap`]).
+    #[inline(always)]
+    pub(crate) fn fits(&self, total: u64) -> bool {
+        #[cfg(not(feature = "cost-fold-cap"))]
+        let fuel = self.fuel;
+        #[cfg(feature = "cost-fold-cap")]
+        let fuel = self.fuel.min(fold_cap::cap());
+        total == 0 || total < fuel
+    }
+
+    /// Debit a sequence total that [`Fuel::fits`] admitted (or any part of
+    /// one: an exit's charged prefix).
+    #[inline(always)]
+    pub(crate) fn debit(&mut self, total: u64) {
+        debug_assert!(total == 0 || total < self.fuel, "a folded debit fits");
+        self.fuel -= total;
+    }
+
+    /// Charges `cost` from a raw source (host `consume_cost`, a library
+    /// charge), returning false when a positive charge is blocked. Admits
+    /// everything when costing is off.
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, cost: u64) -> bool {
+        self.off || self.charge(cost)
+    }
+
+    fn remaining(&self) -> i64 {
+        self.limit
+            .map_or(i64::MAX, |limit| limit.saturating_sub_unsigned(self.used()))
+    }
+}
+
+/// Owned runtime accounting: the State's fixed costing and its live balance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CostState {
     costing: Costing,
     /// The weights charge sites read: the metered model's, or every weight 0
-    /// when costing is off, so a dispatch arm skips its charge either way.
+    /// when costing is off, so a dispatch charge debits nothing either way.
     effective: CostModel,
-    /// The finite budget's limit. Always `None` when costing is off.
-    limit: Option<i64>,
-    /// Always 0 when costing is off.
-    used: u64,
-    /// The dispatch loop's one settlement test reads this (`pending >=
-    /// flush_at`), so every change to `limit` or `used` recomputes it:
-    /// construction, `set_budget`, snapshot load and every finite
-    /// [`CostMeter`] charge. Count-only and off thresholds do not depend on
-    /// `used`, so counting charges leave it alone. Under the debug
-    /// `cost-check-interval` feature it captures the interval in scope when
-    /// it was computed, so a test builds and runs its State inside one scope.
-    flush_at: u64,
+    /// The one counter. Dispatch reaches it through `State.cost.fuel`.
+    pub(crate) fuel: Fuel,
 }
 
 impl Default for CostState {
@@ -181,16 +275,14 @@ impl Default for CostState {
 impl CostState {
     /// Fresh counters with no budget, under `costing`.
     pub(crate) fn new(costing: Costing) -> Self {
-        let effective = match &costing {
-            Costing::Metered(model) => model.clone(),
-            Costing::Off => CostModel::zero(),
+        let (effective, fuel) = match &costing {
+            Costing::Metered(model) => (model.clone(), Fuel::count_only()),
+            Costing::Off => (CostModel::zero(), Fuel::off()),
         };
         Self {
             costing,
             effective,
-            limit: None,
-            used: 0,
-            flush_at: flush_threshold(None, 0),
+            fuel,
         }
     }
 
@@ -210,21 +302,10 @@ impl CostState {
         self.effective.cost(charge, units)
     }
 
-    /// The pending opcode cost at which dispatch must settle its batch.
+    /// [`Fuel::fits`] on the live balance.
     #[inline(always)]
-    pub(crate) fn flush_at(&self) -> u64 {
-        self.flush_at
-    }
-
-    /// Whether dispatch charges summing to `weight`, added one by one to a
-    /// pending batch of `pending` and settled whenever the batch reaches the
-    /// flush threshold, all succeed. A settlement fails only when nothing is
-    /// left before it, and each settlement lowers what is left and what is
-    /// still unsettled by the same amount, so a total strictly below what is
-    /// left can never meet a settlement with nothing left.
-    pub(crate) fn admits_charges(&self, pending: u64, weight: u64) -> bool {
-        self.limit
-            .is_none_or(|limit| pending.saturating_add(weight) < room(limit, self.used))
+    pub(crate) fn fits(&self, total: u64) -> bool {
+        self.fuel.fits(total)
     }
 
     /// A meter whose unit costs the weight of `charge`.
@@ -239,34 +320,25 @@ impl CostState {
         if matches!(self.costing, Costing::Off) {
             return false;
         }
-        self.limit = Some(limit);
-        self.used = 0;
-        self.flush_at = flush_threshold(self.limit, self.used);
+        self.fuel = Fuel::finite(limit);
         true
     }
 
     pub(crate) fn used(&self) -> u64 {
-        self.used
+        self.fuel.used()
     }
 
     pub(crate) fn remaining(&self) -> i64 {
-        self.limit
-            .map_or(i64::MAX, |limit| limit.saturating_sub_unsigned(self.used))
+        self.fuel.remaining()
     }
 
     pub(crate) fn limit(&self) -> i64 {
-        self.limit.unwrap_or(i64::MAX)
+        self.fuel.limit.unwrap_or(i64::MAX)
     }
 
     /// A meter charging raw cost (unit cost 1).
     pub(crate) fn meter(&mut self) -> CostMeter<'_> {
-        if matches!(self.costing, Costing::Off) {
-            return CostMeter::Off;
-        }
-        match self.limit {
-            Some(limit) => CostMeter::finite_budget(limit, &mut self.used, &mut self.flush_at),
-            None => CostMeter::count_only(&mut self.used),
-        }
+        CostMeter::new(&mut self.fuel)
     }
 
     // Retain the existing snapshot layout, including canonical unbounded sentinels.
@@ -275,8 +347,8 @@ impl CostState {
         (
             self.remaining(),
             self.limit(),
-            self.limit.is_some(),
-            self.used,
+            self.fuel.limit.is_some(),
+            self.used(),
         )
     }
 
@@ -306,66 +378,37 @@ impl CostState {
             }
             None
         };
-        if matches!(costing, Costing::Off) && (limit.is_some() || used != 0) {
+        let off = matches!(costing, Costing::Off);
+        if off && (limit.is_some() || used != 0) {
             return None;
         }
         let mut state = Self::new(costing);
-        state.limit = limit;
-        state.used = used;
-        state.flush_at = flush_threshold(limit, used);
+        state.fuel = Fuel::at(off, limit, used);
         Some(state)
     }
 }
 
-/// Tracks costs either without a budget or against a finite budget.
+/// Charges native work against the live balance, one unit costing `unit`
+/// (the weight of the charge the meter was made for, see
+/// [`crate::cost_model`]). [`CostMeter::consume`] charges raw cost and
+/// ignores it.
 ///
-/// The meter deliberately borrows only counters. This keeps data-dependent
-/// native work independent from [`crate::State`], so non-VM components can use
-/// it without depending on the VM module.
-///
-/// `unit` is the cost of one unit of work in [`CostMeter::consume_units`]:
-/// the weight of the charge the meter was made for (see
-/// [`crate::cost_model`]). [`CostMeter::consume`] charges raw cost and ignores it.
-pub(crate) enum CostMeter<'a> {
-    /// Costing is off: admits everything and counts nothing.
-    Off,
-    /// Counts work while no budget has been configured.
-    CountOnly { used: &'a mut u64, unit: u64 },
-    /// Counts work and checks it against a configured budget, keeping the
-    /// dispatch flush threshold in step with `used`.
-    FiniteBudget {
-        limit: i64,
-        used: &'a mut u64,
-        flush_at: &'a mut u64,
-        unit: u64,
-    },
+/// The meter borrows only the balance, so data-dependent native work stays
+/// independent of [`crate::State`].
+pub(crate) struct CostMeter<'a> {
+    fuel: &'a mut Fuel,
+    unit: u64,
 }
 
 impl<'a> CostMeter<'a> {
-    /// Creates a meter that only records consumed cost, with unit cost 1.
-    pub(crate) fn count_only(used: &'a mut u64) -> Self {
-        Self::CountOnly { used, unit: 1 }
-    }
-
-    /// Creates a meter for an explicitly configured finite budget, with unit
-    /// cost 1. Every admitted charge rewrites `flush_at` for the new `used`.
-    pub(crate) fn finite_budget(limit: i64, used: &'a mut u64, flush_at: &'a mut u64) -> Self {
-        Self::FiniteBudget {
-            limit,
-            used,
-            flush_at,
-            unit: 1,
-        }
+    /// A meter over `fuel` with unit cost 1.
+    pub(crate) fn new(fuel: &'a mut Fuel) -> Self {
+        Self { fuel, unit: 1 }
     }
 
     /// This meter with `unit` as the cost of one unit of work.
     pub(crate) fn with_unit(mut self, unit: u64) -> Self {
-        match &mut self {
-            Self::CountOnly { unit: slot, .. } | Self::FiniteBudget { unit: slot, .. } => {
-                *slot = unit;
-            }
-            Self::Off => {}
-        }
+        self.unit = unit;
         self
     }
 
@@ -384,32 +427,21 @@ impl<'a> CostMeter<'a> {
     /// were admitted (all `n` unless the budget blocked one).
     #[inline]
     pub(crate) fn consume_units_admitted(&mut self, n: u64) -> u64 {
-        match self {
-            Self::Off => n,
-            Self::CountOnly { used, unit } => {
-                **used = (**used).saturating_add(n.saturating_mul(*unit));
-                n
-            }
-            Self::FiniteBudget {
-                limit,
-                used,
-                flush_at,
-                unit,
-            } => {
-                if n == 0 || *unit == 0 {
-                    return n;
-                }
-                let room = room(*limit, **used);
-                if room == 0 {
-                    return 0;
-                }
-                // Units that start with budget left: ceil(room / unit).
-                let allowed = n.min(room.div_ceil(*unit));
-                **used = (**used).saturating_add(allowed.saturating_mul(*unit));
-                **flush_at = flush_threshold(Some(*limit), **used);
-                allowed
-            }
+        let fuel = &mut *self.fuel;
+        if fuel.off || n == 0 || self.unit == 0 {
+            return n;
         }
+        if fuel.limit.is_none() {
+            fuel.charge(n.saturating_mul(self.unit));
+            return n;
+        }
+        if fuel.fuel == 0 {
+            return 0;
+        }
+        // Units that start with budget left: ceil(fuel / unit).
+        let allowed = n.min(fuel.fuel.div_ceil(self.unit));
+        fuel.charge(allowed.saturating_mul(self.unit));
+        allowed
     }
 
     /// How many further one-unit charges ([`CostMeter::consume_units`] of 1
@@ -419,17 +451,10 @@ impl<'a> CostMeter<'a> {
     /// reads this to stop exactly where the unit-at-a-time loop would.
     #[inline]
     pub(crate) fn admissible_units(&self) -> u64 {
-        match self {
-            Self::Off | Self::CountOnly { .. } => u64::MAX,
-            Self::FiniteBudget {
-                limit, used, unit, ..
-            } => {
-                if *unit == 0 {
-                    return u64::MAX;
-                }
-                room(*limit, **used).div_ceil(*unit)
-            }
+        if self.fuel.off || self.fuel.limit.is_none() || self.unit == 0 {
+            return u64::MAX;
         }
+        self.fuel.fuel.div_ceil(self.unit)
     }
 
     /// Charges `cost`, returning false when a positive charge is blocked.
@@ -438,32 +463,13 @@ impl<'a> CostMeter<'a> {
     /// positive remaining budget may cross zero and still succeeds.
     #[inline(always)]
     pub(crate) fn consume(&mut self, cost: u64) -> bool {
-        match self {
-            Self::Off => true,
-            Self::CountOnly { used, .. } => {
-                **used = (**used).saturating_add(cost);
-                true
-            }
-            Self::FiniteBudget {
-                limit,
-                used,
-                flush_at,
-                ..
-            } => {
-                if cost > 0 && room(*limit, **used) == 0 {
-                    return false;
-                }
-                **used = (**used).saturating_add(cost);
-                **flush_at = flush_threshold(Some(*limit), **used);
-                true
-            }
-        }
+        self.fuel.consume(cost)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CostMeter, CostState};
+    use super::{CostMeter, CostState, Fuel};
     use crate::cost_model::{Charge, CostModel, Costing};
 
     #[test]
@@ -568,9 +574,9 @@ mod tests {
     }
 
     /// Charge `n` units one at a time - the loop `consume_units` must match.
-    fn naive_units(limit: i64, used: &mut u64, flush_at: &mut u64, n: u64, unit: u64) -> u64 {
+    fn naive_units(fuel: &mut Fuel, n: u64, unit: u64) -> u64 {
         for admitted in 0..n {
-            if !CostMeter::finite_budget(limit, used, flush_at).consume(unit) {
+            if !CostMeter::new(fuel).consume(unit) {
                 return admitted;
             }
         }
@@ -584,22 +590,20 @@ mod tests {
                 for n in [0u64, 1, 4, 5, 6, 50] {
                     // `start` is what remains: `limit - used`.
                     let limit = start + 7;
-                    // Both start from a consistent threshold, which a charge
-                    // that changes nothing may leave untouched.
-                    let flush = super::flush_threshold(Some(limit), 7);
-                    let (mut used_a, mut flush_a) = (7u64, flush);
-                    let (mut used_b, mut flush_b) = (7u64, flush);
-                    let batched = CostMeter::finite_budget(limit, &mut used_a, &mut flush_a)
+                    let start_fuel = Fuel::at(false, Some(limit), 7);
+                    let mut fuel_a = start_fuel.clone();
+                    let mut fuel_b = start_fuel.clone();
+                    let batched = CostMeter::new(&mut fuel_a)
                         .with_unit(unit)
                         .consume_units_admitted(n);
-                    let looped = naive_units(limit, &mut used_b, &mut flush_b, n, unit);
+                    let looped = naive_units(&mut fuel_b, n, unit);
                     let at = format!("unit={unit} start={start} n={n}");
                     assert_eq!(batched, looped, "admitted mismatch at {at}");
-                    assert_eq!(used_a, used_b, "used mismatch at {at}");
-                    assert_eq!(flush_a, flush_b, "threshold mismatch at {at}");
+                    assert_eq!(fuel_a.used(), fuel_b.used(), "used mismatch at {at}");
+                    assert_eq!(fuel_a.fuel, fuel_b.fuel, "balance mismatch at {at}");
                     // `admissible_units` predicts the loop's stopping point.
-                    let (mut used_c, mut flush_c) = (7u64, flush);
-                    let admissible = CostMeter::finite_budget(limit, &mut used_c, &mut flush_c)
+                    let mut fuel_c = start_fuel.clone();
+                    let admissible = CostMeter::new(&mut fuel_c)
                         .with_unit(unit)
                         .admissible_units();
                     assert_eq!(looped, n.min(admissible), "admissible mismatch at {at}");
@@ -623,14 +627,11 @@ mod tests {
 
     #[test]
     fn consume_units_counts_without_a_budget() {
-        let mut used = 3u64;
-        assert!(CostMeter::count_only(&mut used).consume_units(9));
-        assert_eq!(used, 12);
-        assert!(
-            CostMeter::count_only(&mut used)
-                .with_unit(3)
-                .consume_units(2)
-        );
-        assert_eq!(used, 18);
+        let mut fuel = Fuel::count_only();
+        assert!(CostMeter::new(&mut fuel).consume(3));
+        assert!(CostMeter::new(&mut fuel).consume_units(9));
+        assert_eq!(fuel.used(), 12);
+        assert!(CostMeter::new(&mut fuel).with_unit(3).consume_units(2));
+        assert_eq!(fuel.used(), 18);
     }
 }

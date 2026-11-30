@@ -28,9 +28,6 @@ use crate::error::{Error, ErrorKind};
 
 pub(crate) mod tuning;
 
-/// Static cost units batched before checking the cost budget.
-pub const COST_CHECK_INTERVAL: u64 = tuning::COST_CHECK_INTERVAL;
-
 /// Maximum cached compiled string patterns per State.
 pub const PATTERN_CACHE_ENTRIES: usize = tuning::PATTERN_CACHE_ENTRIES;
 

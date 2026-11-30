@@ -165,14 +165,13 @@ impl Frame {
         ip: &mut usize,
         base: usize,
         step: Instr,
-        local_cost: &mut u64,
     ) -> Result<()> {
         Self::tfor_loop(state, ip, base, step)?;
         let rl = base + step.a() as usize;
         if let Some(key) = state.stack[rl + 3].as_num()
             && key.to_bits() == 1.0f64.to_bits()
         {
-            state.enter_ipairs_region(frame, ip, local_cost)?;
+            state.enter_ipairs_region(frame, ip)?;
         }
         Ok(())
     }
@@ -187,137 +186,83 @@ impl Frame {
         self.runtime.bytecode.number_literals[i as usize]
     }
 
-    /// Publish the invocation's pending batch before code outside the
-    /// dispatch loop can touch the meter (a Rust callee, a leaf, an iterator,
-    /// a metamethod handler). Table helpers call this only after a direct
-    /// access path has been ruled out. The resolvers take the batch for that
-    /// reason: hoisting their flush to the caller would still need it in the
-    /// `reg_*` helpers and save no meter write.
-    pub(super) fn flush_local_cost(state: &mut State, local_cost: &mut u64) -> Result<()> {
-        if *local_cost > 0 {
-            state.charge_cost(*local_cost)?;
-            *local_cost = 0;
-        }
-        Ok(())
-    }
-
-    /// Charge a full cost batch. Outlined: every costed opcode expands the
-    /// batching check, and the charge itself runs once per batch.
-    #[cold]
-    #[inline(never)]
-    fn settle_cost(state: &mut State, local_cost: &mut u64, next: u64) -> Result<()> {
-        state.charge_cost(next)?;
-        *local_cost = 0;
-        Ok(())
-    }
-
-    /// The one batching rule for a positive dispatch charge whose new pending
-    /// total is `next`: settle when it reaches the flush threshold, else keep
-    /// it pending. Every dispatch-side charge site (fixed opcode charges, the
-    /// template runner's field writes, the typed regions' per-operation
-    /// fallback, SET_LIST's element charge) computes `next` and comes here,
-    /// so the rule is written once. The threshold is the batching interval,
-    /// lowered for a finite budget to what it has left, so pending cost is
-    /// settled before it would exhaust the budget: the interval does not
-    /// change the charged prefix or `cost_used` at `BudgetExceeded`, and a
-    /// spent budget (threshold 0) sends the next positive charge straight to
-    /// admission, which `charge_cost` owns. A refused settle leaves the batch
-    /// unchanged and records nothing; any other error settles the batch in
-    /// [`Frame::run`].
+    /// The one rule for an atomic dispatch charge of weight `w`: debit it
+    /// from the State's live balance (`State::charge_weight_now`), so the
+    /// charge that crosses the budget completes and the next positive one
+    /// fails at its own cursor. Every dispatch-side charge site (fixed opcode
+    /// charges, the template runner's field writes, the typed regions'
+    /// per-operation fallback, SET_LIST's element charge) comes here. There
+    /// is no pending batch: nothing outside the balance holds a charge, so
+    /// no call, callback, metamethod handler or error path has anything to
+    /// publish or settle.
     ///
     /// Region accounting (pricing straight-line runs once at entry) was
     /// weighed against this per-charge rule and not built: outside the typed
-    /// loop regions, which already charge an iteration's summed weights at
-    /// once, the dispatched hot runs of `arithmetic`'s `fib` hold one charge
-    /// each between calls, so there is nothing to batch. The template
+    /// loop regions, which already fold an iteration's summed weights into
+    /// one debit, the dispatched hot runs of `arithmetic`'s `fib` hold one
+    /// charge each between calls, so there is nothing to fold. The template
     /// runner's pinned writes are the one straight-line multi-charge run
     /// found; [`Frame::template_init_run`] says why it keeps this rule per
     /// write.
     ///
-    /// The batch stays a `&mut` slot that each charge loads and stores
-    /// (release keeps `pending` at the bottom of `Frame::run`'s frame,
-    /// because its address escapes into the outlined helpers). Removing the
-    /// escape was built and measured: the cold settle by value, zeroing after
-    /// an admitted settle, and every outlined helper in `run_frame` given a
-    /// copy written back before its `Result` was looked at, as `with_cursor!`
-    /// does for the cursor. The batch then lived in `r12`, but the dispatch
-    /// loop spilled several hoisted `State` field addresses in its place, and
-    /// release `Frame::run` grew from 312 to 392 bytes per native level.
-    /// Matched interleaved `--commit` pairs on bygg, 9b778db against the
-    /// variant, 3 rounds best of 3: `arithmetic` 1743 to 1727 ms and
-    /// `closed_mode` 4281 to 4252 ms faster, `method` 530.0 to 530.7 ms and
-    /// `static_records` 1355 to 1370 ms slower, each 3 of 3. No demonstrated
-    /// gain pays for the stack. Threading the batch by value through every
-    /// helper's signature carries it through the same loop under the same
-    /// register pressure; reopen that only with evidence that its different
-    /// call boundaries relieve the pressure this variant exposed.
+    /// The balance lives in `State` memory behind the `&mut State` the loop
+    /// already holds. An earlier design kept a separate pending batch as an
+    /// escaped `&mut` slot of `Frame::run`; moving that batch into a register
+    /// was built and measured (release `Frame::run` grew from 312 to 392
+    /// bytes per native level as the loop spilled hoisted `State` field
+    /// addresses, for mixed one-percent wall deltas) and refused, so the
+    /// balance is not threaded by value either.
     #[inline(always)]
-    pub(super) fn accrue(
+    pub(super) fn charge_at(
         state: &mut State,
-        local_cost: &mut u64,
-        #[cfg(feature = "cost-check-interval")] ip: usize,
-        #[cfg(feature = "cost-check-interval")] units: u64,
-        next: u64,
+        #[cfg(feature = "cost-fold-cap")] ip: usize,
+        w: u64,
     ) -> Result<()> {
-        if next >= state.cost_flush_at() {
-            Self::settle_cost(state, local_cost, next)?;
-        } else {
-            *local_cost = next;
+        state.charge_weight_now(w)?;
+        #[cfg(feature = "cost-fold-cap")]
+        if w != 0 {
+            crate::cost_meter::fold_cap::record(ip, w);
         }
-        #[cfg(feature = "cost-check-interval")]
-        crate::cost_meter::interval_test::record(ip, units);
         Ok(())
     }
 
-    /// Charge one opcode's fixed charge at the State's weight, skipping a
-    /// zero weight, through [`Frame::accrue`].
+    /// Charge one opcode's fixed charge at the State's weight through
+    /// [`Frame::charge_at`]; a zero weight debits nothing and passes even at
+    /// a spent budget.
     /// A function rather than macro text in every dispatch arm: a dev build
-    /// gives each expansion's weight, sum and threshold temporaries their own
-    /// slots in the dispatch frame, live across every native re-entry, and
-    /// the per-arm copies were most of the dev `Frame::run` frame growth when
-    /// weights became configurable (2080 bytes a dev level when this moved
-    /// here). Forced inline only without debug assertions, so release keeps
-    /// the charge inlined at each arm; its native frames did not move.
+    /// gives each expansion's temporaries their own slots in the dispatch
+    /// frame, live across every native re-entry, and the per-arm copies were
+    /// most of the dev `Frame::run` frame growth when weights became
+    /// configurable (2080 bytes a dev level when this moved here). Forced
+    /// inline only without debug assertions, so release keeps the charge
+    /// inlined at each arm.
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn charge_fixed(
         state: &mut State,
-        local_cost: &mut u64,
-        #[cfg(feature = "cost-check-interval")] ip: usize,
+        #[cfg(feature = "cost-fold-cap")] ip: usize,
         charge: Charge,
     ) -> Result<()> {
         let units = state.cost.weight(charge);
-        if units != 0 {
-            // A weight is at most `u32::MAX` and pending cost stays below the
-            // flush threshold, at most `COST_CHECK_INTERVAL`, so the
-            // production sum cannot overflow. The debug interval override
-            // accepts any positive interval, so that build saturates.
-            #[cfg(not(feature = "cost-check-interval"))]
-            let next = *local_cost + units;
-            #[cfg(feature = "cost-check-interval")]
-            let next = (*local_cost).saturating_add(units);
-            #[cfg(not(feature = "cost-check-interval"))]
-            return Self::accrue(state, local_cost, next);
-            #[cfg(feature = "cost-check-interval")]
-            return Self::accrue(state, local_cost, ip, units, next);
-        }
-        Ok(())
+        #[cfg(not(feature = "cost-fold-cap"))]
+        return Self::charge_at(state, units);
+        #[cfg(feature = "cost-fold-cap")]
+        return Self::charge_at(state, ip, units);
     }
 
     /// Charge a `CONCAT` of the `count` registers from `first`: one
     /// `NumberToText` per number operand, left to right, then its
     /// `count - 1` joins (`Instr::CONCAT_JOIN_CHARGE`), each event one unit
-    /// as if made by its own operation. When their weighted sum fits below
-    /// the flush threshold it joins the pending batch at once, which nothing
-    /// below the threshold can refuse; otherwise the batch is settled and
-    /// the events are admitted one unit at a time, so a run that reaches the
-    /// budget stops at the event a split chain or an explicit `tostring`
-    /// would. Out of line: it runs once per concatenation, and its
-    /// temporaries stay out of the dispatch frame.
+    /// as if made by its own operation. When their weighted sum fits the
+    /// balance (`State::cost_fits`) it is debited at once, which no event
+    /// of the sequence could have been refused; otherwise the events are
+    /// admitted one unit at a time, so a run that reaches the budget stops
+    /// at the event a split chain or an explicit `tostring` would. Out of
+    /// line: it runs once per concatenation, and its temporaries stay out of
+    /// the dispatch frame.
     #[inline(never)]
     fn charge_concat(
         state: &mut State,
-        local_cost: &mut u64,
-        #[cfg(feature = "cost-check-interval")] ip: usize,
+        #[cfg(feature = "cost-fold-cap")] ip: usize,
         first: usize,
         count: usize,
     ) -> Result<()> {
@@ -333,16 +278,14 @@ impl Frame {
         if total == 0 {
             return Ok(());
         }
-        let next = (*local_cost).saturating_add(total);
-        if next < state.cost_flush_at() {
-            *local_cost = next;
+        if state.cost_fits(total) {
+            state.debit_folded(total);
         } else {
-            Self::flush_local_cost(state, local_cost)?;
             state.charge_units(Charge::NumberToText, numbers)?;
             state.charge_units(Instr::CONCAT_JOIN_CHARGE, joins)?;
         }
-        #[cfg(feature = "cost-check-interval")]
-        crate::cost_meter::interval_test::record(ip, total);
+        #[cfg(feature = "cost-fold-cap")]
+        crate::cost_meter::fold_cap::record(ip, total);
         Ok(())
     }
 
@@ -359,8 +302,7 @@ impl Frame {
     /// happens (a freed scratch register stays a GC root, docs/limits.md), and
     /// each pinned write admits its `TableWrite` charge separately, at its
     /// own cursor through `charge_fixed`, zero-weight bypass included, so the
-    /// charged prefix, the pending batch and `cost_used` are those of
-    /// dispatching it. The loads are free and infallible and nothing in the
+    /// charged prefix and `cost_used` are those of dispatching it. The loads are free and infallible and nothing in the
     /// run allocates, calls or polls an interrupt. The receiver check can go
     /// because this call starts at the allocation: the table is the one just
     /// written to `table`, and the run ends at any instruction that could
@@ -387,19 +329,14 @@ impl Frame {
     /// Release native bytes per level unchanged; dev 16 bytes more.
     ///
     /// Admitting the whole run once instead of per write was weighed and
-    /// refused. A guard that keeps the charged prefix and the outgoing batch
-    /// exact (`pending + writes * weight < flush_at`) holds only when the
-    /// per-write loop would settle nothing, so it skips one add and one
-    /// predicted branch per write and no settlement; a wider guard against
-    /// the budget's room would move interval settlements. Knowing the write
-    /// count costs a second decode pass over the run or constructor metadata
-    /// in the bytecode. Reopen only if generated code shows the per-write
-    /// accounting limiting template throughput.
+    /// refused: it skips one compare and one predicted branch per write, and
+    /// knowing the write count costs a second decode pass over the run or
+    /// constructor metadata in the bytecode. Reopen only if generated code
+    /// shows the per-write accounting limiting template throughput.
     #[inline(never)]
     pub(super) fn template_init_run(
         frame: &Frame,
         state: &mut State,
-        local_cost: &mut u64,
         ip: &mut usize,
         table: usize,
         upvalues: &[UpvalueRef],
@@ -436,10 +373,10 @@ impl Frame {
                     *ip += 1;
                     const CHARGE: Option<Charge> = Instr::fixed_charge(Instr::OP_INIT_FIELD_PINNED);
                     if let Some(charge) = CHARGE {
-                        #[cfg(not(feature = "cost-check-interval"))]
-                        Self::charge_fixed(state, local_cost, charge)?;
-                        #[cfg(feature = "cost-check-interval")]
-                        Self::charge_fixed(state, local_cost, *ip, charge)?;
+                        #[cfg(not(feature = "cost-fold-cap"))]
+                        Self::charge_fixed(state, charge)?;
+                        #[cfg(feature = "cost-fold-cap")]
+                        Self::charge_fixed(state, *ip, charge)?;
                     }
                     let key = frame.literal(inst.b());
                     let val = state.stack[base + inst.c() as usize];
@@ -483,43 +420,12 @@ impl Frame {
     /// Calls and access helpers can additionally charge native work, including
     /// strings, patterns, table traversal and metamethod callbacks.
     pub(super) fn run(frames: &mut Vec<Frame>, state: &mut State) -> Result<(usize, usize)> {
-        // Batch cost checking: the invocation owns one pending batch across
-        // all its Lua frames. Lua calls, tail calls and returns into a Lua
-        // caller carry it forward, since admission and return never touch
-        // the meter. It is published before anything (a Rust callee, a
-        // library leaf, a callable object, an iterator, a metamethod
-        // handler) can read the published balance or charge separately, and
-        // settled here on every `Result` exit. In-loop helpers that invoke
-        // nothing (cache hits, the `next`/`ipairs` generic-for steps) leave
-        // it pending.
-        let mut pending: u64 = 0;
-        let result = crate::native_call!(
-            "run->eval_batched",
-            Self::eval_batched(frames, state, &mut pending)
-        );
-        if pending > 0 {
-            // The work that already executed is charged on every exit, Ok
-            // or Err, so `cost_used` after a return or a failed callback
-            // does not depend on the batching interval. A positive batch
-            // stays below the flush threshold, which a finite budget caps at
-            // its room (`accrue` settles first when it would reach it), so
-            // this charge is always admitted; a refused settle leaves
-            // nothing pending. On error the original error propagates.
-            let admitted = state.cost_meter().consume(pending);
-            debug_assert!(admitted, "a pending batch always fits the budget");
-        }
-        result
+        crate::native_call!("run->eval_batched", Self::eval_batched(frames, state))
     }
 
-    /// Dispatch loop body for [`Frame::run`]. `local_cost` holds accrued but
-    /// not yet flushed opcode cost. The caller settles the pending batch on
-    /// every exit, whether successful or erroneous.
+    /// Dispatch loop body for [`Frame::run`].
     #[inline(always)]
-    fn eval_batched(
-        frames: &mut Vec<Frame>,
-        state: &mut State,
-        local_cost: &mut u64,
-    ) -> Result<(usize, usize)> {
+    fn eval_batched(frames: &mut Vec<Frame>, state: &mut State) -> Result<(usize, usize)> {
         // Lua calls and returns switch to another entry of `frames` and
         // continue here: no native recursion and no re-entry of this function
         // per call. Frames never move while they run; a pushed frame is
@@ -537,7 +443,7 @@ impl Frame {
             let mut ip = frame.ip.get();
             let leave = crate::native_call!(
                 "eval_batched->run_frame",
-                Self::run_frame(frame, state, local_cost, &mut ip)
+                Self::run_frame(frame, state, &mut ip)
             );
             frame.ip.set(ip);
             match leave? {
@@ -599,12 +505,7 @@ impl Frame {
     /// opcode and enter its body directly) is the stable-Rust subset of
     /// this: a predecessor-specific path for one chosen successor.
     #[inline(always)]
-    fn run_frame(
-        frame: &Frame,
-        state: &mut State,
-        local_cost: &mut u64,
-        ip: &mut usize,
-    ) -> Result<Leave> {
+    fn run_frame(frame: &Frame, state: &mut State, ip: &mut usize) -> Result<Leave> {
         let code: &[Instr] = &frame.runtime.bytecode.code;
         let base = frame.stack_bottom;
         // The capture list is immutable once built and the frame outlives
@@ -617,8 +518,8 @@ impl Frame {
         let upvalues = frame.upvalues.as_slice();
         // Which charge an arm makes is a compile-time constant; its weight is
         // the State's, fixed when the State was built. A free opcode, or a
-        // charge weighted 0 (every charge, when costing is off), must not
-        // reach `accrue`: its budget check could reject structural work. Range
+        // charge weighted 0 (every charge, when costing is off), debits nothing
+        // and passes even at a spent budget (`Fuel::charge`). Range
         // arms retain their shared body and require all members to have the
         // same fixed charge.
         macro_rules! fixed_cost {
@@ -640,10 +541,10 @@ impl Frame {
                     };
                 )?
                 if let Some(charge) = CHARGE {
-                    #[cfg(not(feature = "cost-check-interval"))]
-                    Self::charge_fixed(state, local_cost, charge)?;
-                    #[cfg(feature = "cost-check-interval")]
-                    Self::charge_fixed(state, local_cost, *ip, charge)?;
+                    #[cfg(not(feature = "cost-fold-cap"))]
+                    Self::charge_fixed(state, charge)?;
+                    #[cfg(feature = "cost-fold-cap")]
+                    Self::charge_fixed(state, *ip, charge)?;
                 }
             }};
         }
@@ -773,7 +674,6 @@ impl Frame {
                     with_cursor!(|cursor| Self::template_init_run(
                         frame,
                         state,
-                        local_cost,
                         &mut cursor,
                         ra,
                         upvalues
@@ -801,7 +701,7 @@ impl Frame {
                     let receiver = state.stack[base + inst.b() as usize];
                     crate::native_call!(
                         "run_frame->reg_get_field:field",
-                        state.reg_get_field(frame, inst, ra, receiver, local_cost, *ip)
+                        state.reg_get_field(frame, inst, ra, receiver, *ip)
                     )?;
                 }
                 Instr::OP_SELF => {
@@ -810,14 +710,14 @@ impl Frame {
                     state.stack[ra + 1] = receiver;
                     crate::native_call!(
                         "run_frame->reg_get_field:self",
-                        state.reg_get_field(frame, inst, ra, receiver, local_cost, *ip)
+                        state.reg_get_field(frame, inst, ra, receiver, *ip)
                     )?;
                 }
                 Instr::OP_GET_TABLE => {
                     fixed_cost!(Instr::OP_GET_TABLE);
                     crate::native_call!(
                         "run_frame->reg_get_table",
-                        state.reg_get_table(frame, inst, ra, base, local_cost, *ip)
+                        state.reg_get_table(frame, inst, ra, base, *ip)
                     )?;
                 }
 
@@ -826,14 +726,7 @@ impl Frame {
                     fixed_cost!(Instr::OP_SET_FIELD);
                     crate::native_call!(
                         "run_frame->reg_set_field",
-                        state.reg_set_field(
-                            frame,
-                            inst,
-                            ra,
-                            base + inst.c() as usize,
-                            local_cost,
-                            *ip,
-                        )
+                        state.reg_set_field(frame, inst, ra, base + inst.c() as usize, *ip,)
                     )?;
                 }
                 Instr::OP_SET_TABLE => {
@@ -844,7 +737,6 @@ impl Frame {
                             ra,
                             base + inst.b() as usize,
                             base + inst.c() as usize,
-                            local_cost,
                             *ip,
                         )
                     )?;
@@ -876,15 +768,10 @@ impl Frame {
                     let units = state
                         .cost
                         .cost(Instr::SET_LIST_ELEMENT_CHARGE, count as u64);
-                    if units != 0 {
-                        // A weighted element count can be any size, so this
-                        // sum saturates where fixed charges need not.
-                        let next = (*local_cost).saturating_add(units);
-                        #[cfg(not(feature = "cost-check-interval"))]
-                        Self::accrue(state, local_cost, next)?;
-                        #[cfg(feature = "cost-check-interval")]
-                        Self::accrue(state, local_cost, *ip, units, next)?;
-                    }
+                    #[cfg(not(feature = "cost-fold-cap"))]
+                    Self::charge_at(state, units)?;
+                    #[cfg(feature = "cost-fold-cap")]
+                    Self::charge_at(state, *ip, units)?;
                     state.reg_set_list(ra, count, inst.c())?;
                     if inst.set_list_count().is_none() {
                         state.stack.resize(frame.top, Val::NIL);
@@ -980,7 +867,7 @@ impl Frame {
                     fixed_cost!(Instr::OP_LEN);
                     crate::native_call!(
                         "run_frame->reg_len",
-                        state.reg_len(ra, base + inst.b() as usize, local_cost, *ip)
+                        state.reg_len(ra, base + inst.b() as usize, *ip)
                     )?;
                 }
 
@@ -992,10 +879,10 @@ impl Frame {
                 Instr::OP_CONCAT => {
                     let first = base + inst.b() as usize;
                     let count = inst.c() as usize;
-                    #[cfg(not(feature = "cost-check-interval"))]
-                    Self::charge_concat(state, local_cost, first, count)?;
-                    #[cfg(feature = "cost-check-interval")]
-                    Self::charge_concat(state, local_cost, *ip, first, count)?;
+                    #[cfg(not(feature = "cost-fold-cap"))]
+                    Self::charge_concat(state, first, count)?;
+                    #[cfg(feature = "cost-fold-cap")]
+                    Self::charge_concat(state, *ip, first, count)?;
                     state.reg_concat(ra, first, count)?;
                 }
 
@@ -1102,13 +989,7 @@ impl Frame {
                 // `for` loops
                 Instr::OP_FOR_PREP => {
                     fixed_cost!(Instr::OP_FOR_PREP);
-                    with_cursor!(|cursor| state.instr_for_prep(
-                        frame,
-                        ra,
-                        &mut cursor,
-                        inst.sj(),
-                        local_cost
-                    ))?;
+                    with_cursor!(|cursor| state.instr_for_prep(frame, ra, &mut cursor, inst.sj(),))?;
                 }
                 Instr::OP_FOR_LOOP => {
                     fixed_cost!(Instr::OP_FOR_LOOP);
@@ -1116,13 +997,11 @@ impl Frame {
                 }
                 Instr::OP_TFOR_CALL => {
                     fixed_cost!(Instr::OP_TFOR_CALL);
-                    // A next/ipairs step stays in the loop with the batch
-                    // pending; an ipairs step's index advance is one `Add`
-                    // into that batch, as the iterator callback charges it
-                    // (its results are already in the loop registers, which
-                    // a refusal unwinds unread). Every other step calls out,
-                    // so it records the call site and publishes the batch
-                    // first.
+                    // A next/ipairs step stays in the loop; an ipairs step's
+                    // index advance is one `Add`, as the iterator callback
+                    // charges it (its results are already in the loop
+                    // registers, which a refusal unwinds unread). Every other
+                    // step calls out, so it records the call site first.
                     match state.tfor_fast_step(
                         ra,
                         inst.b() as u8,
@@ -1131,14 +1010,13 @@ impl Frame {
                     ) {
                         FastStep::Stepped => {}
                         FastStep::Advanced => {
-                            #[cfg(not(feature = "cost-check-interval"))]
-                            Self::charge_fixed(state, local_cost, Charge::Add)?;
-                            #[cfg(feature = "cost-check-interval")]
-                            Self::charge_fixed(state, local_cost, *ip, Charge::Add)?;
+                            #[cfg(not(feature = "cost-fold-cap"))]
+                            Self::charge_fixed(state, Charge::Add)?;
+                            #[cfg(feature = "cost-fold-cap")]
+                            Self::charge_fixed(state, *ip, Charge::Add)?;
                         }
                         FastStep::Declined => {
                             state.record_call_site(*ip);
-                            Self::flush_local_cost(state, local_cost)?;
                             crate::native_call!(
                                 "run_frame->instr_tfor_call",
                                 state.instr_tfor_call(ra, inst.b() as u8)
@@ -1159,7 +1037,6 @@ impl Frame {
                             &mut cursor,
                             base,
                             step,
-                            local_cost
                         ))?;
                     }
                 }
@@ -1177,7 +1054,7 @@ impl Frame {
                     let results = inst.call_results();
                     if crate::native_call!(
                         "run_frame->call_from_lua",
-                        state.call_from_lua(args, results, inst.call_is_method(), local_cost)
+                        state.call_from_lua(args, results, inst.call_is_method())
                     )? {
                         return Ok(Leave::Call);
                     }
@@ -1187,8 +1064,6 @@ impl Frame {
                 }
                 Instr::OP_RETURN => {
                     fixed_cost!(Instr::OP_RETURN);
-                    // No flush: a return into a Lua caller keeps the batch,
-                    // and `Frame::run` settles it when the entry frame returns.
                     let count = match inst.return_count() {
                         RetCount::Fixed(n) => usize::from(n),
                         RetCount::All => state.stack.len() - ra,
@@ -1206,7 +1081,7 @@ impl Frame {
                     // build's frame from growing a residual temporary.
                     return match crate::native_call!(
                         "run_frame->tail_call_from_lua",
-                        state.tail_call_from_lua(inst, ra, *ip, local_cost)
+                        state.tail_call_from_lua(inst, ra, *ip)
                     ) {
                         // A Rust callee ran; its results sit in this frame's
                         // function slot upwards, which is where a return

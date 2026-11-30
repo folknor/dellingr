@@ -37,9 +37,9 @@ fault-injection = []
 # inline-cache differential and forced-miss library run
 # (`inline-cache-differential`).
 disable-inline-caches = []
-# Overridable cost-flush interval and charge-site log, for the opcode-batching
-# differential (`cost-check-interval-differential`).
-cost-check-interval = []
+# A test-only cap on the balance that folded charge sequences see, and a
+# charge-site log, for the folding differential (`cost-fold-cap-differential`).
+cost-fold-cap = []
 # Records native-call inventory edges (`native-call-coverage`).
 native-call-trace = []
 # Explicit opt-in for checkout-dependent and long-running math verification:

@@ -12,6 +12,10 @@ replays.
 
 ### Changed (breaking)
 
+- `limits::COST_CHECK_INTERVAL` is gone: the dispatch loop no longer batches
+  opcode charges. Every charge is debited from one live balance as it is
+  made, so costs, refusal points and errors are unchanged and the meter read
+  from a callback is exact as before.
 - **Replay-visible:** costs follow one rule, the same work costs the same
   however it is spelled (docs/budget.md, "The event schedule"). The budget
   prices primitive events every spelling charges identically: the numeric

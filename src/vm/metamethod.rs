@@ -22,7 +22,6 @@ use super::caches::{
     FieldLookupCacheEntry, FieldLookupCacheSlot, MethodLookupCacheEntry, RouteLookupCacheEntry,
     SetFieldLookupCacheSlot, StringMethodCacheEntry,
 };
-use super::frame::Frame;
 use super::lua_val::Val;
 use super::object::TablePtr;
 use super::table::SlotRef;
@@ -144,10 +143,9 @@ impl State {
         start: IndexStart,
         key: Val,
         cache: Option<&FieldLookupCacheSlot>,
-        local_cost: &mut u64,
     ) -> Result<IndexOutcome> {
         let mut units = 0;
-        match self.walk_index(receiver, start, key, cache, local_cost, &mut units) {
+        match self.walk_index(receiver, start, key, cache, &mut units) {
             Ok(Some(val)) => {
                 self.in_flight.metamethod_depth -= units;
                 Ok(IndexOutcome::Value(val))
@@ -169,7 +167,6 @@ impl State {
         start: IndexStart,
         key: Val,
         cache: Option<&FieldLookupCacheSlot>,
-        local_cost: &mut u64,
         units: &mut u32,
     ) -> Result<Option<Val>> {
         let index_key = self.meta_names.get(MetaName::Index);
@@ -354,11 +351,9 @@ impl State {
             }
             self.take_metamethod_unit()?;
             *units += 1;
-            // Settle batched cost and preflight before any push, so a
-            // rejection leaves no temporaries. Cost settlement runs no user
-            // code. The receiver is the table or string whose metatable
+            // Preflight before any push, so a rejection leaves no
+            // temporaries. The receiver is the table or string whose metatable
             // named the handler.
-            Frame::flush_local_cost(self, local_cost)?;
             self.check_stack_space(3)?;
             self.push_unchecked(handler);
             self.push_unchecked(receiver);
@@ -459,7 +454,6 @@ impl State {
         key: Val,
         val: Val,
         cache: Option<&SetFieldLookupCacheSlot>,
-        local_cost: &mut u64,
     ) -> Result<Option<u32>> {
         let Some((ptr, mt)) = receiver
             .as_table_ptr()
@@ -522,7 +516,7 @@ impl State {
         // have dropped every other root of the receiver.
         let handler = self.newindex_handler(ptr);
         if !handler.is_nil() {
-            return self.resolve_newindex(Val::table(ptr), handler, key, val, local_cost);
+            return self.resolve_newindex(Val::table(ptr), handler, key, val);
         }
         let mut tbl = self.heap.edit_table(ptr);
         if let Some(name) = raw_string {
@@ -550,14 +544,13 @@ impl State {
         ptr: TablePtr,
         key: Val,
         val: Val,
-        local_cost: &mut u64,
     ) -> Result<Option<u32>> {
         let handler = self.newindex_handler(ptr);
         if handler.is_nil() {
             self.heap.edit_table(ptr).insert(key, val)?;
             return Ok(None);
         }
-        self.resolve_newindex(Val::table(ptr), handler, key, val, local_cost)
+        self.resolve_newindex(Val::table(ptr), handler, key, val)
     }
 
     /// Resolve a store into `target`, whose raw lookup missed and whose
@@ -573,8 +566,7 @@ impl State {
     /// table nor callable is rejected without one, so at the limit its type
     /// error is what reports. The receiver's own lookup is not a step.
     ///
-    /// A function handler ends the walk with its unit taken, cost settled
-    /// and the window `[handler, target, key, val]` pushed for a call with
+    /// A function handler ends the walk with its unit taken and the window `[handler, target, key, val]` pushed for a call with
     /// three arguments and no results: `Some(units)`, which the caller
     /// returns once the call ends. `None` is a completed store, every unit
     /// already returned, as on error.
@@ -586,10 +578,9 @@ impl State {
         handler: Val,
         key: Val,
         val: Val,
-        local_cost: &mut u64,
     ) -> Result<Option<u32>> {
         let mut units = 0;
-        let result = self.walk_newindex(target, handler, key, val, local_cost, &mut units);
+        let result = self.walk_newindex(target, handler, key, val, &mut units);
         match result {
             Ok(false) => Ok(Some(units)),
             other => {
@@ -608,7 +599,6 @@ impl State {
         mut handler: Val,
         key: Val,
         val: Val,
-        local_cost: &mut u64,
         units: &mut u32,
     ) -> Result<bool> {
         loop {
@@ -662,9 +652,8 @@ impl State {
             }
             self.take_metamethod_unit()?;
             *units += 1;
-            // Settle batched cost first, then preflight, so a refusal leaves
-            // no temporaries behind.
-            Frame::flush_local_cost(self, local_cost)?;
+            // Preflight before any push, so a refusal leaves no temporaries
+            // behind.
             self.check_stack_space(4)?;
             self.push_unchecked(handler);
             self.push_unchecked(target);

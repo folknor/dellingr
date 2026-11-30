@@ -29,8 +29,8 @@ translate into cycles.
 Residue: the code slice's pointer and length are still reloaded from spill
 slots at the dispatch head; nothing shown recovers them. The other weight
 sources: register bounds checks have their own entry below; the pending
-cost batch's escaped `&mut` slot is settled (a register batch was built,
-measured and refused at `Frame::accrue`); `GET_UPVAL` indirection is settled
+cost batch is gone (every charge debits one live balance in `State`,
+`Frame::charge_at`); `GET_UPVAL` indirection is settled
 (capture slice selected once per activation in `run_frame`, closed-cell
 fast path refused at `State::upvalue_value`, region widenings refused at
 `Layout::load` and `Layout::finish`).
@@ -93,7 +93,7 @@ standalone item any more (reasoning in the `Frame` doc). What is still open:
   (replay-visible, must stay). Tail calls replace the frame at the
   boundary depth, so the record survives them, unlike `CallInfo.chain`,
   which `tail_call_from_lua` releases first. Completion keeps today's exit
-  order: settle the cost batch, validate the full count while the callee is
+  order: validate the full count while the callee is
   live, close its upvalues, then write caller slots; a refused admission is
   reported at the caller opcode after the temporary window is cleared.
   Errors unwind across continuation boundaries in today's order. Keep the

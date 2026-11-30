@@ -25,8 +25,7 @@ run|sequence_len_handler|6|local t = setmetatable({}, {__len = function() local 
 # One number rendered as its literal.
 run|quoted_integral|1|local s = string.format('%q', 1)
 # error: cost_used after a runtime type error, unbudgeted, at the exact budget
-# and under a loose one. Every costed opcode that ran before the error counts,
-# independent of the dispatch loop's batching interval.
+# and under a loose one. Every costed opcode that ran before the error counts.
 # Two adds, including the failing one.
 error|arith_error_after_add|2|local a, b = 1, nil local x = a + a local y = a + b
 # One global write and one add; field reads are free.

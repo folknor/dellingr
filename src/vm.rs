@@ -695,10 +695,10 @@ impl State {
     /// return the VM to count-only mode. Negative budgets are accepted.
     ///
     /// Also resets [`State::cost_used`] to zero. Calling it from inside a Rust
-    /// callback (mid-run) is supported: the Lua caller's batched opcode cost is
-    /// always flushed before any call leaves the dispatch loop, so the reset
-    /// sees a complete meter and `cost_used` afterwards counts only work done
-    /// after the reset, independent of the batching interval.
+    /// callback (mid-run) is supported: every charge, the Lua caller's opcodes
+    /// included, is debited from the one live balance as it is made, so the
+    /// reset sees a complete meter and `cost_used` afterwards counts only work
+    /// done after the reset.
     ///
     /// # Errors
     ///
@@ -785,8 +785,7 @@ impl State {
         self.charge_cost(cost)
     }
 
-    /// [`State::consume_cost`] without the poison check: the dispatch loop's
-    /// cost settlement uses this, so poisoning adds nothing per opcode.
+    /// [`State::consume_cost`] without the poison check.
     #[inline(always)]
     pub(crate) fn charge_cost(&mut self, cost: u64) -> Result<()> {
         if self.cost_meter().consume(cost) {
@@ -847,12 +846,34 @@ impl State {
         self.cost.weight(charge)
     }
 
-    /// The pending opcode cost at which dispatch settles its batch: the
-    /// batching interval, lowered to what a configured budget has left so
-    /// batching never hides its exhaustion.
+    /// Admit one atomic dispatch charge of weight `w` against the live
+    /// balance (`Fuel::charge`): the charge that crosses the budget
+    /// completes, a positive one at a spent budget fails, a zero weight
+    /// always passes. Every dispatch-side charge (fixed opcode charges, the
+    /// template runner's writes, SET_LIST's elements, the typed regions'
+    /// per-operation fallback) comes here.
     #[inline(always)]
-    pub(super) fn cost_flush_at(&self) -> u64 {
-        self.cost.flush_at()
+    pub(super) fn charge_weight_now(&mut self, w: u64) -> Result<()> {
+        if self.cost.fuel.charge(w) {
+            Ok(())
+        } else {
+            Err(self.budget_exceeded_error())
+        }
+    }
+
+    /// Whether an ordered sequence of charges summing to `total` fits the
+    /// live balance with none of them meeting a spent budget
+    /// (`Fuel::fits`), so it can be debited at once (`State::debit_folded`).
+    #[inline(always)]
+    pub(super) fn cost_fits(&self, total: u64) -> bool {
+        self.cost.fits(total)
+    }
+
+    /// Debit a folded sequence (or its executed prefix) that
+    /// [`State::cost_fits`] admitted.
+    #[inline(always)]
+    pub(super) fn debit_folded(&mut self, total: u64) {
+        self.cost.fuel.debit(total);
     }
 
     /// The compiled program for the interned pattern string at stack slot `idx`,

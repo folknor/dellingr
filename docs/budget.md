@@ -108,22 +108,19 @@ does not price this and does not try to.
   (see "Configuring costs").
 - The counter is signed. The operation that crosses the budget completes; the
   next costed operation fails.
-- Opcode charges are batched in the dispatch loop and checked every
-  `limits::COST_CHECK_INTERVAL` static units. Opcode work still pending when a
-  runtime error ends a frame is charged first, so `cost_used` after a failed
-  callback counts every executed costed opcode.
+- Every charge, opcode and native alike, is debited from one live balance as
+  it is made; nothing is held back to settle later. `cost_used` after a
+  failed callback counts every executed costed opcode, and the meter read at
+  any point (from a Rust callback, a metamethod handler or an iterator, or
+  after an error) is exact.
 - `set_cost_budget` also zeroes `cost_used`. Calling it from a Rust callback
-  mid-run is supported: pending opcode cost is flushed before every call
-  into a Rust callback, a metamethod handler or an iterator function, so the
-  reset never races the batch. (A generic `for` step that the dispatch loop
-  completes itself for `next` or the `ipairs` iterator invokes no iterator and
-  keeps the batch pending, an `ipairs` step's `Add` included; for a step it
-  declines, the batch is flushed before the iterator call is attempted.)
+  mid-run is supported: the reset sees every charge made before it, and the
+  Lua caller continues against the new budget.
 - A site that makes several events admits them one unit at a time, in its
   order, so a budget crossed partway stops at the event its separate
   spellings would: a `..` charges its conversions then its joins before it
-  runs (all at once when they fit the pending batch, which nothing below the
-  threshold can refuse); `string.format` and `table.concat` charge each
+  runs (all at once when their sum is strictly below what the budget has
+  left, so none of them could be refused); `string.format` and `table.concat` charge each
   conversion as its piece renders and their joins once the result is built;
   `gsub` admits its steps as it searches, a template's position rendering as
   it is written and the template's joins once the application is built, and
@@ -171,8 +168,8 @@ extra budget), and Lua has no `pcall` to catch the error.
   the whole outer call to fail propagates the nested error.
 - **Exposing the remaining budget to scripts.** The VM has no script-side
   accessor. A host that wants one registers its own function that returns
-  `State::cost_remaining()`. Read from a Rust callback it is exact: the
-  dispatch loop flushes its batched opcode cost before any Rust callback runs.
+  `State::cost_remaining()`. Read from a Rust callback it is exact: every
+  opcode the caller ran has already been charged.
 
 ## Static opcode charges
 

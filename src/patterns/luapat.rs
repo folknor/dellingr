@@ -679,7 +679,7 @@ impl MatchState<'_, '_, '_> {
     /// steps would; when the count rather than the subject ends a kernel, it
     /// hands the exact logical position back to the scalar code, whose
     /// `charge` does the refusal (poll first, as always). The batched charge
-    /// leaves `used` and the flush threshold where the unit-at-a-time steps
+    /// leaves `used` where the unit-at-a-time steps
     /// would (`CostMeter::consume_units`), and the matching between charges
     /// is pure, so cost, matches, captures and errors are unchanged. Only a
     /// host interrupt is observed at the kernel's one poll instead of per
