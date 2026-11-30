@@ -355,7 +355,9 @@ fn kernel_listing(source: &str, function_index: usize) -> String {
                     .expect("code row separates line and instruction");
                 result.push(format!("{pc}  {instruction}").replace(&child_reference, "child/"));
             } else if index == start
-                && (line.contains(" parent local ") || line.contains(" parent upvalue "))
+                && (line.contains(" parent local ")
+                    || line.contains(" parent value ")
+                    || line.contains(" parent upvalue "))
             {
                 result.push(line.rsplit_once(' ').expect("parent binding").0.to_owned());
             } else {

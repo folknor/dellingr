@@ -507,6 +507,34 @@ impl<'a> Parser<'a> {
             return Err(self.internal_error(ParserFault::CompletedFunctionRetainsScopes));
         }
         let mut chunk = finished.chunk;
+        // Every write to this function's locals is known now: a direct
+        // child's capture of a local nothing writes after its declaration
+        // copies the value when the closure is created instead of opening a
+        // shared cell (`UpvalueDesc::Value`). Each child is still owned only
+        // by this chunk, which is not yet wrapped for its own parent.
+        // bounded: one record per first capture by a direct child
+        for record in &finished.capture_records {
+            if finished
+                .decls
+                .get(record.decl as usize)
+                .is_none_or(|decl| decl.assigned)
+            {
+                continue;
+            }
+            let child = chunk
+                .nested
+                .get_mut(record.nested)
+                .and_then(Arc::get_mut)
+                .ok_or_else(|| self.internal_error(ParserFault::CaptureRecordWithoutChild))?;
+            let desc = child.upvalues.get_mut(record.upvalue);
+            let Some(desc) = desc else {
+                return Err(self.internal_error(ParserFault::CaptureRecordWithoutChild));
+            };
+            let UpvalueDesc::Local(slot) = *desc else {
+                return Err(self.internal_error(ParserFault::CaptureRecordWithoutChild));
+            };
+            *desc = UpvalueDesc::Value(slot);
+        }
         // Keep one copy of each string while parsing, then build the canonical
         // bytecode pool in the same first-insertion order.
         chunk.string_literals = finished.literal_indices.strings.into_iter().collect();
@@ -646,6 +674,10 @@ impl<'a> Parser<'a> {
                     Variable::Local { reg, id }
                 }
                 UpvalueDesc::Upvalue(index) => Variable::Upval(index),
+                // Decided only when the owning function finishes.
+                UpvalueDesc::Value(_) => {
+                    return Err(self.internal_error(ParserFault::CaptureRecordWithoutChild));
+                }
             });
         }
 

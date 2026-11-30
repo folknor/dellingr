@@ -134,6 +134,7 @@ pub(crate) enum ParserFault {
     CompletedSourceRetainsFunctionFrames,
     ChunkCompletionWithoutFunctionFrame,
     CompletedFunctionRetainsScopes,
+    CaptureRecordWithoutChild,
     NamedFunctionTargetNotVariable,
     EmptyReturnList,
     ReturnCountOutOfRange,
@@ -233,6 +234,9 @@ impl ParserFault {
             }
             Self::CompletedFunctionRetainsScopes => {
                 "completed function retains loop or block scopes"
+            }
+            Self::CaptureRecordWithoutChild => {
+                "a capture record names no local descriptor of an unshared child"
             }
             Self::NamedFunctionTargetNotVariable => "a named function target must be a variable",
             Self::EmptyReturnList => "return emission requires a nonempty expression list",

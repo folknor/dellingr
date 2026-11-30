@@ -393,8 +393,8 @@ fn numeric_loop_region_with_branches_matches_canonical_dispatch_at_every_budget(
 
 /// A caller looping over a numeric helper. `{twin}` is spliced at the top of
 /// the helper: a free boolean load there keeps it off the leaf path without
-/// changing any charge. (An upvalue read would not: a leaf takes one as a
-/// field receiver it never uses.)
+/// changing any charge. (An unread upvalue load would not: a leaf takes it
+/// as a field receiver it never uses, or as a number read at entry.)
 fn leaf_program(twin: &str) -> String {
     format!(
         r#"
@@ -439,6 +439,89 @@ fn numeric_leaf_matches_canonical_call_at_every_budget() {
             );
         }
     }
+}
+
+/// Closures reading number captures, created and called per iteration
+/// (value captures), through a cell still open on the caller (`n`, written
+/// so it is captured by reference) and through a closed one (`g`). `{twin}`
+/// keeps each callee off the leaf path.
+fn captured_leaf_program(twin: &str) -> String {
+    format!(
+        r#"
+        local function make(x)
+            return function(y)
+                {twin}
+                return x * 2 - y
+            end
+        end
+        function run()
+            local sum, last, k = 0.5, 0, 0
+            local n = 0
+            n = 1.5
+            peek = function() return sum, last, k end
+            local h = function(y)
+                {twin}
+                return n + y
+            end
+            local g = make(3)
+            for i = 1, 30 do
+                local x = i
+                local f = function(y)
+                    {twin}
+                    return x + y
+                end
+                sum = sum + f(1)
+                last = h(i)
+                k = g(i)
+            end
+            return sum
+        end
+        "#
+    )
+}
+
+#[test]
+fn captured_number_leaf_matches_canonical_call_at_every_budget() {
+    let leaf = support::compile(captured_leaf_program(""));
+    let canonical = support::compile(captured_leaf_program("local _u = false"));
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Add, 3)
+            .with(Charge::Mul, 0),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for budget in -1..=400 {
+            assert_eq!(
+                region_outcome(model, &leaf, budget),
+                region_outcome(model, &canonical, budget),
+                "budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
+/// A captured non-number fails in the callee, at its own line, as
+/// canonical dispatch does.
+#[test]
+fn captured_non_number_leaf_fails_in_the_callee() {
+    let source = |twin: &str| {
+        format!(
+            "local x = {{}}\nlocal function f(y)\n{twin}\nreturn x + y\nend\nfunction run() return f(1) end"
+        )
+    };
+    let outcome = |source: String| {
+        let program = support::compile(source);
+        let mut state = State::builder().build();
+        support::run_program(&mut state, &program);
+        state.get_global("run").expect("run is defined");
+        let error = state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(1))
+            .expect_err("adding a table fails");
+        error.to_string()
+    };
+    assert_eq!(outcome(source("")), outcome(source("local _u = false")));
 }
 
 /// A typed loop calling global numeric leaves, one with a temporary above

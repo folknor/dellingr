@@ -202,49 +202,6 @@ These passes have mid-pass exits, so a value program there needs every
 register materialized at each exit point (a segment rule), not only at the
 pass end. Build it when a registered workload spends time on such a body.
 
-## PERF-009 - Closures created and called once per iteration
-
-Raised by both closure hunters.
-
-**Bottleneck:** each iteration of `closure.lua` resolves the child runtime
-through a hash lookup and clones its `Arc`, opens a capture (binary search of
-the open list, pool slot, vector insert), allocates the closure, runs a full
-Lua call (three reads of the same closure, two records in two vectors,
-atomic refcounts), returns through the caller's `OP_CALL` decode and a value
-slide, then `CLOSE` copies `x` into the cell, and GC later sweeps both. The
-work surrounds one upvalue read and one add. `x` is never written after its
-declaration.
-
-**Redesigns (several, compatible):**
-
-- Codex (rewrite): lower closure creation and its direct calls into the loop
-  as one derived plan: prove where the closure identity can be observed and
-  which binding each capture refers to, pass `x` as an operand and evaluate
-  the callee's add in the caller, removing both heap records, the
-  open/close cycle and the activation. Extend the executable representation
-  so a capture can be an operand and a locally created callee a known
-  prototype; a generic `CLOSURE` arm that still builds the object misses the
-  point.
-- Opus (rewrite): capture immutable locals by value. The parser marks locals
-  never assigned after declaration (nested writes included); their captures
-  become `UpvalueDesc::Value`, copied at `CLOSURE`, read by their own opcode
-  with no open/closed branch, and no `CLOSE` is emitted for a block whose
-  captures are all values. Needs a `FORMAT_VERSION` bump. A speculative
-  follow-up lowers never-escaping local closures to direct prototype calls.
-- Both (local): admit numeric upvalue reads in numeric leaves (today a leaf's
-  `GET_UPVAL` may only define a table receiver), so this callee and small
-  accessor closures run as leaves.
-- Codex (local): defer capture cells until sharing or escape needs one.
-
-**Risks:** the never-assigned analysis must see every assignment form (a
-miss is a silent semantic bug; the verifier should reject writes to value
-captures); escaping, identity-observed and shared mutable captures keep their
-semantics; snapshots record which nested runtimes were instantiated even when
-the closure died, so eliminating the object cannot drop the child runtime's
-first-use effects; allocation pressure moves collection points.
-
-**Classification:** rewrite, high conviction (both, different shapes).
-
 ## PERF-010 - What made `closure` 10% slower
 
 The two closure hunters disagree on attribution; neither measured.
@@ -373,6 +330,25 @@ Left by the commit that replaced the pending batch with `Fuel`
 - Sequence admission is strict (`total < fuel`); admitting a sequence whose
   last positive event crosses the budget would keep more sequences on fast
   paths at the edge.
+
+## PERF-016 - Residue of value captures and captured-number leaves
+
+Left by the commit that captured never-written locals by value and made
+captured-number functions numeric leaves (`closure` 1.9-2.0 s to 1.2-1.3 s):
+
+- A typed loop region does not call a leaf that reads number captures
+  (`NumericLeaf::captures`): its leaf evaluators fill only literal
+  constants. Filling `Constant::Upvalue` slots at region entry needs the
+  callee closure's cells and the region's own written cells kept disjoint.
+  Build when a registered workload calls such a closure from a typed loop.
+- A leaf mixing a number capture with a field receiver is not recognized
+  (the number-capture scan admits no field site). A receiver load would
+  have to clear the register's numeric facts, as `Layout::truth_test` does.
+- A value capture still takes a pool cell: storing the value inline in the
+  closure's capture list would drop the pool slot, its sweep and the
+  indirection, at the cost of a capture-kind test on every upvalue read
+  and a new `Captures` and save encoding. Measure pool traffic on
+  `factory_closure`-like churn first.
 
 ## Accounts added to existing entries
 

@@ -453,3 +453,41 @@ fn nested_vararg_arena_roots_and_releases_each_activation() {
         "#,
     );
 }
+
+/// Value captures (locals never written after their declaration) get a
+/// fresh cell at each closure creation. With a collection due at every
+/// allocation, the cell must survive the collection the closure's own
+/// allocation runs, and a `local function` naming itself must see itself.
+#[test]
+fn value_capture_cells_survive_the_closure_allocation_collection() {
+    let mut state = State::new();
+    install_force_next_gc(&mut state);
+
+    support::eval(
+        &mut state,
+        r#"
+        force_next_gc()
+        local fs = {}
+        for i = 1, 50 do
+            local t = {n = i}
+            local x = i
+            local function fact(k)
+                if k <= 1 then return 1 end
+                return k * fact(k - 1)
+            end
+            fs[i] = function() return t.n + x + fact(3) end
+            local filler = {}
+        end
+        local sum = 0
+        for i = 1, 50 do
+            sum = sum + fs[i]()
+        end
+        return sum
+    "#,
+        1,
+    );
+
+    // Each closure returns 2 * i + 6.
+    assert_eq!(state.to_number(-1).unwrap(), 2.0 * 1275.0 + 300.0);
+    state.pop(1).unwrap();
+}

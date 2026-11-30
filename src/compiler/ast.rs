@@ -26,6 +26,12 @@ pub(super) struct LocalDecl {
     /// A nested function captures this local, so a callback can write it
     /// and its scope's exit must close its upvalue.
     pub(super) captured: bool,
+    /// Some statement writes this local after its declaration: a bare
+    /// assignment target (multiple targets included) or a `function name()`
+    /// declaration onto it, in this function or through a nested function's
+    /// upvalue. A local never written is captured by value
+    /// (`UpvalueDesc::Value`).
+    pub(super) assigned: bool,
 }
 
 /// An expression and whether evaluating it may run script or host code

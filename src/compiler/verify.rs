@@ -289,7 +289,10 @@ pub(crate) fn validate_child(
 ) -> Result<(), BytecodeValidationError> {
     for index in 0..child.upvalues_len() {
         let valid = match child.upvalue(index) {
-            UpvalueDesc::Local(slot) => {
+            // A value capture reads the same register a local capture
+            // opens; it carries no write rule, since nothing relies on its
+            // cell staying unwritten (`UpvalueDesc::Value`).
+            UpvalueDesc::Local(slot) | UpvalueDesc::Value(slot) => {
                 usize::from(slot)
                     < usize::from(parent.num_params()) + usize::from(parent.num_locals())
             }

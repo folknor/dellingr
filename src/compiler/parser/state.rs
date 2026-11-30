@@ -28,6 +28,20 @@ pub(super) struct FuncState<'a> {
     /// have an open upvalue there, so it closes nothing. Never deduplicate by
     /// slot: a later local reusing a slot needs its own entry.
     pub(super) captures: Vec<u8>,
+    /// Each local of this function a direct child captured, by the child's
+    /// index in `chunk.nested`, the child's upvalue index and the local's
+    /// declaration. Read when this function finishes, once every write to
+    /// the local is known, to turn the child's `Local` descriptor of a
+    /// never-written local into `Value`.
+    pub(super) capture_records: Vec<CaptureRecord>,
+}
+
+/// One direct child's capture of a local of the function holding it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CaptureRecord {
+    pub(super) nested: usize,
+    pub(super) upvalue: usize,
+    pub(super) decl: LocalId,
 }
 
 impl FuncState<'_> {
@@ -47,6 +61,7 @@ impl FuncState<'_> {
             loops: Vec::new(),
             block_starts: Vec::new(),
             captures: Vec::new(),
+            capture_records: Vec::new(),
         }
     }
 }

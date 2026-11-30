@@ -699,7 +699,7 @@ fn for_control_function_captures_enclosing_same_named_local() {
         .expect("for control fixture must compile");
     let function = &chunk.nested[0];
 
-    assert_eq!(function.upvalues, vec![UpvalueDesc::Local(0)]);
+    assert_eq!(function.upvalues, vec![UpvalueDesc::Value(0)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,7 +1762,7 @@ fn transitive_capture_indices_follow_first_reference_order() {
     let inner = &middle.nested[0];
     assert_eq!(
         middle.upvalues,
-        vec![UpvalueDesc::Local(1), UpvalueDesc::Local(0)]
+        vec![UpvalueDesc::Value(1), UpvalueDesc::Value(0)]
     );
     assert_eq!(
         inner.upvalues,
@@ -1772,14 +1772,84 @@ fn transitive_capture_indices_follow_first_reference_order() {
 }
 
 #[test]
+fn only_locals_written_after_declaration_are_captured_by_reference() {
+    let desc = |source: &str| {
+        let chunk = parse_unfinalized(source).expect("capture fixture must compile");
+        chunk.nested[0].upvalues[0]
+    };
+    // Never written: copied when the closure is created.
+    assert_eq!(
+        desc("local x = 1; f = function() return x end"),
+        UpvalueDesc::Value(0)
+    );
+    assert_eq!(
+        desc("local x; f = function() return x end"),
+        UpvalueDesc::Value(0)
+    );
+    assert_eq!(
+        desc("local function f() return f end"),
+        UpvalueDesc::Value(0)
+    );
+    assert_eq!(
+        desc("local t = {}; f = function() t.k = 1 end"),
+        UpvalueDesc::Value(0)
+    );
+    // Written by a later statement, before or after the capture.
+    assert_eq!(
+        desc("local x = 1; f = function() return x end; x = 2"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("local x = 1; x = 2; f = function() return x end"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("local x, y; f = function() return x end; y, x = 1, 2"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("local x; f = function() return x end; function x() end"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("local f = 1; f = function() return f end"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("for i = 1, 2 do f = function() return i end; i = 3 end"),
+        UpvalueDesc::Local(3)
+    );
+    // Written through a nested function's upvalue, at any depth.
+    assert_eq!(
+        desc("local x; f = function() x = 1 end"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc("local x; f = function() return function() x = 1 end end"),
+        UpvalueDesc::Local(0)
+    );
+    assert_eq!(
+        desc(
+            "local x; f = function() return x end; g = function() return function() x = 1 end end"
+        ),
+        UpvalueDesc::Local(0)
+    );
+    // A shadowing local's write marks the shadowing declaration only.
+    assert_eq!(
+        desc("local x; f = function() return x end; do local x; x = 1 end"),
+        UpvalueDesc::Value(0)
+    );
+}
+
+#[test]
 fn block_exit_closes_a_shadowed_capture_slot() {
     let chunk = parse_unfinalized(
         "local x; do local x; first = function() return x end end; \
          second = function() return x end",
     )
     .expect("shadowed capture fixture must compile");
-    assert_eq!(chunk.nested[0].upvalues, vec![UpvalueDesc::Local(1)]);
-    assert_eq!(chunk.nested[1].upvalues, vec![UpvalueDesc::Local(0)]);
+    assert_eq!(chunk.nested[0].upvalues, vec![UpvalueDesc::Value(1)]);
+    assert_eq!(chunk.nested[1].upvalues, vec![UpvalueDesc::Value(0)]);
     let closures: Vec<usize> = chunk
         .code
         .iter()

@@ -56,6 +56,7 @@ impl<'a> Parser<'a> {
         match prefix.into_place() {
             Some((place, global)) => {
                 self.mark_global_write(global)?;
+                self.mark_written(&place);
                 self.parse_assign(place)
             }
             None => Err(self.malformed_statement()),
@@ -99,6 +100,7 @@ impl<'a> Parser<'a> {
         match prefix.into_place() {
             Some((place, global)) => {
                 self.mark_global_write(global)?;
+                self.mark_written(&place);
                 Ok(place)
             }
             None => Err(self.malformed_statement()),

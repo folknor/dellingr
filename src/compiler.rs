@@ -27,6 +27,16 @@ pub(crate) enum UpvalueDesc {
     Local(u8),
     /// Capture an upvalue from the immediately enclosing function.
     Upvalue(u8),
+    /// Copy a local variable (its register) of the immediately enclosing
+    /// function into a fresh closed cell when the closure is created. The
+    /// compiler emits it for a local no code writes after its declaration
+    /// (nested functions included), so the copy and a shared open cell
+    /// always hold the same value. It only says how `CLOSURE` initializes
+    /// the cell: the cell is an ordinary one afterwards, and nothing relies
+    /// on it staying unwritten. A slot equal to the `CLOSURE`'s destination
+    /// register (a `local function` capturing its own name) is filled with
+    /// the new closure itself.
+    Value(u8),
 }
 
 /// Compiled, immutable bytecode for a single Lua function (chunk).

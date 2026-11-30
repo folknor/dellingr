@@ -1,3 +1,4 @@
+use super::super::ast::Place;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -30,24 +31,72 @@ impl<'a> Parser<'a> {
         let Some(desc) = self.resolve_in(level - 1, name)? else {
             return Ok(None);
         };
+        let len = self.funcs.frame(level).upvalues.len();
+        if len >= MAX_UPVALUES {
+            return Err(self.error_here(SyntaxError::TooManyUpvalues));
+        }
         if let UpvalueDesc::Local(slot) = desc {
             // Recorded in the frame that owns the local, so its scopes keep
             // the close that gives this capture its own lifetime, and its
-            // code generation knows a callback can write the local.
+            // code generation knows a callback can write the local. The
+            // record names the capturing child by the index it will take in
+            // the owner's nested list: the owner's list grows only when the
+            // child being parsed now finishes.
             let owner = self.funcs.frame_mut(level - 1);
             owner.captures.push(slot);
             if let Some(&id) = owner.local_ids.get(usize::from(slot))
                 && let Some(decl) = owner.decls.get_mut(id as usize)
             {
                 decl.captured = true;
+                let nested = owner.chunk.nested.len();
+                owner.capture_records.push(super::state::CaptureRecord {
+                    nested,
+                    upvalue: len,
+                    decl: id,
+                });
             }
-        }
-        let len = self.funcs.frame(level).upvalues.len();
-        if len >= MAX_UPVALUES {
-            return Err(self.error_here(SyntaxError::TooManyUpvalues));
         }
         let slot = self.bounded_u8(len, MAX_UPVALUES - 1, SyntaxError::TooManyUpvalues)?;
         self.funcs.frame_mut(level).upvalues.push((name, desc));
         Ok(Some(UpvalueDesc::Upvalue(slot)))
+    }
+
+    /// Record that a statement writes the bare target `place`, just resolved
+    /// in the current function: a local's or upvalue's owning declaration,
+    /// found by following upvalue descriptors outward, is then captured by
+    /// reference.
+    pub(super) fn mark_written(&mut self, place: &Place) {
+        let (mut level, mut desc) = match *place {
+            Place::Local(reg) => (self.funcs.current_level(), UpvalueDesc::Local(reg)),
+            Place::Upval(index) => (self.funcs.current_level(), UpvalueDesc::Upvalue(index)),
+            Place::Global(_) | Place::Builtin(_) | Place::Field { .. } | Place::Index { .. } => {
+                return;
+            }
+        };
+        // bounded: one step per enclosing function
+        loop {
+            match desc {
+                UpvalueDesc::Upvalue(index) => {
+                    let Some(&(_, next)) = self.funcs.frame(level).upvalues.get(usize::from(index))
+                    else {
+                        return;
+                    };
+                    if level == 0 {
+                        return;
+                    }
+                    level -= 1;
+                    desc = next;
+                }
+                UpvalueDesc::Local(slot) | UpvalueDesc::Value(slot) => {
+                    let owner = self.funcs.frame_mut(level);
+                    if let Some(&id) = owner.local_ids.get(usize::from(slot))
+                        && let Some(decl) = owner.decls.get_mut(id as usize)
+                    {
+                        decl.assigned = true;
+                    }
+                    return;
+                }
+            }
+        }
     }
 }

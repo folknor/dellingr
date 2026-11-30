@@ -113,7 +113,7 @@ impl State {
     }
 
     /// Run automatic collection using the complete State root set.
-    fn maybe_collect(&mut self) {
+    pub(in crate::vm) fn maybe_collect(&mut self) {
         if self.heap.is_full() {
             self.collect_garbage();
         }

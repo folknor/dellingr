@@ -74,6 +74,12 @@ replays.
   environment is still checked before any Lua runs.
 - `State::load_state` is documented as trusted-input only: authenticate saves
   from untrusted parties before loading.
+- **Replay-visible (saves):** a closure capturing a local that no code writes
+  after its declaration copies the value into a cell of its own when it is
+  created, instead of sharing an open cell with the enclosing frame. Saved
+  bytecode carries a new upvalue descriptor kind, and sibling closures that
+  capture the same never-written local no longer share one saved cell.
+  Results, costs, errors and collection points are unchanged.
 
 ### Added
 
@@ -117,6 +123,9 @@ replays.
   fields, calls to simple numeric functions and methods, and captured-number
   reads and writes run without per-instruction dispatch. Anything the region
   cannot handle hands back to ordinary dispatch at that instruction.
+- A direct call to a small numeric function that reads captured numbers
+  (`function(y) return x + y end`) runs without an activation, and creating
+  a closure over never-written locals opens and closes no shared cell.
 - Lua values are eight bytes, halving stack and table storage.
 - Field reads check the key's last-known position before a full lookup, and
   multi-level `__index` routes are cached.

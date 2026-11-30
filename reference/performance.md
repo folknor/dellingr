@@ -867,6 +867,25 @@ interleaved as A B B A:
 | `arithmetic` | 2.0 s, 2.0 s | 1.8 s, 1.8 s |
 | `method` | 3.3 s, 3.2 s | 2.9 s, 2.9 s |
 
+## Value captures and captured-number leaves, 2026-11-30
+
+A local no code writes after its declaration is captured by value
+(`UpvalueDesc::Value`): `CLOSURE` puts its current value in a fresh closed
+cell instead of searching and inserting into the open-upvalue list, and
+the scope's `CLOSE` then finds nothing open. A function reading only
+parameters and number captures (`function(y) return x + y end`) is a
+numeric leaf: a direct call reads the captures at entry and runs without
+an activation. The closure is still allocated, and every `CLOSE` stays in
+the bytecode. Against b40124f on bygg, `brokkr bench wall`, three matched
+rounds of one iteration, both arms built from commits (invocation
+cfdc47594a8346a69bb3a66d38917c2a):
+
+| Workload | b40124f | Change |
+|---|---|---|
+| `closure` | 1.9-2.0 s | 1.2-1.3 s |
+| `factory_closure` | 4.3-4.4 s | 4.2 s |
+| `closed_mode` | 4.2 s | 4.2 s |
+
 ## Resident-payload GC pacing, 2026-11-17
 
 Measured on bygg with `brokkr bench wall`, using the same pinned workloads

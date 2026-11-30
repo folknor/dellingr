@@ -35,6 +35,7 @@ impl<'a> Parser<'a> {
             Variable::Global(name) => Place::Global(name),
             Variable::Builtin(builtin) => Place::Builtin(builtin),
         };
+        self.mark_written(&target);
         let nested = self.parse_fndef(Some(name.to_string()), false, line)?;
         Ok(Stmt::Function {
             target,

@@ -3289,6 +3289,10 @@ impl SavedUpvalueDesc {
                 out.write_u8(1);
                 out.write_u8(*idx);
             }
+            SavedUpvalueDesc::Value(idx) => {
+                out.write_u8(2);
+                out.write_u8(*idx);
+            }
         }
         Ok(())
     }
@@ -3298,6 +3302,7 @@ impl SavedUpvalueDesc {
         match input.read_u8()? {
             0 => Ok(SavedUpvalueDesc::Local(input.read_u8()?)),
             1 => Ok(SavedUpvalueDesc::Upvalue(input.read_u8()?)),
+            2 => Ok(SavedUpvalueDesc::Value(input.read_u8()?)),
             tag => Err(input.decode_error_at(tag_offset, DecodeReason::InvalidUpvalueTag(tag))),
         }
     }
@@ -4723,6 +4728,7 @@ mod tests {
     fn saved_upvalue_desc_round_trips() {
         roundtrip!(SavedUpvalueDesc, SavedUpvalueDesc::Local(3));
         roundtrip!(SavedUpvalueDesc, SavedUpvalueDesc::Upvalue(9));
+        roundtrip!(SavedUpvalueDesc, SavedUpvalueDesc::Value(4));
     }
 
     #[test]

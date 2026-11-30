@@ -79,6 +79,9 @@ fn write_function(f: &mut fmt::Formatter<'_>, bc: &Bytecode, path: &mut String) 
             match desc {
                 UpvalueDesc::Local(slot) => writeln!(f, "    [{idx}] parent local {slot}")?,
                 UpvalueDesc::Upvalue(up) => writeln!(f, "    [{idx}] parent upvalue {up}")?,
+                UpvalueDesc::Value(slot) => {
+                    writeln!(f, "    [{idx}] parent value {slot}")?;
+                }
             }
         }
     }

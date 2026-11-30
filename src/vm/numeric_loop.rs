@@ -933,6 +933,9 @@ struct Layout {
     /// Upvalues a loop body writes (`SET_UPVAL`), each held in its
     /// `Constant::Upvalue` slot.
     capture_writes: Vec<u16>,
+    /// A leaf scan reads every upvalue load as a number
+    /// (`NumericLeaf::recognize`).
+    number_upvalues: bool,
 }
 
 impl Layout {
@@ -1962,6 +1965,24 @@ impl Layout {
                     // The table bindings are not kept per path, so a load
                     // after the first branch, which may not dominate a use
                     // past a join, refuses.
+                    // In a leaf's second recognition (`NumericLeaf::recognize`)
+                    // every upvalue load is a number read: a copy at the
+                    // load's own operation from the upvalue's constant
+                    // slot, which the call's entry fills from the closure.
+                    // It is a real register definition, so the facts meet
+                    // on it at joins wherever it falls.
+                    Instr::OP_GET_UPVAL if leaf && self.number_upvalues => {
+                        const {
+                            assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
+                        }
+                        let b = self.constant(Constant::Upvalue(inst.b()), None)?;
+                        LoopOp {
+                            kind: OpKind::Copy,
+                            a: self.write(inst.a())?,
+                            b,
+                            c: 0,
+                        }
+                    }
                     Instr::OP_GET_UPVAL if leaf && self.jumps.is_empty() => {
                         const {
                             assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
@@ -2614,6 +2635,11 @@ pub(super) struct NumericLeaf {
     /// The field sites the body reads and stores, in first-use order. A leaf
     /// with none and one result is pure: a typed loop region may call it.
     sites: Box<[FieldSite]>,
+    /// The body reads number upvalues, from `Constant::Upvalue` slots the
+    /// call's entry fills from the called closure. Only a direct call runs
+    /// such a leaf (`State::try_numeric_leaf`); a loop region's call
+    /// declines it, as its leaf evaluators fill only literal constants.
+    pub(super) captures: bool,
     /// The callee's frame size, which admission would reserve.
     max_stack: usize,
 }
@@ -2624,10 +2650,27 @@ impl NumericLeaf {
     /// receiver, must be a parameter: any other is nil at admission, so
     /// canonical execution would fail or return nil, which the plan does not
     /// model.
+    ///
+    /// An upvalue load is first read as a field receiver. A body that does
+    /// not qualify that way is scanned again reading every upvalue load as
+    /// a number and admitting no field site: `x + y` over a captured `x`.
+    /// Such a leaf reads its captures at the call's entry, so only a direct
+    /// call runs it (`State::try_numeric_leaf`); a loop region's call does
+    /// not (`NumericLeaf::captures`).
     pub(super) fn recognize(bytecode: &Bytecode, cost: &CostState) -> Option<Self> {
         if bytecode.is_vararg {
             return None;
         }
+        Self::recognize_as(bytecode, cost, false).or_else(|| {
+            if bytecode.upvalues.is_empty() {
+                return None;
+            }
+            Self::recognize_as(bytecode, cost, true)
+                .filter(|leaf| leaf.sites.is_empty() && leaf.captures)
+        })
+    }
+
+    fn recognize_as(bytecode: &Bytecode, cost: &CostState, number_upvalues: bool) -> Option<Self> {
         // The body runs to the first `RETURN`, which every forward edge of
         // the body must reach: one past it would run code the plan does not
         // model. An earlier `RETURN 0` (a void guard clause) could be taken
@@ -2642,7 +2685,10 @@ impl NumericLeaf {
             .code
             .iter()
             .position(|inst| inst.opcode() == Instr::OP_RETURN)?;
-        let mut layout = Layout::default();
+        let mut layout = Layout {
+            number_upvalues,
+            ..Layout::default()
+        };
         let ret_pc = layout.scan(bytecode, cost, 0, Some(end), Mode::Leaf)?;
         let ret = *bytecode.code.get(ret_pc)?;
         if ret_pc != end || (!layout.jumps.is_empty() && layout.ops.len() > MAX_CONTROL_LEAF_OPS) {
@@ -2663,6 +2709,10 @@ impl NumericLeaf {
             return None;
         }
         let sites = std::mem::take(&mut layout.sites).into_boxed_slice();
+        let captures = layout
+            .constants
+            .iter()
+            .any(|constant| matches!(constant, Constant::Upvalue(_)));
         let tail = Layout::charge(cost, Instr::OP_RETURN, ret_pc);
         let (body, registers) = layout.finish(0, tail)?;
         // bounded: at most MIRROR_SLOTS registers
@@ -2675,6 +2725,7 @@ impl NumericLeaf {
             body,
             result,
             sites,
+            captures,
             max_stack: usize::from(bytecode.max_stack),
         })
     }
@@ -3938,7 +3989,7 @@ impl State {
             let Some(leaf) = closure.runtime.numeric_leaf.as_ref() else {
                 return false;
             };
-            if site.results == 1 && leaf.result.is_none() {
+            if leaf.captures || (site.results == 1 && leaf.result.is_none()) {
                 return false;
             }
             // Parameter 0 of a method call is the receiver, a table.
@@ -4102,7 +4153,7 @@ impl State {
         let closure = self.heap.closure_of(method)?;
         let runtime = &closure.runtime;
         let leaf = runtime.numeric_leaf.as_ref()?;
-        if site.results == 1 && leaf.result.is_none() {
+        if leaf.captures || (site.results == 1 && leaf.result.is_none()) {
             return None;
         }
         let arguments = site.args.len();
@@ -4438,9 +4489,27 @@ impl State {
         }
         // bounded: at most MIRROR_SLOTS constants
         for &(slot, constant) in &body.constants {
-            if let Constant::Number(value) = constant {
-                x[at(slot)] = value;
-            }
+            x[at(slot)] = match constant {
+                Constant::Number(value) => value,
+                // A number upvalue of the called closure, read once: the
+                // body writes no cell and no register a cell may name, so
+                // every load in the body would read this value. An open
+                // cell names a caller register below the call window.
+                Constant::Upvalue(index) => {
+                    let Some(&uv_ref) = closure.upvalues.as_slice().get(usize::from(index)) else {
+                        return false;
+                    };
+                    let value = match self.upvalue_pool.get(uv_ref) {
+                        Upvalue::Open(stack_idx) => self.stack[*stack_idx],
+                        Upvalue::Closed(value) => *value,
+                    };
+                    match value.kind() {
+                        ValKind::Num(n) => n,
+                        _ => return false,
+                    }
+                }
+                Constant::Field { .. } => return false,
+            };
         }
         // The admission test above bounds every path by `body.weight`; the
         // charges added are those of the path run, which per-instruction
@@ -5195,6 +5264,17 @@ mod tests {
             "local s = {} local function f(o) s.c = s.c + 1 return o.w * o.h end"
         ));
         assert!(leaf("local function f() end"));
+        // Number upvalue reads, on any path; the upvalue is filled at entry.
+        assert!(leaf("local x = 1 local function f(y) return x + y end"));
+        assert!(leaf(
+            "local x, z = 1, 2 local function f(y) local a = y if y < 0 then a = x end return a + z end"
+        ));
+        // A capture used as a number and one used as a receiver together,
+        // or one stored through, are no leaf.
+        assert!(!leaf(
+            "local x, s = 1, {} local function f(y) s.c = x + y end"
+        ));
+        assert!(!leaf("local x = 1 local function f(y) x = y return y end"));
         for source in [
             // A receiver used as a number, stored, or returned.
             "local function f(t) t.x = t.x + t end",

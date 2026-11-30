@@ -13,6 +13,8 @@
 //! (`State::admit_lua_call`), so none of these instructions can fail the
 //! stack cap itself.
 
+use std::sync::Arc;
+
 use super::super::error::{ConstructorTableOperation, ErrorKind, InternalFault, TypeError};
 use super::caches::TableKeySlot;
 use super::frame::Frame;
@@ -536,24 +538,68 @@ impl State {
     /// not kept. Reopen only for a workload dominated by closure creation
     /// (captureless closures created and not called would be the case that
     /// gives the lookup its largest share), with a same-binary comparison.
+    ///
+    /// Not creating the closure at all, for a local closure only called
+    /// directly (lowering its body into the caller), was weighed on
+    /// 2026-11-30 and refused: the allocation here is a collection point
+    /// and adds heap pressure, its value stays rooted by the registers it is
+    /// written to, and resolving the runtime is a child's first-use effect
+    /// (literal interning, saved runtime membership). Dropping any of them
+    /// moves collection points, `object_count`, `%p` ids or save contents.
+    /// The call's activation is what goes instead: a callee reading only
+    /// numbers and number captures runs as a numeric leaf
+    /// (`State::try_numeric_leaf`), and a never-written local is captured
+    /// by value, so creating its closure opens and closes no shared cell.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
     pub(super) fn reg_closure(&mut self, frame: &Frame, dst: usize, nested: u16) -> Result<()> {
         let runtime = self.resolve_bytecode_runtime(frame.nested_bytecode(nested))?;
-        let descs = &runtime.bytecode.upvalues;
+        let identity = Arc::as_ptr(&runtime.bytecode) as usize;
+        // The allocation's collection check runs before any capture is
+        // built: a value capture's fresh closed cell is rooted by nothing
+        // until the closure holds it, so no collection may fall between
+        // creating it and publishing the closure. The pending identity keeps
+        // the runtime cached across that check, as `alloc_closure` does.
+        self.in_flight.pending_bytecode_caches.push(identity);
+        self.maybe_collect();
+        let pending = self
+            .in_flight
+            .pending_bytecode_caches
+            .pop()
+            .expect("pending bytecode cache missing after the collection check");
+        debug_assert_eq!(pending, identity);
+        let base = frame.stack_bottom;
+        let mut own_cell = None;
         // Built straight into the closure's list, in descriptor order: none
         // or one capture allocates nothing, more allocate the shared slice
-        // once with no staging buffer.
-        let upvalues = Captures::from_exact(descs.iter().map(|desc| match desc {
-            // A local of the running frame.
-            UpvalueDesc::Local(idx) => {
-                self.find_or_create_upvalue(frame.stack_bottom + *idx as usize)
+        // once with no staging buffer. Nothing from here to the store of
+        // the closure collects.
+        let upvalues = Captures::from_exact(runtime.bytecode.upvalues.iter().map(|desc| {
+            match *desc {
+                // A local of the running frame, shared while it is open.
+                UpvalueDesc::Local(idx) => self.find_or_create_upvalue(base + usize::from(idx)),
+                // A local nothing writes after its declaration: its value
+                // now, in a cell of its own. The destination register is
+                // the closure being created (`local function f` naming
+                // itself), filled in once it exists.
+                UpvalueDesc::Value(idx) => {
+                    let slot = base + usize::from(idx);
+                    let cell = self.upvalue_pool.alloc(Upvalue::Closed(self.stack[slot]));
+                    if slot == dst {
+                        own_cell = Some(cell);
+                    }
+                    cell
+                }
+                // Shared with the running closure.
+                UpvalueDesc::Upvalue(idx) => frame.upvalues.as_slice()[usize::from(idx)],
             }
-            // Shared with the running closure.
-            UpvalueDesc::Upvalue(idx) => frame.upvalues.as_slice()[*idx as usize],
         }));
-        let obj = self.alloc_closure(runtime, upvalues);
-        self.stack[dst] = Val::lua_fn(obj);
+        let obj = self.heap.no_gc_allocator().alloc_lua_fn(runtime, upvalues);
+        let closure = Val::lua_fn(obj);
+        if let Some(cell) = own_cell {
+            *self.upvalue_pool.get_mut(cell) = Upvalue::Closed(closure);
+        }
+        self.stack[dst] = closure;
         Ok(())
     }
 
