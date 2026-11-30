@@ -6,26 +6,6 @@ get deleted as they ship or stop being worth tracking.
 
 ## Next up
 
-### Typed-region mirror state versus canonical register bits
-
-Found while arguing the literal value program (codex spar 01a22e10). Neither
-is known to be Lua-visible; both are gaps between the module doc's claim
-and exact canonical register contents.
-
-- **Raw NaN in the mirror.** Dispatch wraps each arithmetic result in
-  `Val::num`, canonicalizing NaN per write; `eval` in `vm/numeric_loop.rs`
-  keeps the raw result, so `n = 0/0; m = -n` holds two NaNs of opposite
-  sign in the mirror. Publication canonicalizes, so only a later operation
-  that depends on the NaN sign or payload could differ. Check whether any
-  does (`math` functions, rendering, comparisons) before treating it as
-  harmless.
-- **Open capture written only at exit.** A region writing an upvalue whose
-  cell is still open on an enclosing frame's register publishes it at exit
-  (`publish_captures`), while the first-checkpoint flush covers only this
-  frame's registers. A collection at a back edge sees the old number there.
-  Heap roots are identical (numbers either way); exact register contents
-  are not.
-
 ### Cost model 9: choices to confirm before the next release
 
 The ruled event schedule (2026-11-30: "the same work costs the same however

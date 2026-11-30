@@ -55,24 +55,41 @@ fn region_outcome(
     program: &dellingr::Program,
     budget: i64,
 ) -> (bool, u64, [f64; 3]) {
-    region_outcome_at(model, program, budget, None)
+    region_outcome_at(model, program, budget, false)
 }
 
-/// `region_outcome` with the host-set GC threshold `gc_threshold`: 1
-/// collects at every back-edge checkpoint.
+/// `region_outcome`, where with `collecting` the program's `arm()`, called
+/// just before its loop, leaves automatic GC pressure that only a
+/// checkpoint can service: the policy's zero initial threshold is due at
+/// once and arms the poll, so the first poll after it collects. In an
+/// allocation-free region that is its first back-edge checkpoint; a region
+/// whose first pass makes a call hands that call to dispatch instead, and
+/// an `ipairs` loop's first step runs in dispatch, so there the collection
+/// precedes the region. Without `collecting`, `arm()` does
+/// nothing. Pressure set before `run` would not do: `run`'s own
+/// allocations would collect it and raise the threshold past the live
+/// count, and a host-set threshold (`gc_set_threshold`) is manual, which a
+/// checkpoint never services.
 fn region_outcome_at(
     model: &CostModel,
     program: &dellingr::Program,
     budget: i64,
-    gc_threshold: Option<usize>,
+    collecting: bool,
 ) -> (bool, u64, [f64; 3]) {
     let mut state = State::builder()
         .costing(Costing::Metered(model.clone()))
         .build();
-    support::run_program(&mut state, program);
-    if let Some(threshold) = gc_threshold {
-        state.gc_set_threshold(threshold);
+    if collecting {
+        state.push_new_rust_fn(|state| {
+            state.gc_set_policy(0, 0, 1);
+            Ok(0)
+        })
+    } else {
+        state.push_new_rust_fn(|_| Ok(0))
     }
+    .expect("arm is pushed");
+    state.set_global("arm").expect("arm is installed");
+    support::run_program(&mut state, program);
     state.set_cost_budget(budget).expect("the State is metered");
     state.get_global("run").expect("run is defined");
     let completed = match state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
@@ -190,6 +207,57 @@ fn literal_region_matches_canonical_dispatch_at_every_budget() {
     }
 }
 
+/// A loop carrying a NaN, negated every pass, so the region's powers see a
+/// NaN of the sign dispatch never stores. The region's mirror
+/// keeps raw NaN bits where dispatch canonicalizes each write, so this
+/// pins that nothing a region computes from a NaN depends on its sign or
+/// payload: `NaN ^ 0` and `1 ^ NaN` are 1 whatever the NaN, modulo and the
+/// other arithmetic stay NaN, and publication canonicalizes.
+fn nan_region_program(twin: &str) -> String {
+    format!(
+        r#"
+        local up = 0
+        function run()
+            local sum, last, k = 0 / 0, 0, 0
+            peek = function() return sum, last, k end
+            for i = 1, 40 do
+                sum = -sum
+                last = sum ^ 0 + 1 ^ sum + last
+                k = (-sum) % 2 * i - sum
+                sum = sum * -1.5
+                {twin}
+            end
+            return last
+        end
+        "#
+    )
+}
+
+#[test]
+fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
+    let region = support::compile(nan_region_program(""));
+    let canonical = support::compile(nan_region_program("local _u = up"));
+    let bits = |(completed, used, values): (bool, u64, [f64; 3])| {
+        (completed, used, values.map(f64::to_bits))
+    };
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Pow, 4)
+            .with(Charge::Negate, 3),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for budget in -1..=700 {
+            assert_eq!(
+                bits(region_outcome(model, &region, budget)),
+                bits(region_outcome(model, &canonical, budget)),
+                "budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
 /// A loop reading fields of an upvalue table and of a local table it never
 /// writes, besides arithmetic, so it runs as a region with invariant reads.
 fn field_region_program(twin: &str) -> String {
@@ -287,6 +355,7 @@ fn upvalue_write_program(twin: &str, open: bool) -> String {
             peek = function() return sum, wraps, limit end
             local function step()
                 local d = 0
+                arm()
                 for i = 1, 40 do
                     local old = sum
                     sum = sum + i + ys[i]
@@ -299,7 +368,9 @@ fn upvalue_write_program(twin: &str, open: bool) -> String {
                 end
                 return d
             end
-            return step()
+            -- Not `return step()`: a tail call closes `run`'s cells first.
+            local d = step()
+            return d
         end
         "#
     )
@@ -325,10 +396,11 @@ fn numeric_loop_region_writing_upvalues_matches_canonical_dispatch_at_every_budg
                     "budget {budget} under {model:?}, open {open}"
                 );
             }
-            // A collection at every back-edge checkpoint.
+            // A collection at the region's first back-edge checkpoint, while
+            // an open cell still holds its entry number.
             assert_eq!(
-                region_outcome_at(model, &region, i64::MAX, Some(1)),
-                region_outcome_at(model, &canonical, i64::MAX, Some(1)),
+                region_outcome_at(model, &region, i64::MAX, true),
+                region_outcome_at(model, &canonical, i64::MAX, true),
                 "collecting under {model:?}, open {open}"
             );
         }
@@ -1092,6 +1164,7 @@ fn straight_branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
         function run()
             local sum, last, k = 0.5, 0, 0
             peek = function() return sum, last, k + b.x end
+            arm()
             for i = 1, 40 do
                 sum = clamp(sum + i, 30)
                 last = b:pull(i % 5)
@@ -1126,10 +1199,12 @@ fn straight_line_loops_calling_branching_leaves_match_canonical_dispatch_at_ever
                 region_outcome(model, &canonical, budget),
                 "budget {budget} under {model:?}"
             );
+            // Armed pressure makes the region hand its first `clamp` call
+            // to dispatch, whose call admission collects.
             assert_eq!(
-                region_outcome_at(model, &fast, budget, Some(1)),
-                region_outcome_at(model, &canonical, budget, Some(1)),
-                "budget {budget} under {model:?}, collecting at every checkpoint"
+                region_outcome_at(model, &fast, budget, true),
+                region_outcome_at(model, &canonical, budget, true),
+                "budget {budget} under {model:?}, a call under GC pressure"
             );
         }
     }
@@ -1267,7 +1342,8 @@ fn numeric_loop_region_with_records_matches_canonical_dispatch_at_every_budget()
 /// its first store exits before its charge; record 7 is the iterated table
 /// itself; from the second round key 5 holds `true`, which the body skips
 /// but the bind refuses, handing the rest of that loop back. Run with a
-/// collection at every checkpoint too.
+/// collection at the first poll after each `arm()` too, which is the
+/// dispatch step before the region.
 fn ipairs_record_program(twin: &str) -> String {
     format!(
         r#"
@@ -1307,6 +1383,7 @@ fn ipairs_record_program(twin: &str) -> String {
             for round = 1, 3 do
                 if round == 2 then us[5] = true end
                 us[7] = nil
+                arm()
                 for i, u in ipairs(us) do
                     if i ~= 5 then
                         u.x = u.x + u.vx
@@ -1316,6 +1393,7 @@ fn ipairs_record_program(twin: &str) -> String {
                     {twin}
                 end
                 us[7] = us
+                arm()
                 for i, u in ipairs(us) do
                     if i ~= 5 then
                         u.vx = u.vx + 1
@@ -1342,12 +1420,12 @@ fn ipairs_region_with_records_matches_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for gc_threshold in [None, Some(1)] {
+        for collecting in [false, true] {
             for budget in -1..=900 {
                 assert_eq!(
-                    region_outcome_at(model, &region, budget, gc_threshold),
-                    region_outcome_at(model, &canonical, budget, gc_threshold),
-                    "budget {budget} under {model:?}, threshold {gc_threshold:?}"
+                    region_outcome_at(model, &region, budget, collecting),
+                    region_outcome_at(model, &canonical, budget, collecting),
+                    "budget {budget} under {model:?}, collecting {collecting}"
                 );
             }
         }
@@ -1430,7 +1508,7 @@ fn numeric_loop_region_with_keyed_records_matches_canonical_dispatch_at_every_bu
 /// the register then roots, and on record 7 nothing, a raw miss answered by
 /// `__index`, which exits the region at its lookup; the inner loop is
 /// entered once per round, so it runs as a region again after each exit.
-/// Run with a collection at every checkpoint too.
+/// Run with a collection at the first checkpoint after each `arm()` too.
 fn record_test_program(twin: &str) -> String {
     format!(
         r#"
@@ -1455,6 +1533,7 @@ fn record_test_program(twin: &str) -> String {
             end
             us[7] = setmetatable({{ x = 7, speed = 1, dead = false }}, M)
             for round = 1, 3 do
+                arm()
                 for i = 1, 12 do
                     local u = us[i]
                     if u.alive then
@@ -1485,12 +1564,12 @@ fn numeric_loop_region_with_record_tests_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        for gc_threshold in [None, Some(1)] {
+        for collecting in [false, true] {
             for budget in -1..=700 {
                 assert_eq!(
-                    region_outcome_at(model, &region, budget, gc_threshold),
-                    region_outcome_at(model, &canonical, budget, gc_threshold),
-                    "budget {budget} under {model:?}, threshold {gc_threshold:?}"
+                    region_outcome_at(model, &region, budget, collecting),
+                    region_outcome_at(model, &canonical, budget, collecting),
+                    "budget {budget} under {model:?}, collecting {collecting}"
                 );
             }
         }
@@ -1546,8 +1625,9 @@ fn record_test_root_program(twin: &str) -> String {
 }
 
 /// `run()` of `source` under `budget` with a collection at every
-/// checkpoint: whether it completed, the meter, and the live object count
-/// right after it returned, which the roots at its last checkpoint decided.
+/// allocation (a host-set threshold of 1, which checkpoints do not
+/// service) and in each `census`: whether it completed, the meter, and the live object count
+/// right after it returned, which the roots at its last collection decided.
 fn rooted_outcome(
     model: &CostModel,
     program: &dellingr::Program,

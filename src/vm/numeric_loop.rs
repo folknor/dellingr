@@ -80,7 +80,11 @@
 //!   execution would have left in it. After the first checkpoint every
 //!   written slot holds a number on the stack; stale numbers root nothing, so
 //!   later checkpoints see the roots canonical execution would, and `%p`
-//!   identities and collection timing are unchanged.
+//!   identities and collection timing are unchanged. The stack's numbers
+//!   are therefore not canonical execution's bits at a checkpoint, and the
+//!   mirror keeps raw NaNs where dispatch canonicalizes each write; neither
+//!   is observable (`eval` and `State::publish_captures` say why), and
+//!   every published number goes through `Val::num`.
 //! - Charges. Each iteration's fixed weights, body operations then
 //!   `FOR_LOOP`, are debited in one step when their sum fits the live
 //!   balance (`State::cost_fits`: strictly below it, so no charge of the
@@ -4420,7 +4424,14 @@ impl State {
     /// sees the same roots whichever number it holds, and the checkpoint
     /// runs no Lua or host code that could read it. An open cell names a
     /// register of an enclosing frame, below this frame's base, so no
-    /// register publication overwrites it.
+    /// register publication overwrites it, and until the exit that register
+    /// holds the entry's number: the same kind of stale number this frame's
+    /// registers hold after the first checkpoint. Nothing observes it:
+    /// the checkpoint polls the interrupt and may collect, numbers root
+    /// nothing, an interrupt or budget error reads no register, and every
+    /// exit (`Err` included, and every hand-back to dispatch) writes the
+    /// cell before anything else runs. Publishing at every checkpoint would
+    /// match canonical register bits there and change nothing observable.
     fn publish_captures(&mut self, body: &Body, frame: &Frame, x: &[f64], written: u32) {
         let upvalues = frame.upvalues.as_slice();
         // bounded: at most MIRROR_SLOTS written upvalues
@@ -4852,6 +4863,20 @@ fn holds(compare: CompareOp, x: f64, y: f64) -> bool {
     }
 }
 
+/// One mirror operation, on raw `f64`s. Unlike dispatch, which writes each
+/// result through `Val::num`, this stores whatever NaN the hardware
+/// produced (`-x` of a NaN flips its sign), and that is deliberate: nothing a region does
+/// with a mirror value depends on which NaN it is. Arithmetic and `%` keep
+/// a NaN a NaN (`lua_modulo`'s sign fix compares false either way); `pow`
+/// leaves NaN only as `NaN ^ 0` and `1 ^ NaN`, both 1 for every NaN;
+/// compares and the loop test are IEEE, the same for every NaN; an indexed
+/// read of a NaN key misses the array window and canonicalizes through
+/// `Val::num` before the lookup rejects it; pure leaves run this same
+/// function. Every mirror value that leaves (registers, captures, record
+/// stores, iterator values, leaf results) goes through `Val::num`, and no
+/// snapshot can be taken mid-region. Canonicalizing per operation would
+/// add an integer test to every op and change no result
+/// (`nan_region_matches_canonical_dispatch_bits_at_every_budget` pins it).
 #[inline(always)]
 fn eval(op: &LoopOp, x: &[f64; MIRROR_SLOTS]) -> f64 {
     let lhs = x[at(op.b)];
