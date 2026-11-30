@@ -8,7 +8,6 @@
 
 use crate::cost_model::Charge;
 use crate::limits::{MAX_ARGUMENTS, MAX_FIXED_ARGS, MAX_FIXED_RESULTS, MAX_RESULTS};
-use crate::numeral::{lua_add, lua_div, lua_modulo, lua_mul, lua_sub};
 
 // The compiler caps fixed call arguments and results one below their runtime
 // count ceilings. A return may still name MAX_RESULTS fixed values; only
@@ -254,6 +253,14 @@ pub(crate) enum OpcodeCharge {
     /// may declare it (checked below), because only its operand encodes an
     /// element count.
     PerElement(Charge),
+    /// One unit of the charge per boundary between the operands it joins:
+    /// operand count minus one. Only `CONCAT` may declare it (checked
+    /// below), because only its operand encodes an operand count. Its arm
+    /// also charges one `NumberToText` per number operand, which only the
+    /// run can see, and admits the whole instruction's events in one step
+    /// when they fit the pending batch, else one unit at a time
+    /// (`Frame::charge_concat`).
+    PerJoin(Charge),
 }
 
 /// The operand layout of an opcode, which fixes the reserved bits and the
@@ -321,8 +328,6 @@ enum PoolField {
 struct OpcodeMetadata {
     layout: Layout,
     charge: OpcodeCharge,
-    arithmetic: Option<fn(f64, f64) -> f64>,
-    foldable: bool,
     pool: Option<(OperandPool, PoolField)>,
 }
 
@@ -335,20 +340,9 @@ macro_rules! opcode_pool {
     };
 }
 
-macro_rules! opcode_arithmetic {
-    () => {
-        (None, false)
-    };
-    ($arithmetic:path, $foldable:literal) => {{
-        let arithmetic: fn(f64, f64) -> f64 = $arithmetic;
-        (Some(arithmetic), $foldable)
-    }};
-}
-
 // Explicit numbers are snapshot data. Every opcode declares its operand
 // layout (which fixes its reserved bits), how it charges (`OpcodeCharge`,
-// naming the cost-registry charge when costed), and, for the
-// arithmetic forms, the function the constant folder and the dispatch share.
+// naming the cost-registry charge when costed).
 // Pool descriptors also drive verification and disassembly without changing encoding.
 macro_rules! opcode_rows {
     ($callback:ident) => {
@@ -362,9 +356,9 @@ macro_rules! opcode_rows {
             OP_SET_UPVAL = 6, Ab, Free {Upvalue, B};
             OP_CLOSE = 7, A, Free;
             OP_GET_GLOBAL = 8, Abd, Free {String, B};
-            OP_SET_GLOBAL = 9, Abd, Free {String, B};
+            OP_SET_GLOBAL = 9, Abd, Once(TableWrite) {String, B};
             OP_GET_BUILTIN = 10, Ab, Free;
-            OP_SET_BUILTIN = 11, Ab, Free;
+            OP_SET_BUILTIN = 11, Ab, Once(TableWrite);
             OP_NEW_TABLE = 12, A, Once(NewTable);
             OP_NEW_TABLE_PRESIZED = 13, Ab, Once(NewTable);
             OP_NEW_TABLE_TEMPLATE = 14, Ab, Once(NewTable) {Template, B};
@@ -377,28 +371,28 @@ macro_rules! opcode_rows {
             OP_INIT_INDEX = 21, Abc, Once(TableWrite);
             OP_SET_LIST = 22, Abc, PerElement(ArrayElement);
             OP_SELF = 23, Abcd, Free {String, C};
-            OP_ADD_RR = 24, Abc, Once(Add) [lua_add, true];
-            OP_ADD_RK = 25, Abc, Once(Add) [lua_add, true] {Number, C};
-            OP_ADD_KR = 26, Abc, Once(Add) [lua_add, true] {Number, B};
-            OP_SUB_RR = 27, Abc, Once(Sub) [lua_sub, true];
-            OP_SUB_RK = 28, Abc, Once(Sub) [lua_sub, true] {Number, C};
-            OP_SUB_KR = 29, Abc, Once(Sub) [lua_sub, true] {Number, B};
-            OP_MUL_RR = 30, Abc, Once(Mul) [lua_mul, true];
-            OP_MUL_RK = 31, Abc, Once(Mul) [lua_mul, true] {Number, C};
-            OP_MUL_KR = 32, Abc, Once(Mul) [lua_mul, true] {Number, B};
-            OP_DIV_RR = 33, Abc, Once(Div) [lua_div, true];
-            OP_DIV_RK = 34, Abc, Once(Div) [lua_div, true] {Number, C};
-            OP_DIV_KR = 35, Abc, Once(Div) [lua_div, true] {Number, B};
-            OP_MOD_RR = 36, Abc, Once(Mod) [lua_modulo, true];
-            OP_MOD_RK = 37, Abc, Once(Mod) [lua_modulo, true] {Number, C};
-            OP_MOD_KR = 38, Abc, Once(Mod) [lua_modulo, true] {Number, B};
-            OP_POW_RR = 39, Abc, Once(Pow) [crate::crmath::pow, false];
-            OP_POW_RK = 40, Abc, Once(Pow) [crate::crmath::pow, false] {Number, C};
-            OP_POW_KR = 41, Abc, Once(Pow) [crate::crmath::pow, false] {Number, B};
+            OP_ADD_RR = 24, Abc, Once(Add);
+            OP_ADD_RK = 25, Abc, Once(Add) {Number, C};
+            OP_ADD_KR = 26, Abc, Once(Add) {Number, B};
+            OP_SUB_RR = 27, Abc, Once(Sub);
+            OP_SUB_RK = 28, Abc, Once(Sub) {Number, C};
+            OP_SUB_KR = 29, Abc, Once(Sub) {Number, B};
+            OP_MUL_RR = 30, Abc, Once(Mul);
+            OP_MUL_RK = 31, Abc, Once(Mul) {Number, C};
+            OP_MUL_KR = 32, Abc, Once(Mul) {Number, B};
+            OP_DIV_RR = 33, Abc, Once(Div);
+            OP_DIV_RK = 34, Abc, Once(Div) {Number, C};
+            OP_DIV_KR = 35, Abc, Once(Div) {Number, B};
+            OP_MOD_RR = 36, Abc, Once(Mod);
+            OP_MOD_RK = 37, Abc, Once(Mod) {Number, C};
+            OP_MOD_KR = 38, Abc, Once(Mod) {Number, B};
+            OP_POW_RR = 39, Abc, Once(Pow);
+            OP_POW_RK = 40, Abc, Once(Pow) {Number, C};
+            OP_POW_KR = 41, Abc, Once(Pow) {Number, B};
             OP_UNM = 42, Ab, Once(Negate);
             OP_NOT = 43, Ab, Free;
             OP_LEN = 44, Ab, Free;
-            OP_CONCAT = 45, Abc, Free;
+            OP_CONCAT = 45, Abc, PerJoin(Join);
             OP_LT = 46, Abc, Free;
             OP_LE = 47, Abc, Free;
             OP_GT = 48, Abc, Free;
@@ -415,7 +409,7 @@ macro_rules! opcode_rows {
             OP_TEST_FALSE = 59, Aj, Free;
             OP_TEST_TRUE = 60, Aj, Free;
             OP_FOR_PREP = 61, Aj, Free;
-            OP_FOR_LOOP = 62, Aj, Free;
+            OP_FOR_LOOP = 62, Aj, Once(Add);
             OP_TFOR_CALL = 63, Abd, Free;
             OP_TFOR_LOOP = 64, Aj, Free;
             OP_CALL = 65, Abcd, Free;
@@ -441,7 +435,7 @@ macro_rules! define_opcodes {
     (
         $(
             $name:ident = $number:literal, $layout:ident, $charging:ident $(($charge:ident))?
-                $([$arithmetic:path, $foldable:literal])? $({$pool:ident, $field:ident})?;
+                $({$pool:ident, $field:ident})?;
         )+
     ) => {
         impl Instr {
@@ -451,8 +445,6 @@ macro_rules! define_opcodes {
                 let mut entries = [None; 256];
                 $(
                     assert!(entries[$number].is_none());
-                    let (arithmetic, foldable) =
-                        opcode_arithmetic!($($arithmetic, $foldable)?);
                     let charge = OpcodeCharge::$charging $((Charge::$charge))?;
                     // Static analysis reads a PerElement count from the
                     // SET_LIST operand, and dispatch charges elements only in
@@ -461,11 +453,14 @@ macro_rules! define_opcodes {
                         !matches!(charge, OpcodeCharge::PerElement(_))
                             || $number == Self::OP_SET_LIST
                     );
+                    // Likewise a PerJoin count is CONCAT's operand count.
+                    assert!(
+                        !matches!(charge, OpcodeCharge::PerJoin(_))
+                            || $number == Self::OP_CONCAT
+                    );
                     entries[$number] = Some(OpcodeMetadata {
                         layout: Layout::$layout,
                         charge,
-                        arithmetic,
-                        foldable,
                         pool: opcode_pool!($($pool, $field)?),
                     });
                 )+
@@ -531,28 +526,13 @@ impl Instr {
         }
     }
 
-    /// The arithmetic function of a foldable arithmetic opcode.
-    pub(crate) fn arithmetic_fn(opcode: u8) -> Option<fn(f64, f64) -> f64> {
-        match Self::OPCODES[opcode as usize] {
-            Some(metadata) if metadata.foldable => metadata.arithmetic,
-            _ => None,
-        }
-    }
-
-    /// The arithmetic function of any arithmetic opcode, `^` included.
-    pub(crate) fn arithmetic_op(opcode: u8) -> Option<fn(f64, f64) -> f64> {
-        match Self::OPCODES[opcode as usize] {
-            Some(metadata) => metadata.arithmetic,
-            None => None,
-        }
-    }
-
     /// The charge an opcode makes once per execution, or `None` when it has
-    /// no `Once` charge. `SET_LIST` charges per element instead and has none.
+    /// no `Once` charge. `SET_LIST` charges per element and `CONCAT` per
+    /// join instead, and have none.
     pub(crate) const fn fixed_charge(opcode: u8) -> Option<Charge> {
         match Self::charging(opcode) {
             OpcodeCharge::Once(charge) => Some(charge),
-            OpcodeCharge::PerElement(_) | OpcodeCharge::Free => None,
+            OpcodeCharge::PerElement(_) | OpcodeCharge::PerJoin(_) | OpcodeCharge::Free => None,
         }
     }
 
@@ -560,16 +540,27 @@ impl Instr {
     /// declaration so dispatch and static analysis cannot disagree.
     pub(crate) const SET_LIST_ELEMENT_CHARGE: Charge = match Self::charging(Self::OP_SET_LIST) {
         OpcodeCharge::PerElement(charge) => charge,
-        OpcodeCharge::Once(_) | OpcodeCharge::Free => {
+        OpcodeCharge::Once(_) | OpcodeCharge::PerJoin(_) | OpcodeCharge::Free => {
             panic!("SET_LIST declares a per-element charge")
         }
     };
 
+    /// The charge `CONCAT` makes per join, read from its declaration so
+    /// dispatch and static analysis cannot disagree.
+    pub(crate) const CONCAT_JOIN_CHARGE: Charge = match Self::charging(Self::OP_CONCAT) {
+        OpcodeCharge::PerJoin(charge) => charge,
+        OpcodeCharge::Once(_) | OpcodeCharge::PerElement(_) | OpcodeCharge::Free => {
+            panic!("CONCAT declares a per-join charge")
+        }
+    };
+
     /// The charge and unit count this instruction makes, as static analysis
-    /// sees it: one unit of a `Once` charge, or the encoded element count of
-    /// a `SET_LIST`. An open SET_LIST counts zero units statically; execution
-    /// charges the live list length instead. Native charges are not
-    /// included. `None` for a free instruction.
+    /// sees it: one unit of a `Once` charge, the encoded element count of a
+    /// `SET_LIST`, or the joins of a `CONCAT`. An open SET_LIST counts zero
+    /// units statically; execution charges the live list length instead. A
+    /// `CONCAT`'s number-to-text conversions depend on its operands' runtime
+    /// types and are not included, nor are native charges. `None` for a free
+    /// instruction.
     pub(crate) const fn static_units(self) -> Option<(Charge, u64)> {
         match Self::charging(self.opcode()) {
             OpcodeCharge::Free => None,
@@ -578,6 +569,7 @@ impl Instr {
                 Some(count) => Some((charge, count as u64)),
                 None => Some((charge, 0)),
             },
+            OpcodeCharge::PerJoin(charge) => Some((charge, (self.c() as u64).saturating_sub(1))),
         }
     }
 }
@@ -624,17 +616,6 @@ impl ArithOp {
                 ArithOperands::RegConst => 1,
                 ArithOperands::ConstReg => 2,
             }
-    }
-
-    /// The function the dispatch and the constant folder apply.
-    pub(crate) fn function(self) -> fn(f64, f64) -> f64 {
-        Instr::arithmetic_op(self.base()).expect("every arithmetic row declares its function")
-    }
-
-    /// Whether the constant folder may evaluate this operator. `^` is never
-    /// folded: a folded literal is free while a runtime `^` is charged.
-    pub(crate) fn foldable(self) -> bool {
-        Instr::arithmetic_fn(self.base()).is_some()
     }
 
     /// Decode an arithmetic opcode into its operator and operand kinds.
@@ -1379,17 +1360,16 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_opcodes_round_trip_and_share_one_function_per_operator() {
-        type ArithFn = fn(f64, f64) -> f64;
-        let operators: [(ArithOp, ArithFn); 6] = [
-            (ArithOp::Add, crate::numeral::lua_add),
-            (ArithOp::Sub, crate::numeral::lua_sub),
-            (ArithOp::Mul, crate::numeral::lua_mul),
-            (ArithOp::Div, crate::numeral::lua_div),
-            (ArithOp::Mod, crate::numeral::lua_modulo),
-            (ArithOp::Pow, crate::crmath::pow),
+    fn arithmetic_opcodes_round_trip() {
+        let operators = [
+            ArithOp::Add,
+            ArithOp::Sub,
+            ArithOp::Mul,
+            ArithOp::Div,
+            ArithOp::Mod,
+            ArithOp::Pow,
         ];
-        for (op, expected) in operators {
+        for op in operators {
             for operands in [
                 ArithOperands::RegReg,
                 ArithOperands::RegConst,
@@ -1397,13 +1377,6 @@ mod tests {
             ] {
                 let opcode = op.opcode(operands);
                 assert_eq!(ArithOp::decode(opcode), Some((op, operands)));
-                let actual = Instr::arithmetic_op(opcode).expect("arithmetic row");
-                assert_eq!(actual(4.5, -2.0).to_bits(), expected(4.5, -2.0).to_bits());
-                assert_eq!(
-                    Instr::arithmetic_fn(opcode).is_some(),
-                    op != ArithOp::Pow,
-                    "only ^ is unfoldable"
-                );
             }
         }
         assert!(ArithOp::decode(Instr::OP_UNM).is_none());

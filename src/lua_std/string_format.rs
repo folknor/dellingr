@@ -69,7 +69,9 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
     // takes `&mut State`, so only offsets live across a re-entry. A numeric
     // template is coerced once into an owned buffer.
     let coerced_template = if state.typ(1) == LuaType::Number {
-        Some(state.bytes_with_default_string_coercion(1)?)
+        let template = state.bytes_with_default_string_coercion(1)?;
+        state.charge(Charge::NumberToText, 1)?;
+        Some(template)
     } else {
         None
     };
@@ -77,16 +79,20 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
     let argument_count = state.get_top();
     let mut output = state.take_result_buffer();
     let mut argument = 1usize;
-    // Charges (docs/budget.md, "String costs"): 1 per directive, admitted
-    // after the directive parses and validates and before its argument is
-    // rendered (so before any `__tostring`), and 1 for a call with no
-    // directive, charged once it has succeeded. Literal text, `%%` escapes
-    // and every byte read or produced are free. The pending literal run
-    // `literal_start..cursor` is flushed before every `%` polls and at the
-    // end. A `%%` escape is literal text: after its poll the run restarts at
-    // its second `%`, and it never becomes a directive.
+    // Charges (docs/budget.md, "String costs"): each directive charges the
+    // events its conversion performs as it renders (`format_argument`), and
+    // the call charges one `Join` per boundary between its pieces once the
+    // output is built, one unit at a time. The pieces are the template's
+    // grammar: each maximal literal run, `%%` escapes inside it, and each
+    // directive, even one that renders nothing. Bytes read or produced are
+    // free. The pending literal run `literal_start..cursor` is flushed
+    // before every `%` polls and at the end. A `%%` escape is literal text:
+    // after its poll the run restarts at its second `%`, and it never
+    // becomes a directive.
     let mut literal_start = 0usize;
     let mut cursor = 0usize;
+    let mut pieces = 0u64;
+    let mut in_literal = false;
 
     // bounded: one pass over the capped format string's bytes. Each `%`
     // polls before its directive is parsed and its argument rendered.
@@ -96,7 +102,12 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
             break;
         };
         cursor += offset;
-        append_literal(&mut output, &bytes[literal_start..cursor], template_len)?;
+        let run = &bytes[literal_start..cursor];
+        if !run.is_empty() && !in_literal {
+            pieces += 1;
+            in_literal = true;
+        }
+        append_literal(&mut output, run, template_len)?;
         state.poll_interrupt()?;
         if bytes.get(cursor + 1) == Some(&b'%') {
             literal_start = cursor + 1;
@@ -111,7 +122,8 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
 
         let (directive, next) = parse_directive(state, bytes, cursor)?;
         validate_directive(state, bytes, &directive)?;
-        state.charge(Charge::StringFormat, 1)?;
+        pieces += 1;
+        in_literal = false;
         crate::native_call!(
             "format->format_argument",
             format_argument(state, argument, &directive, &mut output)
@@ -120,10 +132,12 @@ pub(crate) fn format(state: &mut State) -> Result<u8> {
         cursor = next;
     }
     let bytes = template(state, coerced_template.as_deref())?;
-    append_literal(&mut output, &bytes[literal_start..], template_len)?;
-    if argument == 1 {
-        state.charge(Charge::StringFormat, 1)?;
+    let run = &bytes[literal_start..];
+    if !run.is_empty() && !in_literal {
+        pieces += 1;
     }
+    append_literal(&mut output, run, template_len)?;
+    state.charge_units(Charge::Join, pieces.saturating_sub(1))?;
 
     // A template with no `%` is not returned as slot 1 itself: the result
     // is interned after `set_top(0)`, so the allocation policy may collect
@@ -381,40 +395,55 @@ fn format_argument(
     match directive.conversion {
         Conversion::Char => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToByte, 1)?;
             let byte = char_byte(integer);
             pad_bytes(out, &[byte], directive.width, directive.flags.left)
         }
         Conversion::SignedDecimal => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_signed_integer(out, integer, directive)
         }
         Conversion::UnsignedDecimal => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_unsigned_integer(out, unsigned_integer_bits(integer), 10, false, directive)
         }
         Conversion::Octal => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_unsigned_integer(out, unsigned_integer_bits(integer), 8, false, directive)
         }
         Conversion::HexLower => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_unsigned_integer(out, unsigned_integer_bits(integer), 16, false, directive)
         }
         Conversion::HexUpper => {
             let integer = integer_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_unsigned_integer(out, unsigned_integer_bits(integer), 16, true, directive)
         }
         Conversion::Float(kind) => {
             let number = number_argument(state, idx, argument)?;
+            state.charge(Charge::NumberToText, 1)?;
             format_float(out, number, directive, kind)
         }
         Conversion::String => {
-            // The rendering and the bytes kept are free; the directive's one
-            // unit was charged before rendering.
+            // A string renders as itself, free; a number, the argument's own
+            // or a `__tostring` result, is one `NumberToText`, charged after
+            // any handler ran as `tostring(x)` would; a precision keeps a
+            // prefix, one `Substring`.
             let rendering = crate::native_call!(
                 "format_argument->tostring_rendering",
                 state.tostring_rendering(idx)
             )?;
+            if matches!(rendering, TostringRendering::Number(_)) {
+                state.charge(Charge::NumberToText, 1)?;
+            }
+            if directive.precision.is_some() {
+                state.charge(Charge::Substring, 1)?;
+            }
             match rendering {
                 TostringRendering::Itself => {
                     format_string_rendering(state, out, state.to_bytes(idx)?, directive, argument)
@@ -502,6 +531,8 @@ fn number_argument(state: &mut State, idx: isize, argument: usize) -> Result<f64
     match state.typ(idx) {
         LuaType::Number => state.to_number(idx),
         LuaType::String => {
+            // A parse attempt, successful or not, as `tonumber` charges it.
+            state.charge(Charge::TextToNumber, 1)?;
             let number = parse_lua_numeral(state.to_bytes(idx)?);
             number.ok_or_else(|| {
                 format_arg_type_error(state, argument, LuaType::Number, Some(LuaType::String))
@@ -896,9 +927,17 @@ fn pad_bytes(out: &mut Vec<u8>, bytes: &[u8], width: Option<u8>, left: bool) -> 
 }
 
 fn quote_argument(state: &mut State, idx: isize, argument: usize, out: &mut Vec<u8>) -> Result<()> {
+    // Quoting a string is the published `FormatQuote` unit; a number's
+    // literal is a `NumberToText`; `nil` and booleans write a fixed word.
     let bytes: &[u8] = match state.typ(idx) {
-        LuaType::String => return quote_string(out, state.to_bytes(idx)?),
-        LuaType::Number => return quote_number(out, state.to_number(idx)?),
+        LuaType::String => {
+            state.charge(Charge::FormatQuote, 1)?;
+            return quote_string(out, state.to_bytes(idx)?);
+        }
+        LuaType::Number => {
+            state.charge(Charge::NumberToText, 1)?;
+            return quote_number(out, state.to_number(idx)?);
+        }
         LuaType::Boolean => {
             if state.to_boolean(idx) {
                 b"true"

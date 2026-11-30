@@ -1177,8 +1177,8 @@ impl Generator<'_> {
         };
         let (operands, b, c, left) = match (left, rhs) {
             (Val::Num(lhs), Val::Num(rhs_idx)) => {
-                // A fold the parser refused (NaN, negative zero, full pool):
-                // the operation stays charged at runtime.
+                // Two literal operands: the parser never folds, so the
+                // operation runs, and is charged, at runtime.
                 let reg = self.next_reg(Val::Num(lhs))?;
                 (ArithOperands::RegConst, reg, rhs_idx, Val::Reg(reg))
             }

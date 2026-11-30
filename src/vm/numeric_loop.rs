@@ -146,8 +146,12 @@
 //!   nil under a metatable, an invalid control) or a value the body reads
 //!   as a number that is none resumes canonical dispatch at `TFOR_CALL`,
 //!   which only read. The value holds a mirror slot only when the body
-//!   names it; otherwise any value goes to the stack. Both instructions are
-//!   free, so charges are the body's. A value the body uses as a record
+//!   names it; otherwise any value goes to the stack. `TFOR_LOOP` is free;
+//!   the step's charge is `TFOR_CALL`'s index advance, one `Add` at its
+//!   cursor, made once the step is known to complete in the region (a
+//!   yield it can take, or exhaustion) and before any result is written, so
+//!   a step handed back to `TFOR_CALL` is charged there once. A value the
+//!   body uses as a record
 //!   (`for _, u in ipairs(us) do u.x = u.x + u.vx end`) is bound afresh
 //!   from its stack slot by the pass's first operation (`OpKind::Bind`),
 //!   so the record is defined in its own pass like any other and no record
@@ -173,6 +177,7 @@ use super::object::{TablePtr, Upvalue};
 use super::table::SlotRef;
 use crate::compiler::Bytecode;
 use crate::cost_meter::CostState;
+use crate::cost_model::Charge;
 use crate::instr::{ArgCount, ArithOp, ArithOperands, CompareOp, Instr, RetCount};
 use crate::limits::{MAX_CALL_DEPTH, MAX_METAMETHOD_DEPTH, MAX_STACK_SIZE};
 use crate::numeral::{lua_add, lua_div, lua_modulo, lua_mul, lua_sub};
@@ -2421,7 +2426,11 @@ impl NumericLoop {
                     return None;
                 }
             }
-            let tail = Layout::charge(cost, Instr::OP_TFOR_LOOP, step_pc);
+            // The step's charge is TFOR_CALL's index advance, one `Add` at
+            // its cursor (`TFOR_LOOP` is free); `run_control_region`
+            // charges it once the step is known to complete in the region.
+            const _: () = assert!(Instr::fixed_charge(Instr::OP_TFOR_LOOP).is_none());
+            let tail = (call + 1, cost.weight(Charge::Add));
             let (body, registers) = layout.finish(2, tail)?;
             let value = value
                 .and_then(|value| registers.iter().position(|&r| r == value))
@@ -3486,17 +3495,25 @@ impl State {
             let fast =
                 !slow && (weight == 0 || weight < self.cost_flush_at().saturating_sub(*local_cost));
             let (cursor, charge) = body.tail;
-            if charge != 0 {
-                if fast {
-                    *local_cost += charge;
-                    #[cfg(feature = "cost-check-interval")]
-                    crate::cost_meter::interval_test::record(cursor, charge);
-                } else {
-                    *ip = cursor;
-                    if let Err(error) = self.charge_dispatch(local_cost, cursor, charge) {
-                        break Err(error);
+            // The tail charge: one unit of what the pass's step charges. A
+            // numeric step's `FOR_LOOP` is charged here, before its add; an
+            // `ipairs` step's index advance (`Add`, at `TFOR_CALL`) only
+            // once the step is known to complete here, below.
+            let mut charge_tail = |state: &mut Self, ip: &mut usize| -> Result<()> {
+                if charge != 0 {
+                    if fast {
+                        *local_cost += charge;
+                        #[cfg(feature = "cost-check-interval")]
+                        crate::cost_meter::interval_test::record(cursor, charge);
+                    } else {
+                        *ip = cursor;
+                        state.charge_dispatch(local_cost, cursor, charge)?;
                     }
                 }
+                Ok(())
+            };
+            if !IPAIRS && let Err(error) = charge_tail(self, ip) {
+                break Err(error);
             }
 
             if IPAIRS
@@ -3507,13 +3524,18 @@ impl State {
                 } = region.head
             {
                 // TFOR_CALL's step from the mirror's control, then its
-                // TFOR_LOOP. A step the callback must make resumes canonical
-                // dispatch at TFOR_CALL, which only read so far.
+                // TFOR_LOOP. A step the callback must make, or whose value
+                // the body cannot take, resumes canonical dispatch at
+                // TFOR_CALL, which only read so far and charged nothing: the
+                // canonical step makes and charges it.
                 let table = ipairs_table.expect("an ipairs region resolved its table at entry");
                 let results = base + usize::from(first) + 3;
                 let (key, value) = match self.ipairs_step(table, x[0]) {
                     IpairsStep::Yield(key, value) => (key, value),
                     IpairsStep::Exhausted => {
+                        if let Err(error) = charge_tail(self, ip) {
+                            break Err(error);
+                        }
                         *ip = step_pc + 1;
                         exhausted = Some((results, vars));
                         break Ok(());
@@ -3523,11 +3545,20 @@ impl State {
                         break Ok(());
                     }
                 };
-                if let Some(slot) = value_slot {
-                    let ValKind::Num(n) = value.kind() else {
-                        *ip = region.prep;
-                        break Ok(());
-                    };
+                let number = match value_slot {
+                    Some(_) => {
+                        let ValKind::Num(n) = value.kind() else {
+                            *ip = region.prep;
+                            break Ok(());
+                        };
+                        Some(n)
+                    }
+                    None => None,
+                };
+                if let Err(error) = charge_tail(self, ip) {
+                    break Err(error);
+                }
+                if let (Some(slot), Some(n)) = (value_slot, number) {
                     x[at(slot)] = n;
                     written |= 1 << slot;
                 }

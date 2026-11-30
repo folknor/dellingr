@@ -1,8 +1,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-// The constant folder and runtime dispatch use the arithmetic functions
-// declared with each opcode in `instr.rs`.
+// Runtime dispatch calls the shared arithmetic definitions (`numeral`).
 use crate::numeral::{lua_add, lua_div, lua_modulo, lua_mul, lua_sub};
 
 use super::super::error::Error;
@@ -12,6 +11,7 @@ use super::Instr;
 use super::Result;
 use super::State;
 use super::Val;
+use super::eval_control::FastStep;
 use super::object::{Captures, UpvalueRef};
 use crate::cost_model::Charge;
 use crate::instr::{ArgCount, CompareOp, RetCount};
@@ -303,6 +303,49 @@ impl Frame {
         Ok(())
     }
 
+    /// Charge a `CONCAT` of the `count` registers from `first`: one
+    /// `NumberToText` per number operand, left to right, then its
+    /// `count - 1` joins (`Instr::CONCAT_JOIN_CHARGE`), each event one unit
+    /// as if made by its own operation. When their weighted sum fits below
+    /// the flush threshold it joins the pending batch at once, which nothing
+    /// below the threshold can refuse; otherwise the batch is settled and
+    /// the events are admitted one unit at a time, so a run that reaches the
+    /// budget stops at the event a split chain or an explicit `tostring`
+    /// would. Out of line: it runs once per concatenation, and its
+    /// temporaries stay out of the dispatch frame.
+    #[inline(never)]
+    fn charge_concat(
+        state: &mut State,
+        local_cost: &mut u64,
+        #[cfg(feature = "cost-check-interval")] ip: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<()> {
+        let numbers = state.stack[first..first + count]
+            .iter()
+            .filter(|value| value.as_num().is_some())
+            .count() as u64;
+        let joins = count.saturating_sub(1) as u64;
+        let total = state
+            .cost
+            .cost(Charge::NumberToText, numbers)
+            .saturating_add(state.cost.cost(Instr::CONCAT_JOIN_CHARGE, joins));
+        if total == 0 {
+            return Ok(());
+        }
+        let next = (*local_cost).saturating_add(total);
+        if next < state.cost_flush_at() {
+            *local_cost = next;
+        } else {
+            Self::flush_local_cost(state, local_cost)?;
+            state.charge_units(Charge::NumberToText, numbers)?;
+            state.charge_units(Instr::CONCAT_JOIN_CHARGE, joins)?;
+        }
+        #[cfg(feature = "cost-check-interval")]
+        crate::cost_meter::interval_test::record(ip, total);
+        Ok(())
+    }
+
     /// Continue a template constructor from the instruction after its
     /// `NEW_TABLE_TEMPLATE`, which has just allocated the table into
     /// register `table`: execute the leading run of static value loads and
@@ -433,7 +476,10 @@ impl Frame {
     /// Fixed opcode charges are one unit of `Instr::fixed_charge` at the
     /// State's weight. SET_LIST charges its live element count of
     /// `Instr::SET_LIST_ELEMENT_CHARGE` at once (the analyzer only knows its
-    /// encoded count).
+    /// encoded count). CONCAT charges its number operands' conversions and
+    /// its joins (`Frame::charge_concat`; the analyzer knows only the joins),
+    /// and an `ipairs` step the loop completes itself charges its index
+    /// advance as one `Add`.
     /// Calls and access helpers can additionally charge native work, including
     /// strings, patterns, table traversal and metamethod callbacks.
     pub(super) fn run(frames: &mut Vec<Frame>, state: &mut State) -> Result<(usize, usize)> {
@@ -938,17 +984,19 @@ impl Frame {
                     )?;
                 }
 
-                // The bytes `..` emits are deliberately uncharged: the
-                // budget is a game-design instrument rather than a CPU
-                // meter (docs/budget.md), and `..` is structural syntax
-                // that a legible refactor must not make more expensive.
-                // The size is still bounded by `checked_string_growth`
-                // (MAX_STRING_BYTES), so the uncharged work is capped.
-                // String library calls leave the bytes they read and produce
-                // uncharged too (docs/budget.md, "String costs").
+                // `..` charges its events, not its bytes (docs/budget.md,
+                // "String costs"): one `NumberToText` per number operand it
+                // renders and one `Join` per boundary, before it runs, as
+                // arithmetic charges before its type check. The size is
+                // bounded by `checked_string_growth` (MAX_STRING_BYTES).
                 Instr::OP_CONCAT => {
-                    fixed_cost!(Instr::OP_CONCAT);
-                    state.reg_concat(ra, base + inst.b() as usize, inst.c() as usize)?;
+                    let first = base + inst.b() as usize;
+                    let count = inst.c() as usize;
+                    #[cfg(not(feature = "cost-check-interval"))]
+                    Self::charge_concat(state, local_cost, first, count)?;
+                    #[cfg(feature = "cost-check-interval")]
+                    Self::charge_concat(state, local_cost, *ip, first, count)?;
+                    state.reg_concat(ra, first, count)?;
                 }
 
                 // Comparisons
@@ -1069,20 +1117,33 @@ impl Frame {
                 Instr::OP_TFOR_CALL => {
                     fixed_cost!(Instr::OP_TFOR_CALL);
                     // A next/ipairs step stays in the loop with the batch
-                    // pending. Every other step calls out, so it records the
-                    // call site and publishes the batch first.
-                    if !state.tfor_fast_step(
+                    // pending; an ipairs step's index advance is one `Add`
+                    // into that batch, as the iterator callback charges it
+                    // (its results are already in the loop registers, which
+                    // a refusal unwinds unread). Every other step calls out,
+                    // so it records the call site and publishes the batch
+                    // first.
+                    match state.tfor_fast_step(
                         ra,
                         inst.b() as u8,
                         inst.cache_slot(),
                         &frame.runtime.caches,
                     ) {
-                        state.record_call_site(*ip);
-                        Self::flush_local_cost(state, local_cost)?;
-                        crate::native_call!(
-                            "run_frame->instr_tfor_call",
-                            state.instr_tfor_call(ra, inst.b() as u8)
-                        )?;
+                        FastStep::Stepped => {}
+                        FastStep::Advanced => {
+                            #[cfg(not(feature = "cost-check-interval"))]
+                            Self::charge_fixed(state, local_cost, Charge::Add)?;
+                            #[cfg(feature = "cost-check-interval")]
+                            Self::charge_fixed(state, local_cost, *ip, Charge::Add)?;
+                        }
+                        FastStep::Declined => {
+                            state.record_call_site(*ip);
+                            Self::flush_local_cost(state, local_cost)?;
+                            crate::native_call!(
+                                "run_frame->instr_tfor_call",
+                                state.instr_tfor_call(ra, inst.b() as u8)
+                            )?;
+                        }
                     }
                     // Fusion keyed on the real next instruction: compiled
                     // code always follows TFOR_CALL with its TFOR_LOOP, so
@@ -1479,7 +1540,9 @@ mod tests {
             let charging = Instr::charging(opcode);
             let (key, operation) = match charging {
                 OpcodeCharge::Free => ("none".to_string(), String::new()),
-                OpcodeCharge::Once(charge) | OpcodeCharge::PerElement(charge) => {
+                OpcodeCharge::Once(charge)
+                | OpcodeCharge::PerElement(charge)
+                | OpcodeCharge::PerJoin(charge) => {
                     (format!("`{charge:?}`"), format!("`{}`", charge.name()))
                 }
             };
@@ -1502,6 +1565,12 @@ mod tests {
                     let units = Instr::set_list(0, Some(7), 0).static_units();
                     assert_eq!(units, Some((charge, 7)));
                     assert_eq!(model.cost(charge, 7), 7);
+                }
+                OpcodeCharge::PerJoin(charge) => {
+                    assert_eq!(documented_units, "operand count minus 1");
+                    assert_eq!(opcode, Instr::OP_CONCAT);
+                    let units = Instr::concat(0, 1, 3).static_units();
+                    assert_eq!(units, Some((charge, 2)));
                 }
                 OpcodeCharge::Once(_) | OpcodeCharge::Free => {
                     let documented_units = documented_units

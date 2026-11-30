@@ -31,7 +31,9 @@ fn table_sort_charges_before_mutating() {
 #[test]
 fn table_move_costs_empty_and_each_moved_element() {
     for (code, expected_cost) in [
-        ("return table.move({}, 1, 0, 1)", 2),
+        // The constructor's table, then one write per copied element; an
+        // empty range copies, and charges, nothing.
+        ("return table.move({}, 1, 0, 1)", 1),
         ("return table.move({}, 1, 1, 1)", 2),
         ("return table.move({}, 1, 3, 1)", 4),
     ] {
@@ -43,7 +45,7 @@ fn table_move_costs_empty_and_each_moved_element() {
     let mut state = State::new();
     state.set_cost_budget(0).expect("the State is metered");
     // Call the native function directly so bytecode dispatch cannot consume
-    // the exhausted budget before table.move reaches its empty-range charge.
+    // the exhausted budget first: an empty move needs no budget.
     state.get_global("table").unwrap();
     state.push_bytes(b"move").expect("short test string fits");
     state.get_table(-2).expect("table.move lookup succeeds");
@@ -52,10 +54,10 @@ fn table_move_costs_empty_and_each_moved_element() {
     state.push_number(2.0).unwrap();
     state.push_number(1.0).unwrap();
     state.push_number(1.0).unwrap();
-    let error = state
+    state
         .call(ArgCount::Fixed(4), RetCount::Fixed(1))
-        .expect_err("empty table.move must charge a configured exhausted budget");
-    assert!(matches!(error.kind(), ErrorKind::BudgetExceeded { .. }));
+        .expect("an empty table.move charges nothing, so a spent budget admits it");
+    assert_eq!(state.cost_used(), 0);
 }
 
 fn table_after_budgeted_move(budget: i64) -> (dellingr::error::Error, Vec<f64>) {

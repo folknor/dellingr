@@ -6,12 +6,13 @@ use dellingr::{ArgCount, RetCount, State};
 
 use crate::support;
 
-/// Reference behavior when each unit-cost opcode flushes immediately.
-fn immediate_flush_reference(budget: i64, additions: usize) -> (bool, u64) {
+/// Reference behavior when each unit-cost opcode flushes immediately:
+/// `charges` one-unit charges in a row.
+fn immediate_flush_reference(budget: i64, charges: usize) -> (bool, u64) {
     let mut remaining = budget;
     let mut used = 0_u64;
 
-    for _ in 0..additions {
+    for _ in 0..charges {
         if remaining <= 0 {
             return (false, used);
         }
@@ -22,8 +23,10 @@ fn immediate_flush_reference(budget: i64, additions: usize) -> (bool, u64) {
     (true, used)
 }
 
+/// `additions` statements, each one charged addition then one charged
+/// global write, over a global the host sets to 0 first.
 fn arithmetic_program(additions: usize) -> String {
-    let mut source = String::from("interval_value = 0\n");
+    let mut source = String::new();
     for _ in 0..additions {
         source.push_str("interval_value = interval_value + 1\n");
     }
@@ -31,11 +34,18 @@ fn arithmetic_program(additions: usize) -> String {
     source
 }
 
+fn reset_interval_value(state: &mut State) {
+    state.push_number(0.0).expect("a slot for the start value");
+    state
+        .set_global("interval_value")
+        .expect("the host sets the start value");
+}
+
 #[test]
 fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
-    // Each statement emits one charged addition; global reads and writes are
-    // free. These sizes put charges immediately before, at, and after interval
-    // boundaries, including a second batch.
+    // Each statement emits one charged addition and one charged global
+    // write; global reads are free. These sizes put charges immediately
+    // before, at, and after interval boundaries, including a second batch.
     let interval = usize::try_from(COST_CHECK_INTERVAL).expect("cost interval fits in usize");
     for additions in [
         1,
@@ -49,17 +59,20 @@ fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
     ] {
         let source = arithmetic_program(additions);
 
+        let charges = 2 * additions;
         let mut count_only = State::new();
+        reset_interval_value(&mut count_only);
         support::eval(&mut count_only, &source, 1);
         assert_eq!(
             count_only.cost_used(),
-            u64::try_from(additions).expect("test program size fits in u64")
+            u64::try_from(charges).expect("test program size fits in u64")
         );
 
-        let max_budget = i64::try_from(additions).expect("test program size fits in i64") + 1;
+        let max_budget = i64::try_from(charges).expect("test program size fits in i64") + 1;
         for budget in -1..=max_budget {
-            let (should_complete, expected_used) = immediate_flush_reference(budget, additions);
+            let (should_complete, expected_used) = immediate_flush_reference(budget, charges);
             let mut state = State::new();
+            reset_interval_value(&mut state);
             state.set_cost_budget(budget).expect("the State is metered");
             support::load(&mut state, &source);
 
@@ -81,9 +94,10 @@ fn opcode_cost_interval_matches_immediate_flush_across_budgets() {
             let actual_value = state
                 .to_number(-1)
                 .expect("global arithmetic result remains numeric");
+            // Every admitted write follows its admitted add.
             assert_eq!(
                 actual_value,
-                f64::from(u32::try_from(expected_used).expect("test cost fits in u32")),
+                f64::from(u32::try_from(expected_used / 2).expect("test cost fits in u32")),
                 "budget {budget}"
             );
         }

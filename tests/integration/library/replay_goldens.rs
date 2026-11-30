@@ -252,10 +252,10 @@ fn nan_reaches_the_host_with_canonical_bits() {
     }
 }
 
-/// The constant folder shares `lua_modulo` with the VM, so folded `%` must
-/// agree bit for bit with the runtime remainder cases.
+/// `%` over literals runs at runtime through `lua_modulo`, with these
+/// replay-visible remainder bits.
 #[test]
-fn folded_remainder_matches_the_runtime_edge_cases() {
+fn literal_remainder_matches_the_runtime_edge_cases() {
     let (mut state, _recorder) = Recorder::state();
     support::eval(
         &mut state,

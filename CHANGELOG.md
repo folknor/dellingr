@@ -12,12 +12,26 @@ replays.
 
 ### Changed (breaking)
 
-- **Replay-visible:** string costs follow one rule (docs/budget.md, "String
-  costs"): a string library call costs 1, `string.format` 1 per directive,
-  and pattern matching 1 per matcher step. Bytes read or produced are free,
-  as for `..`. `table.concat` costs a flat 1. Every per-byte charge of
-  `find`, `match`, `gmatch`, `gsub`, `format`, `sub`, `upper`, `lower` and
-  `reverse` is gone.
+- **Replay-visible:** costs follow one rule, the same work costs the same
+  however it is spelled (docs/budget.md, "The event schedule"). The budget
+  prices primitive events every spelling charges identically: the numeric
+  `for` step and the `ipairs` index advance are adds; global stores are
+  table writes; `..` pays one join per boundary and one number-to-text
+  conversion per number operand, as do `tostring(n)`, `print(n)`, numeric
+  `string.format` directives and number arguments to the string library;
+  `tonumber` of a string pays a text-to-number conversion; `string.format`
+  and `table.concat` pay their joins; `table.insert`, `table.remove`,
+  `table.pack` and `table.move` pay per write and element; `math.abs` pays a
+  negation only when it negates, and `math.min`/`math.max` are free.
+  Nothing is constant-folded, so `60 * 1000` and `-5` are charged. Bytes read
+  or produced are free; pattern matching pays per matcher step or
+  substring-scan comparison under one shared charge, whichever function runs
+  it. The `Charge` registry changed accordingly (`Rawset`, `MathAbs`,
+  `MathMin`, `MathMax`, `StringSub`, `StringFormat`, `TableConcat`,
+  `TableInsert`, `TableMove`, `TablePack` and `TableRemove` are gone; `Join`,
+  `NumberToText`, `TextToNumber`, `NumberToByte`, `Substring`, `MatchStep`,
+  `ScanCompare` and `FormatQuote` are new), and with it the saved costing
+  record.
 - **Replay-visible:** automatic garbage collection paces by a score that
   counts resident table backing and string bytes, not just object and string
   counts, and also runs at backward jumps, Lua calls and inside `table.move`

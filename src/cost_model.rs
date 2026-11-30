@@ -1,11 +1,13 @@
 //! The cost registry: every charge the VM and the standard library make.
 //!
-//! Each [`Charge`] names one family of costed work: an operator opcode, or a
-//! costed library function. A charge site measures its work in units (one
-//! per operation, per directive, per element or per matcher step, as
-//! `docs/budget.md` describes) and charges `units * weight`, with the weight
-//! read from the State's [`CostModel`]. The default model gives every charge
-//! a weight of 1.
+//! Each [`Charge`] names one primitive event (an arithmetic result, a table
+//! write, a join, a number rendered as text, a matcher step, ...) or the
+//! published price of a library function that has no primitive spelling.
+//! Every spelling of the same specified operation charges the same events, so
+//! two spellings pay the same under any weights. A charge site measures its
+//! work in units (one per event, as `docs/budget.md` describes) and charges
+//! `units * weight`, with the weight read from the State's [`CostModel`]. The
+//! default model gives every charge a weight of 1.
 //!
 //! The registry lists only work that is costed. Structural opcodes and the
 //! free library functions have no entry: they charge nothing under any model.
@@ -47,8 +49,10 @@ macro_rules! charges {
 }
 
 charges! {
-    // Opcodes: one unit per executed instruction, except ArrayElement, which
-    // is one unit per element a table constructor stores in its array part.
+    // Primitive events: one unit per occurrence, charged identically by every
+    // spelling that performs it (opcode, library call, library leaf, typed
+    // region). ArrayElement is one unit per element a table constructor (or
+    // `table.pack`) stores in its array part.
     Add = 0 => "+",
     Sub = 1 => "-",
     Mul = 2 => "*",
@@ -59,47 +63,42 @@ charges! {
     NewTable = 7 => "table constructor",
     TableWrite = 8 => "table write",
     ArrayElement = 9 => "table constructor array element",
-    // Base library.
-    Rawset = 10 => "rawset",
-    // Math library: one unit per call.
-    MathAbs = 11 => "math.abs",
-    MathAcos = 12 => "math.acos",
-    MathAsin = 13 => "math.asin",
-    MathAtan = 14 => "math.atan",
-    MathAtan2 = 15 => "math.atan2",
-    MathCeil = 16 => "math.ceil",
-    MathCos = 17 => "math.cos",
-    MathDeg = 18 => "math.deg",
-    MathExp = 19 => "math.exp",
-    MathFloor = 20 => "math.floor",
-    MathFmod = 21 => "math.fmod",
-    MathLog = 22 => "math.log",
-    MathMax = 23 => "math.max",
-    MathMin = 24 => "math.min",
-    MathModf = 25 => "math.modf",
-    MathRad = 26 => "math.rad",
-    MathRandom = 27 => "math.random",
-    MathSin = 28 => "math.sin",
-    MathSqrt = 29 => "math.sqrt",
-    MathTan = 30 => "math.tan",
-    // String library: every unit the function charges, including the
-    // matcher and substring-scan work it runs.
-    StringFind = 31 => "string.find",
-    StringFormat = 32 => "string.format",
-    StringGmatch = 33 => "string.gmatch",
-    StringGsub = 34 => "string.gsub",
-    StringLower = 35 => "string.lower",
-    StringMatch = 36 => "string.match",
-    StringReverse = 37 => "string.reverse",
-    StringSub = 38 => "string.sub",
-    StringUpper = 39 => "string.upper",
-    // Table library.
-    TableConcat = 40 => "table.concat",
-    TableInsert = 41 => "table.insert",
-    TableMove = 42 => "table.move",
-    TablePack = 43 => "table.pack",
-    TableRemove = 44 => "table.remove",
-    TableSort = 45 => "table.sort",
+    Join = 10 => "join",
+    NumberToText = 11 => "number to text",
+    TextToNumber = 12 => "text to number",
+    NumberToByte = 13 => "number to byte",
+    Substring = 14 => "substring",
+    MatchStep = 15 => "pattern matcher step",
+    ScanCompare = 16 => "substring scan comparison",
+    // Published library prices: one unit per call of the named function,
+    // with no primitive spelling behind it.
+    MathAcos = 17 => "math.acos",
+    MathAsin = 18 => "math.asin",
+    MathAtan = 19 => "math.atan",
+    MathAtan2 = 20 => "math.atan2",
+    MathCeil = 21 => "math.ceil",
+    MathCos = 22 => "math.cos",
+    MathDeg = 23 => "math.deg",
+    MathExp = 24 => "math.exp",
+    MathFloor = 25 => "math.floor",
+    MathFmod = 26 => "math.fmod",
+    MathLog = 27 => "math.log",
+    MathModf = 28 => "math.modf",
+    MathRad = 29 => "math.rad",
+    MathRandom = 30 => "math.random",
+    MathSin = 31 => "math.sin",
+    MathSqrt = 32 => "math.sqrt",
+    MathTan = 33 => "math.tan",
+    StringFind = 34 => "string.find",
+    StringGmatch = 35 => "string.gmatch",
+    StringGsub = 36 => "string.gsub",
+    StringLower = 37 => "string.lower",
+    StringMatch = 38 => "string.match",
+    StringReverse = 39 => "string.reverse",
+    StringUpper = 40 => "string.upper",
+    FormatQuote = 41 => "string.format %q",
+    // One unit per element of the sorted range (at least 1), up front.
+    TableSort = 42 => "table.sort",
 }
 
 impl Charge {
@@ -134,7 +133,7 @@ const _: () = {
 ///
 /// let model = CostModel::default()
 ///     .with(Charge::Pow, 10)
-///     .with(Charge::StringFormat, 0);
+///     .with(Charge::FormatQuote, 0);
 /// assert_eq!(model.weight(Charge::Pow), 10);
 /// assert_eq!(model.weight(Charge::Add), 1);
 /// ```
@@ -244,42 +243,39 @@ mod tests {
         (7, "table constructor"),
         (8, "table write"),
         (9, "table constructor array element"),
-        (10, "rawset"),
-        (11, "math.abs"),
-        (12, "math.acos"),
-        (13, "math.asin"),
-        (14, "math.atan"),
-        (15, "math.atan2"),
-        (16, "math.ceil"),
-        (17, "math.cos"),
-        (18, "math.deg"),
-        (19, "math.exp"),
-        (20, "math.floor"),
-        (21, "math.fmod"),
-        (22, "math.log"),
-        (23, "math.max"),
-        (24, "math.min"),
-        (25, "math.modf"),
-        (26, "math.rad"),
-        (27, "math.random"),
-        (28, "math.sin"),
-        (29, "math.sqrt"),
-        (30, "math.tan"),
-        (31, "string.find"),
-        (32, "string.format"),
-        (33, "string.gmatch"),
-        (34, "string.gsub"),
-        (35, "string.lower"),
-        (36, "string.match"),
-        (37, "string.reverse"),
-        (38, "string.sub"),
-        (39, "string.upper"),
-        (40, "table.concat"),
-        (41, "table.insert"),
-        (42, "table.move"),
-        (43, "table.pack"),
-        (44, "table.remove"),
-        (45, "table.sort"),
+        (10, "join"),
+        (11, "number to text"),
+        (12, "text to number"),
+        (13, "number to byte"),
+        (14, "substring"),
+        (15, "pattern matcher step"),
+        (16, "substring scan comparison"),
+        (17, "math.acos"),
+        (18, "math.asin"),
+        (19, "math.atan"),
+        (20, "math.atan2"),
+        (21, "math.ceil"),
+        (22, "math.cos"),
+        (23, "math.deg"),
+        (24, "math.exp"),
+        (25, "math.floor"),
+        (26, "math.fmod"),
+        (27, "math.log"),
+        (28, "math.modf"),
+        (29, "math.rad"),
+        (30, "math.random"),
+        (31, "math.sin"),
+        (32, "math.sqrt"),
+        (33, "math.tan"),
+        (34, "string.find"),
+        (35, "string.gmatch"),
+        (36, "string.gsub"),
+        (37, "string.lower"),
+        (38, "string.match"),
+        (39, "string.reverse"),
+        (40, "string.upper"),
+        (41, "string.format %q"),
+        (42, "table.sort"),
     ];
 
     #[test]
@@ -310,8 +306,8 @@ mod tests {
 
     #[test]
     fn weights_saturate() {
-        let model = CostModel::default().with(Charge::StringSub, u32::MAX);
-        assert_eq!(model.cost(Charge::StringSub, u64::MAX), u64::MAX);
+        let model = CostModel::default().with(Charge::Substring, u32::MAX);
+        assert_eq!(model.cost(Charge::Substring, u64::MAX), u64::MAX);
         assert_eq!(model.cost(Charge::StringUpper, 3), 3);
     }
 }

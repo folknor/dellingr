@@ -15,13 +15,14 @@ use crate::vm::{GmatchIter, StringArg};
 use crate::{LuaType, Result, State};
 
 // Library charges are registered in `crate::cost_model`: the code here
-// measures units and the registry supplies the weight of the `Charge` of the
-// function the work is done for. The rule (docs/budget.md, "String costs"):
-// a string library call costs 1, `string.format` 1 per directive instead,
-// and pattern matching adds 1 per matcher step or substring-scan comparison.
-// Bytes read and produced are free, as `..`'s are, so no site here charges
-// for subject, pattern, template, capture or output bytes; do not add one
-// back. Changing what a function charges under the default model changes
+// measures events and the registry supplies each `Charge`'s weight. The rule
+// (docs/budget.md, "String costs"): each function charges the primitive
+// events it performs as every other spelling of them does (a `Substring`, a
+// `NumberToText` per number argument it renders, a `MatchStep` per matcher
+// step, a `ScanCompare` per substring-scan comparison) and a published unit
+// per call where it has no primitive spelling. Bytes read and produced are
+// free, as `..`'s are, so no site here charges for subject, pattern,
+// template, capture or output bytes; do not add one back. Changing what a function charges under the default model changes
 // `cost_used` for existing scripts and replays, so it needs a
 // COST_MODEL_VERSION bump and invalidates saves. Native calls are opaque to
 // the `analyze_cost` static walk, so it cannot see these charges.
@@ -42,7 +43,6 @@ fn charge_call(state: &mut State, charge: Charge) -> Result<()> {
 /// the borrowed meter with per-unit admission (`CostMeter::consume_units`).
 fn find_subslice(
     state: &mut State,
-    charge: Charge,
     haystack: &StringArg,
     from: usize,
     needle: &StringArg,
@@ -51,7 +51,7 @@ fn find_subslice(
         .with_string_args(
             haystack,
             needle,
-            charge,
+            Charge::ScanCompare,
             |haystack, needle, mut meter, interrupt| {
                 scan_subslice(&mut meter, interrupt, &haystack[from..], needle)
             },
@@ -192,6 +192,9 @@ fn map_ascii_case(
         return Ok(1);
     }
     let mut s = BytesCopy::of_string_or_number(state, 1)?;
+    if state.typ(1) == LuaType::Number {
+        charge_call(state, Charge::NumberToText)?;
+    }
     charge_call(state, charge)?;
     map(s.as_mut_slice());
     state.set_top(0)?;
@@ -209,7 +212,17 @@ fn map_ascii_case(
 /// State while the bytes are borrowed.
 fn string_or_number_arg(state: &mut State, idx: isize, function_name: &str) -> Result<StringArg> {
     check_string_or_number(state, idx, function_name)?;
-    state.string_arg(idx)
+    rendered_string_arg(state, idx)
+}
+
+/// `State::string_arg` for an argument already type-gated, charging the
+/// `NumberToText` its rendering of a number is.
+fn rendered_string_arg(state: &mut State, idx: isize) -> Result<StringArg> {
+    let arg = state.string_arg(idx)?;
+    if matches!(arg, StringArg::Rendered(_)) {
+        charge_call(state, Charge::NumberToText)?;
+    }
+    Ok(arg)
 }
 
 /// The byte length of a pattern-function argument.
@@ -404,6 +417,7 @@ fn apply_string_replacement(
     subject: &[u8],
     n_captures: usize,
     capture: impl Fn(usize) -> LuaCapture,
+    rendered: &mut u64,
 ) -> std::result::Result<(), GsubStop> {
     let mut i = 0usize;
     // bounded: one pass over the replacement's bytes. The scans that apply
@@ -425,6 +439,11 @@ fn apply_string_replacement(
         } else {
             return Err(GsubStop::InvalidCapture(idx));
         };
+        if matches!(selected, LuaCapture::Position(_)) {
+            // A position written as decimal digits is a number rendered as
+            // text, as a replacement function returning it would be.
+            *rendered += 1;
+        }
         append_replacement_capture(out, subject, selected)?;
         i += 2;
     }
@@ -505,6 +524,9 @@ struct GsubScan {
     result: Vec<u8>,
     copied: usize,
     count: usize,
+    /// Position captures the template wrote as digits: `NumberToText`
+    /// events, charged once the scan's borrow has ended.
+    rendered: u64,
 }
 
 /// `string.gsub` with a string or number replacement. No Lua runs during
@@ -522,12 +544,12 @@ fn gsub_with_string(
     pattern: &StringArg,
     max_replacements: Option<usize>,
 ) -> Result<u8> {
-    let repl = state.string_arg(3)?;
+    let repl = rendered_string_arg(state, 3)?;
     let result = state.take_result_buffer();
     let scanned = if string_arg_len(state, pattern)? == 0 {
         state.with_string_arg_slices(
             [s, &repl],
-            Charge::StringGsub,
+            Charge::MatchStep,
             |[subject, repl], _, interrupt| {
                 gsub_empty_with_string(result, subject, repl, interrupt, max_replacements)
             },
@@ -535,7 +557,7 @@ fn gsub_with_string(
     } else if crate::patterns::is_plain(state.string_arg_bytes(pattern)?) {
         state.with_string_arg_slices(
             [s, pattern, &repl],
-            Charge::StringGsub,
+            Charge::ScanCompare,
             |[subject, needle, repl], mut meter, interrupt| {
                 gsub_plain_with_string(
                     result,
@@ -552,7 +574,7 @@ fn gsub_with_string(
         let mut matcher = pattern_matcher(state, pattern)?;
         state.with_string_arg_slices(
             [s, &repl],
-            Charge::StringGsub,
+            Charge::MatchStep,
             |[subject, repl], mut meter, interrupt| {
                 gsub_lua_with_string(
                     result,
@@ -567,6 +589,7 @@ fn gsub_with_string(
         )?
     };
     let scan = scanned.map_err(|stop| gsub_stop_error(state, stop))?;
+    state.charge_units(Charge::NumberToText, scan.rendered)?;
     finish_gsub(state, s, scan.result, scan.copied, scan.count)
 }
 
@@ -588,10 +611,14 @@ fn gsub_empty_with_string(
             return Err(GsubStop::Match(MatchError::Interrupted));
         }
         if max_replacements.is_none_or(|max| count < max) {
-            apply_string_replacement(&mut result, repl, subject, 1, |_| LuaCapture::Bytes {
-                start: i,
-                end: i,
-            })?;
+            apply_string_replacement(
+                &mut result,
+                repl,
+                subject,
+                1,
+                |_| LuaCapture::Bytes { start: i, end: i },
+                &mut 0,
+            )?;
             count += 1;
         }
         if i < subject.len() {
@@ -602,6 +629,7 @@ fn gsub_empty_with_string(
         result,
         copied: subject.len(),
         count,
+        rendered: 0,
     })
 }
 
@@ -637,10 +665,14 @@ fn gsub_plain_with_string(
             result.reserve(subject.len());
         }
         append_bytes(&mut result, &subject[pos..start])?;
-        apply_string_replacement(&mut result, repl, subject, 1, |_| LuaCapture::Bytes {
-            start,
-            end,
-        })?;
+        apply_string_replacement(
+            &mut result,
+            repl,
+            subject,
+            1,
+            |_| LuaCapture::Bytes { start, end },
+            &mut 0,
+        )?;
         pos = end;
         count += 1;
     }
@@ -648,6 +680,7 @@ fn gsub_plain_with_string(
         result,
         copied: pos,
         count,
+        rendered: 0,
     })
 }
 
@@ -667,6 +700,7 @@ fn gsub_lua_with_string(
     let mut pos = 0usize;
     let mut copied = 0usize;
     let mut count = 0usize;
+    let mut rendered = 0u64;
     let anchored = matcher.is_anchored();
     let mut lastmatch = None;
     // safepoint: every iteration runs the matcher, whose first step polls
@@ -694,9 +728,14 @@ fn gsub_lua_with_string(
             result.reserve(s_len);
         }
         append_bytes(&mut result, &subject[copied..range.start])?;
-        apply_string_replacement(&mut result, repl, subject, matcher.num_matches(), |i| {
-            matcher.capture(i)
-        })?;
+        apply_string_replacement(
+            &mut result,
+            repl,
+            subject,
+            matcher.num_matches(),
+            |i| matcher.capture(i),
+            &mut rendered,
+        )?;
         count += 1;
         pos = range.end;
         copied = range.end;
@@ -709,6 +748,7 @@ fn gsub_lua_with_string(
         result,
         copied,
         count,
+        rendered,
     })
 }
 
@@ -766,8 +806,14 @@ fn append_function_replacement(
 /// is still rooted there, then pop `pop` slots. A value that is neither a
 /// string nor a number raises before the size cap is checked.
 fn append_gsub_result(state: &mut State, out: &mut Vec<u8>, pop: isize) -> Result<()> {
-    if let Err(value_type) = state.append_gsub_result_top(out)? {
-        return Err(state.library_error(LibraryError::InvalidGsubReplacementValue { value_type }));
+    match state.append_gsub_result_top(out)? {
+        Ok(true) => state.charge(Charge::NumberToText, 1)?,
+        Ok(false) => {}
+        Err(value_type) => {
+            return Err(
+                state.library_error(LibraryError::InvalidGsubReplacementValue { value_type })
+            );
+        }
     }
     state.pop(pop)
 }
@@ -835,7 +881,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // 1 across the intern's collection point. Dropping `i` and `j`
             // first frees the slot the push needs (`i` is required).
             let range = lua_sub_range(state.to_bytes(1)?.len(), i, j);
-            charge_call(state, Charge::StringSub)?;
+            charge_call(state, Charge::Substring)?;
             state.set_top(1)?;
             state.push_bytes_from_stack_range(1, range)?;
             state.replace(1)?;
@@ -844,7 +890,8 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // it, with no copy of its own.
             let text = crate::number_text::number_to_text(state.to_number(1)?);
             let range = lua_sub_range(text.as_bytes().len(), i, j);
-            charge_call(state, Charge::StringSub)?;
+            charge_call(state, Charge::NumberToText)?;
+            charge_call(state, Charge::Substring)?;
             state.set_top(0)?;
             state.push_bytes(&text.as_bytes()[range])?;
         }
@@ -873,7 +920,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             let result = if init > subject_len {
                 None
             } else {
-                find_subslice(state, Charge::StringFind, &subject, init, &pattern)?.map(|pos| {
+                find_subslice(state, &subject, init, &pattern)?.map(|pos| {
                     let start = init + pos + 1;
                     (start, start + pattern_len - 1)
                 })
@@ -898,7 +945,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             let matched = state
                 .with_string_arg(
                     &subject,
-                    Charge::StringFind,
+                    Charge::MatchStep,
                     |subject, mut meter, interrupt| {
                         matcher.matches_bytes_from(subject, init, &mut meter, interrupt)
                     },
@@ -951,6 +998,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             LuaType::String => state.to_bytes(1)?.len(),
             _ => {
                 check_string_or_number(state, 1, "len")?;
+                charge_call(state, Charge::NumberToText)?;
                 crate::number_text::number_to_text(state.to_number(1)?)
                     .as_bytes()
                     .len()
@@ -988,6 +1036,9 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     ("string.reverse", |state| {
         check_string_or_number(state, 1, "reverse")?;
         let mut s = BytesCopy::of_string_or_number(state, 1)?;
+        if state.typ(1) == LuaType::Number {
+            charge_call(state, Charge::NumberToText)?;
+        }
         charge_call(state, Charge::StringReverse)?;
         s.as_mut_slice().reverse();
         state.set_top(0)?;
@@ -1009,7 +1060,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         }
         let mut matcher = pattern_matcher(state, &pattern)?;
         let matched = state
-            .with_string_arg(&s, Charge::StringMatch, |subject, mut meter, interrupt| {
+            .with_string_arg(&s, Charge::MatchStep, |subject, mut meter, interrupt| {
                 matcher.matches_bytes_from(subject, init, &mut meter, interrupt)
             })?
             .map_err(|err| match_error(state, StringPatternFunction::Match, err))?;
@@ -1192,7 +1243,7 @@ fn gsub_plain_pattern(
             break;
         }
 
-        let Some(match_start) = find_subslice(state, Charge::StringGsub, s, pos, pattern)? else {
+        let Some(match_start) = find_subslice(state, s, pos, pattern)? else {
             break;
         };
 
@@ -1281,7 +1332,7 @@ fn gsub_lua_pattern(
         }
 
         let found = state
-            .with_string_arg(s, Charge::StringGsub, |subject, mut meter, interrupt| {
+            .with_string_arg(s, Charge::MatchStep, |subject, mut meter, interrupt| {
                 program.search_captures(subject, pos, &mut meter, interrupt, &mut captures)
             })?
             .map_err(|err| match_error(state, StringPatternFunction::Gsub, err))?;
@@ -1534,7 +1585,7 @@ mod tests {
         }
         for start in 0..=haystack.len() - needle.len() {
             for (offset, needle_byte) in needle.iter().enumerate() {
-                state.charge(Charge::StringFind, 1)?;
+                state.charge(Charge::ScanCompare, 1)?;
                 if haystack[start + offset] != *needle_byte {
                     break;
                 }
@@ -1550,7 +1601,7 @@ mod tests {
     fn fast_find(state: &mut State, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>> {
         let haystack = StringArg::Rendered(haystack.to_vec());
         let needle = StringArg::Rendered(needle.to_vec());
-        find_subslice(state, Charge::StringFind, &haystack, 0, &needle)
+        find_subslice(state, &haystack, 0, &needle)
     }
 
     #[test]

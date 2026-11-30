@@ -1087,8 +1087,8 @@ pub(super) fn str_match<T>(
     // `""`, and `"^"` under `AnchorMode::Honour`, compile to no items and
     // match the empty range at `init` without consulting the
     // matcher, so they charge no matcher step (`match_at` charges one on
-    // entry). Every caller has already charged the pattern and subject
-    // lengths, and the result is the same deterministic cost every time.
+    // entry). Every caller has already charged its own call unit, and the
+    // result is the same deterministic cost every time.
     // `string.match` has no empty-pattern special case of its own because
     // this one is free; removing it is a cost change.
     if pattern.items.is_empty() {

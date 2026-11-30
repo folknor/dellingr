@@ -1474,32 +1474,28 @@ fn loops_inside_and_around_nested_functions_keep_their_own_breaks() {
 }
 
 // ---------------------------------------------------------------------------
-// Constant folding
+// No constant folding
 // ---------------------------------------------------------------------------
 
 #[test]
-fn constant_folding_collapses_literal_arithmetic() {
+fn literal_arithmetic_runs_and_charges_at_runtime() {
+    // Nothing folds: an operator over literals is the same charged operation
+    // as over locals (docs/budget.md, "Arithmetic").
     for (source, op) in [
         ("return 60 * 1000", ArithOp::Mul),
         ("return 1 + 2 + 3", ArithOp::Add),
         ("return 10 - 4", ArithOp::Sub),
         ("return 10 / 4", ArithOp::Div),
         ("return 10 % 3", ArithOp::Mod),
+        ("return 2 ^ 10", ArithOp::Pow),
+        ("local x = 1 return x + 2 * 3", ArithOp::Mul),
+        ("return 1 + (2 * 3)", ArithOp::Add),
     ] {
-        let chunk = parse_unfinalized(source).expect("fold fixture compiles");
-        assert!(!has_arith(&chunk, op), "{source}: {:?}", chunk.code);
+        let chunk = parse_unfinalized(source).expect("literal arithmetic compiles");
+        assert!(has_arith(&chunk, op), "{source}: {:?}", chunk.code);
     }
-    // `^` is never folded: runtime `^` is charged, a folded literal would not be.
-    assert!(has_arith(
-        &parse_unfinalized("return 2 ^ 10").unwrap(),
-        ArithOp::Pow
-    ));
-    assert!(has_arith(
-        &parse_unfinalized("return 2 ^ 0.5 + 1").unwrap(),
-        ArithOp::Add
-    ));
-    for source in ["return -5", "return -(2 * 3)"] {
-        assert!(opcodes(&parse_unfinalized(source).unwrap(), Instr::OP_UNM).is_empty());
+    for source in ["return -5", "return -(2 * 3)", "return -0"] {
+        assert!(!opcodes(&parse_unfinalized(source).unwrap(), Instr::OP_UNM).is_empty());
     }
 
     assert_eq!(eval_number("return 60 * 1000 + 8"), 60008.0);
@@ -1507,75 +1503,27 @@ fn constant_folding_collapses_literal_arithmetic() {
     assert_eq!(eval_number("return 5 % -3"), -1.0);
     assert_eq!(eval_number("return 2 ^ 10"), 1024.0);
     assert_eq!(eval_number("return - -5"), 5.0);
+    assert_eq!(eval_number("return 1 / 0"), f64::INFINITY);
+    assert!(eval_number("return -0").is_sign_negative());
 }
 
 #[test]
-fn constant_folding_inserts_literals_at_its_reduction_events() {
-    // Operands pool as the lexer meets them, each fold result when its
-    // operator reduces: pool contents are snapshot data.
+fn literal_operands_pool_as_the_lexer_meets_them() {
+    // Pool contents are snapshot data: operands only, in source order.
     for (source, expected) in [
-        ("x = 5 + 6", vec![5.0, 6.0, 11.0]),
-        ("return 1 + 2 * 3", vec![1.0, 2.0, 3.0, 6.0, 7.0]),
-        ("x = 1 .. 2 + 3", vec![1.0, 2.0, 3.0, 5.0]),
-        (
-            "return 60 * 1000 + 8",
-            vec![60.0, 1000.0, 60000.0, 8.0, 60008.0],
-        ),
+        ("x = 5 + 6", vec![5.0, 6.0]),
+        ("return 1 + 2 * 3", vec![1.0, 2.0, 3.0]),
+        ("x = 1 .. 2 + 3", vec![1.0, 2.0, 3.0]),
+        ("return 60 * 1000 + 8", vec![60.0, 1000.0, 8.0]),
         ("x = -5^2", vec![5.0, 2.0]),
     ] {
-        let chunk = parse_unfinalized(source).expect("fold fixture compiles");
+        let chunk = parse_unfinalized(source).expect("literal fixture compiles");
         assert_eq!(chunk.number_literals, expected, "{source}");
     }
 }
 
 #[test]
-fn constant_folding_refuses_nan_and_negative_zero_results() {
-    // NaN payloads and -0.0 collapse in the ==-deduped literal pool, so
-    // these stay runtime operations (reference lcode.c's guards).
-    assert!(has_arith(
-        &parse_unfinalized("return 0 / 0").unwrap(),
-        ArithOp::Div
-    ));
-    assert!(!opcodes(&parse_unfinalized("return -0").unwrap(), Instr::OP_UNM).is_empty());
-    assert!(has_arith(
-        &parse_unfinalized("return 0 * -1").unwrap(),
-        ArithOp::Mul
-    ));
-    // Infinity is a normal foldable value.
-    assert!(!has_arith(
-        &parse_unfinalized("return 1 / 0").unwrap(),
-        ArithOp::Div
-    ));
-    assert_eq!(eval_number("return 1 / 0"), f64::INFINITY);
-    // A refused fold stays charged for its parents too.
-    assert!(!opcodes(&parse_unfinalized("return -(-0)").unwrap(), Instr::OP_UNM).is_empty());
-}
-
-#[test]
-fn constant_folding_only_fires_on_literal_operands() {
-    assert!(has_arith(
-        &parse_unfinalized("local x = 1 return x + 2").unwrap(),
-        ArithOp::Add
-    ));
-    assert!(has_arith(
-        &parse_unfinalized("local x = 1 return 2 + x").unwrap(),
-        ArithOp::Add
-    ));
-    // Mixed: the literal half folds, the variable half stays.
-    let chunk = parse_unfinalized("local x = 1 return x + 2 * 3").expect("mixed compiles");
-    assert!(has_arith(&chunk, ArithOp::Add));
-    assert!(!has_arith(&chunk, ArithOp::Mul));
-    // Parentheses keep foldability; logical joins do not.
-    assert!(!has_arith(
-        &parse_unfinalized("return 1 + (2 * 3)").unwrap(),
-        ArithOp::Add
-    ));
-    let chunk = parse_unfinalized("local a = 5 return (a or 2) * 3").unwrap();
-    assert!(has_arith(&chunk, ArithOp::Mul));
-}
-
-#[test]
-fn folding_keeps_line_info_synced_with_code() {
+fn literal_arithmetic_keeps_line_info_synced_with_code() {
     for source in [
         "return 60 * 1000 + 8",
         "x = -5^2",

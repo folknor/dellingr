@@ -245,22 +245,23 @@ fn budget_exceeded_error() {
 fn budget_stops_at_the_first_operation_after_exhaustion() {
     for budget in [1, 63, 65] {
         let mut state = State::new();
+        state.push_number(0.0).unwrap();
+        state.set_global("x").unwrap();
         state.set_cost_budget(budget).expect("the State is metered");
         let increments = budget + 2;
-        support::load(
-            &mut state,
-            format!("x = 0\n{}", "x = x + 1\n".repeat(increments as usize)),
-        );
+        support::load(&mut state, "x = x + 1\n".repeat(increments as usize));
 
         let err = state
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect_err("the operation after the exhausted budget must fail");
         assert!(matches!(err.kind(), ErrorKind::BudgetExceeded { .. }));
 
+        // Each line is an add and a global write; every admitted write
+        // follows its admitted add.
         state.get_global("x").unwrap();
         assert_eq!(
             state.to_number(-1).expect("x should be numeric"),
-            budget as f64
+            (budget / 2) as f64
         );
         assert_eq!(state.cost_used(), budget as u64);
         assert_eq!(state.cost_remaining(), budget - budget);
@@ -270,7 +271,8 @@ fn budget_stops_at_the_first_operation_after_exhaustion() {
 #[test]
 fn budget_flushes_pending_caller_cost_before_nested_call() {
     let mut state = State::new();
-    state.set_cost_budget(1).expect("the State is metered");
+    // The two global writes and the add before the call spend the budget.
+    state.set_cost_budget(3).expect("the State is metered");
     support::load(
         &mut state,
         "x = 0\nlocal function f() x = x + 1 end\nx = x + 1\nf()\nx = x + 1",
@@ -282,7 +284,7 @@ fn budget_flushes_pending_caller_cost_before_nested_call() {
     assert!(matches!(err.kind(), ErrorKind::BudgetExceeded { .. }));
     state.get_global("x").unwrap();
     assert_eq!(state.to_number(-1).expect("x should be numeric"), 1.0);
-    assert_eq!(state.cost_used(), 1);
+    assert_eq!(state.cost_used(), 3);
     assert_eq!(state.cost_remaining(), 0);
 }
 
@@ -312,11 +314,13 @@ fn cost_remaining_read_by_a_callback_counts_the_callers_pending_opcodes() {
 #[test]
 fn a_budget_killed_state_runs_the_next_call_once_the_host_resets_the_budget() {
     let mut state = State::new();
+    state.push_number(0.0).unwrap();
+    state.set_global("x").unwrap();
     state.set_cost_budget(2).expect("the State is metered");
-    support::load(&mut state, "x = 0\nx = x + 1\nx = x + 1\nx = x + 1");
+    support::load(&mut state, "x = x + 1\nx = x + 1\nx = x + 1");
     let err = state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-        .expect_err("the third add must exhaust the budget");
+        .expect_err("the second add must exhaust the budget");
     assert!(matches!(
         err.kind(),
         ErrorKind::BudgetExceeded { used: 2, budget: 2 }
@@ -340,8 +344,9 @@ fn a_budget_killed_state_runs_the_next_call_once_the_host_resets_the_budget() {
     state.call(ArgCount::Fixed(0), RetCount::Fixed(0)).unwrap();
     state.get_global("y").unwrap();
     assert_eq!(state.to_number(-1).expect("y should be numeric"), 1.0);
+    // The first add and its write were admitted before the budget ran out.
     state.get_global("x").unwrap();
-    assert_eq!(state.to_number(-1).expect("x should be numeric"), 2.0);
+    assert_eq!(state.to_number(-1).expect("x should be numeric"), 1.0);
 }
 
 // -- Error message quality tests --

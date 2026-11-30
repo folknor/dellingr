@@ -267,10 +267,13 @@ does.
 
 These have no reference-Lua analogue. See `budget.md`.
 
-- `while true do end` is free.
-- A string library call costs 1 (`string.format` 1 per directive) plus 1 per
-  pattern-matcher step or substring-scan comparison; bytes read and produced
-  are free. `table.insert`, `table.remove`, `table.pack` and `table.concat`
-  each cost a flat 1 regardless of elements shifted, stored or joined;
-  `table.move` and `table.sort` charge per element; global `unpack` and
+- `while true do end` is free; a numeric `for` pays its step, an add.
+- Every spelling of the same operation pays the same events: global stores
+  are table writes, number-text conversions are charged wherever they happen
+  (`..` with a number operand, `tostring`, `tonumber` of a string,
+  `print(n)`), each join of a string is charged, and the table library pays
+  per write it makes. Bytes read and produced are free; pattern matching
+  pays per matcher step or substring-scan comparison. Global `unpack` and
   `table.unpack` are free regardless of elements visited.
+- Nothing is constant-folded: `60 * 1000` and `-5` run, and are charged, at
+  runtime.

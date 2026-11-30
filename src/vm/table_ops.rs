@@ -12,6 +12,14 @@ use crate::error::{Error, ErrorKind, ErrorValue, InternalFault, LibraryError, Li
 use crate::instr::{ArgCount, RetCount};
 use crate::vm::lua_val::ValKind;
 
+/// Who asked for a `tostring` rendering: a Lua caller, which pays for a
+/// number it renders (`NumberToText`), or the host, which does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rendering {
+    Charged,
+    Host,
+}
+
 /// How a value renders under `tostring`; see `State::tostring_rendering`.
 pub(crate) enum TostringRendering {
     /// A string with no `__tostring` handler: the value is its own rendering,
@@ -31,8 +39,10 @@ pub(crate) enum TostringRendering {
 
 /// What one `table.concat` element read did; see `State::concat_append_raw`.
 pub(crate) enum ConcatRead {
-    /// The element was a string or number and its bytes are in the output.
-    Appended,
+    /// The element was a string or number (`number`: rendered, a
+    /// `NumberToText` for the caller to charge) and its bytes are in the
+    /// output.
+    Appended { number: bool },
     /// The element has this type, which `table.concat` rejects.
     Invalid(super::LuaType),
     /// The raw value is nil and the metatable has `__index`: read through
@@ -769,6 +779,50 @@ impl State {
         self.pack_values(first, count, None)
     }
 
+    /// `table.pack`'s charges for `count` values, the callback's and the
+    /// leaf's: what `{n = select("#", ...), ...}` charges, in its order, a
+    /// `NewTable`, the `n` field's `TableWrite`, then the array batch's
+    /// `ArrayElement`s at once.
+    pub(crate) fn charge_pack(&mut self, count: u64) -> Result<()> {
+        self.charge(crate::cost_model::Charge::NewTable, 1)?;
+        self.charge(crate::cost_model::Charge::TableWrite, 1)?;
+        self.charge(crate::cost_model::Charge::ArrayElement, count)
+    }
+
+    /// `table.pack`'s charges as one weighted sum, for a leaf that commits
+    /// only when the whole of it is admissible.
+    pub(crate) fn pack_cost(&self, count: u64) -> u64 {
+        use crate::cost_model::Charge;
+        self.cost
+            .cost(Charge::NewTable, 1)
+            .saturating_add(self.cost.cost(Charge::TableWrite, 1))
+            .saturating_add(self.cost.cost(Charge::ArrayElement, count))
+    }
+
+    /// One raw write of a sequence shift: `t[to] = t[from]` on the plain
+    /// table at stack index `table_idx`, which the library has checked has
+    /// no sequence metamethods. Used for the admitted prefix of a shift a
+    /// budget refuses partway (`table.insert`, `table.remove`).
+    pub(crate) fn raw_sequence_move(
+        &mut self,
+        table_idx: isize,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        let idx = self.convert_idx(table_idx)?;
+        let ptr = self.stack[idx]
+            .as_table_ptr()
+            .expect("the caller validated the table");
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sequence keys are array positions, far below 2^53"
+        )]
+        let (from, to) = (Val::num(from as f64), Val::num(to as f64));
+        let value = self.heap.table(ptr).get(&from);
+        self.heap.edit_table(ptr).insert(to, value)?;
+        Ok(())
+    }
+
     /// The body of [`State::pack_arguments`] for the `count` values from
     /// `first`, which end the stack. With `table_slot` `None` the new table
     /// is pushed after them; with `Some(slot)` (the `table.pack` leaf, whose
@@ -834,7 +888,7 @@ impl State {
             return Ok(ConcatRead::NeedsIndex);
         };
         Ok(match self.append_concat_value(val, out)? {
-            Ok(()) => ConcatRead::Appended,
+            Ok(number) => ConcatRead::Appended { number },
             Err(typ) => ConcatRead::Invalid(typ),
         })
     }
@@ -845,14 +899,15 @@ impl State {
     pub(crate) fn concat_append_top(&self, out: &mut Vec<u8>) -> Result<ConcatRead> {
         let val = self.at_index(-1)?;
         Ok(match self.append_concat_value(val, out)? {
-            Ok(()) => ConcatRead::Appended,
+            Ok(number) => ConcatRead::Appended { number },
             Err(typ) => ConcatRead::Invalid(typ),
         })
     }
 
     /// Appends a `gsub` replacement result, rooted on top of the stack, to
     /// `out` without an owned copy: a string from the pool, a number in its
-    /// default spelling. Any other type comes back as `Err(type)`, before the
+    /// default spelling (`Ok(true)`, a rendering the caller charges). Any
+    /// other type comes back as `Err(type)`, before the
     /// size cap is checked. Out of line so the number rendering's scratch is
     /// not part of the replacement frames, which stay live across the
     /// replacement call's native re-entry. The stack is unchanged.
@@ -860,7 +915,7 @@ impl State {
     pub(crate) fn append_gsub_result_top(
         &self,
         out: &mut Vec<u8>,
-    ) -> Result<std::result::Result<(), super::LuaType>> {
+    ) -> Result<std::result::Result<bool, super::LuaType>> {
         let val = self.at_index(-1)?;
         self.append_concat_value(val, out)
     }
@@ -882,7 +937,8 @@ impl State {
 
     /// Appends `table.concat`'s rendering of `val` to `out`: a string's bytes
     /// straight from the pool, a number through `number_to_text`, with no
-    /// owned copy in between. Any other type comes back as `Err(type)` for
+    /// owned copy in between; `Ok(true)` reports a number rendered, which the
+    /// caller charges. Any other type comes back as `Err(type)` for
     /// the caller's invalid-value error; the output-size limit is checked
     /// before anything is appended. Neither allocates on the heap nor
     /// collects, so a raw-read element needs no rooting.
@@ -890,7 +946,7 @@ impl State {
         &self,
         val: Val,
         out: &mut Vec<u8>,
-    ) -> Result<std::result::Result<(), super::LuaType>> {
+    ) -> Result<std::result::Result<bool, super::LuaType>> {
         let text;
         let bytes: &[u8] = match val.kind() {
             ValKind::Str(s) => self.heap.get_string(s),
@@ -903,7 +959,7 @@ impl State {
         let next = crate::limits::checked_string_growth(out.len(), bytes.len())?;
         out.reserve(next - out.len());
         out.extend_from_slice(bytes);
-        Ok(Ok(()))
+        Ok(Ok(val.as_num().is_some()))
     }
 
     /// Push the `__len` call window `[handler, val, val]` after one
@@ -1000,7 +1056,7 @@ impl State {
     /// stack. `pos` must be in `1..=raw_len(table_idx) + 1`; a bad index, a
     /// non-table or an invalid position leaves the stack and table unchanged.
     /// Growth failure also leaves the value on the stack.
-    /// Charges no cost; the Lua `table.insert` wrapper charges a flat 1.
+    /// Charges no cost; the Lua `table.insert` wrapper charges its writes.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn table_insert_at(&mut self, table_idx: isize, pos: usize) -> Result<()> {
         self.check_usable()?;
@@ -1401,7 +1457,7 @@ impl State {
         self.guarded(|state| {
             let raw = crate::native_call!(
                 "to_string_with_meta->tostring_bytes_unguarded",
-                state.tostring_bytes_unguarded(idx)
+                state.tostring_bytes_unguarded(idx, Rendering::Host)
             )?;
             Self::lossy_utf8_from_vec(raw)
         })
@@ -1430,15 +1486,22 @@ impl State {
         self.guarded(|state| {
             crate::native_call!(
                 "tostring_bytes->tostring_bytes_unguarded",
-                state.tostring_bytes_unguarded(idx)
+                state.tostring_bytes_unguarded(idx, Rendering::Host)
             )
         })
     }
 
     /// [`State::tostring_bytes`] without the poison boundary, for the
     /// standard library and for [`State::to_string_with_meta`], which runs
-    /// it inside its own guard rather than calling the guarded entry.
-    pub(crate) fn tostring_bytes_unguarded(&mut self, idx: isize) -> Result<Vec<u8>> {
+    /// it inside its own guard rather than calling the guarded entry. A
+    /// `Charged` rendering (a Lua caller's: `print`, `error`) charges one
+    /// `NumberToText` when it renders a number, the argument's own or a
+    /// `__tostring` result; a host rendering charges nothing of its own.
+    pub(crate) fn tostring_bytes_unguarded(
+        &mut self,
+        idx: isize,
+        rendering: Rendering,
+    ) -> Result<Vec<u8>> {
         match crate::native_call!(
             "tostring_bytes_unguarded->tostring_rendering",
             self.tostring_rendering(idx)
@@ -1450,7 +1513,12 @@ impl State {
                 self.pop(1)?;
                 Ok(bytes)
             }
-            TostringRendering::Number(text) => Ok(text.as_bytes().to_vec()),
+            TostringRendering::Number(text) => {
+                if rendering == Rendering::Charged {
+                    self.charge(crate::cost_model::Charge::NumberToText, 1)?;
+                }
+                Ok(text.as_bytes().to_vec())
+            }
             TostringRendering::Bytes(bytes) => Ok(bytes),
         }
     }
@@ -1533,7 +1601,7 @@ impl State {
                 let value_type = val.typ();
                 let rendering = crate::native_call!(
                     "error_value->tostring_bytes_unguarded",
-                    self.tostring_bytes_unguarded(idx)
+                    self.tostring_bytes_unguarded(idx, Rendering::Charged)
                 )?;
                 ErrorValue::Object {
                     value_type,

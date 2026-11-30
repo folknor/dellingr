@@ -443,11 +443,11 @@ mod tests {
         let model = CostModel::default()
             .with(Charge::Pow, 10)
             .with(Charge::Add, 0)
-            .with(Charge::StringFormat, 3);
+            .with(Charge::FormatQuote, 3);
         let rendered = report_fixture(model).to_string();
         let header = format!(
             "Static cost estimate: 25\n\
-             Cost model: version {COST_MODEL_VERSION}, weights 1 except + = 0, ^ = 10, string.format = 3\n"
+             Cost model: version {COST_MODEL_VERSION}, weights 1 except + = 0, ^ = 10, string.format %q = 3\n"
         );
         assert!(rendered.contains(&header), "{rendered}");
         assert!(rendered.contains("  +: 1 x 0 = 0\n"), "{rendered}");
@@ -470,7 +470,8 @@ mod tests {
         state
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect("native-call program should run");
-        assert_eq!(state.cost_used(), 3);
+        // floor's 1, pack's table, `n` write and element, upper's 1.
+        assert_eq!(state.cost_used(), 5);
     }
 
     #[test]
@@ -479,10 +480,11 @@ mod tests {
             "local x = 0; for i = 1, 3 do do local y = i; x = x + y end end; return x",
         )
         .expect("closure-free loop should parse");
-        // Static analysis counts the loop body's single add once; the
-        // runtime sweep below observes it three times.
-        assert_eq!(closure_free.root().own_cost(), 1);
-        assert_eq!(closure_free.root().total_cost(), 1);
+        // Static analysis counts the loop body's add and the loop's step
+        // (`FOR_LOOP`, an `Add`) once each; the runtime sweep below observes
+        // each three times.
+        assert_eq!(closure_free.root().own_cost(), 2);
+        assert_eq!(closure_free.root().total_cost(), 2);
 
         let dynamic = analyze_cost("local function f(...) return ... end; return f(1, f())")
             .expect("dynamic-call program should parse");
@@ -500,7 +502,7 @@ mod tests {
             (
                 "local x = 0; for i = 1, 3 do do local y = i; x = x + y end end; return x",
                 RetCount::Fixed(1),
-                3,
+                6,
             ),
             (
                 "local function f(...) return ... end; return f(1, f())",

@@ -176,16 +176,20 @@ be encouraged to write more code, not less. A host that must be able to stop
 such a script triggers its `Interrupt` (see "Stopping a script from the host"
 in [docs/budget.md](docs/budget.md)).
 
-A string library call costs 1, and `string.format` 1 per directive; pattern
-matching adds 1 per matcher step or substring-scan comparison. Bytes read and
-produced are free, as they are for `..`. `table.insert`, `table.remove`,
-`table.pack`, and `table.concat` cost a flat 1 regardless of elements shifted,
-stored, or joined, `table.move` and `table.sort` charge per element, and
-global `unpack` and `table.unpack` are free regardless of elements visited. Structural semantics
-remain free by design. A helper extraction, an intermediate name, or another
-legible refactor should not make a script more expensive, because the budget is
-a game-design instrument rather than a CPU meter. Per-function charges are
-listed in [docs/budget.md](docs/budget.md).
+The same work costs the same however it is spelled. The budget prices one
+schedule of primitive events (an arithmetic result, a table write, a new
+table, a number rendered as text or parsed from it, a join of two string
+pieces, a substring, a matcher step), and every spelling that performs an
+event pays it: `x = v` and `_G.x = v` both pay a table write, `"x=" .. n` and
+`"x=" .. tostring(n)` both pay a rendering and a join, a numeric `for` pays
+its step as `i = i + 1` does, `table.insert(t, v)` pays what
+`t[#t + 1] = v` does, and `60 * 1000` pays its multiplication (nothing is
+constant-folded). Reads, comparisons, calls and control flow are free, so a
+helper extraction, an intermediate name, or another legible refactor does not
+make a script more expensive. Bytes read and produced are free. Library
+functions with no primitive spelling (`math.floor`, `string.upper`,
+`string.find`'s call, `table.sort`, ...) charge a published unit. The
+schedule and per-function charges are in [docs/budget.md](docs/budget.md).
 
 Embedders can set the weight of every costed operation with a `CostModel`, or
 turn accounting off with `Costing::Off`, through `State::builder().costing(..)`.

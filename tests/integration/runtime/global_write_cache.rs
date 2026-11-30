@@ -66,15 +66,23 @@ fn builtin_rebinding_preserves_writer_behavior() {
 }
 
 #[test]
-fn global_writes_remain_cost_free() {
+fn global_writes_charge_a_table_write_whether_cached_or_not() {
+    // A global store is a table write, as `_G.x = v` is: two `SET_GLOBAL`s
+    // (`writer` and `x`) and three adds, on the cold and the cached path.
     let mut state = State::new();
-    // The adds must involve a local so constant folding leaves all three as
-    // runtime (costed) operations; the global write itself must charge 0.
     support::run(
         &mut state,
         "function writer(v) x = v + 1 + 1 + 1 end; writer(1)",
     );
-    assert_eq!(state.cost_used(), 3);
+    assert_eq!(state.cost_used(), 5);
+    let before = state.cost_used();
+    support::run(&mut state, "writer(1)");
+    assert_eq!(state.cost_used() - before, 4);
+    assert_eq!(
+        support::cost_of("x = 1"),
+        support::cost_of("_G.x = 1"),
+        "a global store and a field store on _G"
+    );
 }
 
 #[cfg(feature = "snapshot")]

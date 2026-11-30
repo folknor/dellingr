@@ -56,7 +56,7 @@ pub use save_state::{
 };
 pub(crate) use stack::RESULT_BUFFER_CAPACITY;
 pub(crate) use string_arg::StringArg;
-pub(crate) use table_ops::{ConcatRead, TostringRendering};
+pub(crate) use table_ops::{ConcatRead, Rendering, TostringRendering};
 
 use crate::det_hash::{IndexMap, IndexSet};
 use std::sync::Arc;
@@ -810,6 +810,30 @@ impl State {
         self.consume_cost(self.cost.cost(charge, units))
     }
 
+    /// Charge `units` units of `charge` one unit at a time: the outcome of
+    /// `units` consecutive one-unit charges, so a budget crossed partway
+    /// admits the unit that crossed it and refuses the next. Used where a
+    /// site's events stand for operations each spelled as its own charge
+    /// elsewhere (a join, a conversion).
+    pub(crate) fn charge_units(&mut self, charge: Charge, units: u64) -> Result<()> {
+        self.check_usable()?;
+        if self.charge_meter(charge).consume_units(units) {
+            Ok(())
+        } else {
+            Err(self.budget_exceeded_error())
+        }
+    }
+
+    /// How many of `units` one-unit charges of `charge`
+    /// ([`State::charge_units`]) the budget admits, charging those. A site
+    /// that performs its writes one by one up to that prefix and then fails
+    /// with [`State::budget_exceeded_error`] matches the hand-written loop's
+    /// effects.
+    pub(crate) fn charge_units_admitted(&mut self, charge: Charge, units: u64) -> Result<u64> {
+        self.check_usable()?;
+        Ok(self.charge_meter(charge).consume_units_admitted(units))
+    }
+
     /// A meter whose unit costs the weight of `charge`, for work that charges
     /// as it runs without VM state (the pattern matcher).
     pub(crate) fn charge_meter(&mut self, charge: Charge) -> CostMeter<'_> {
@@ -987,7 +1011,7 @@ impl State {
             .expect("a general gmatch iterator holds its program");
         let result = self.with_string_arg(
             &StringArg::Slot(subject_idx),
-            Charge::StringGmatch,
+            Charge::MatchStep,
             |subject, meter, interrupt| operation(subject, &mut matcher, meter, interrupt),
         )?;
         Ok((result, matcher))

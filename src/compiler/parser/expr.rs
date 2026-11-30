@@ -216,7 +216,7 @@ impl Parser<'_> {
             };
             let line = self.input.next()?.line;
             let rhs = self.parse_multiplication()?;
-            chain.push(self, op, rhs, line)?;
+            chain.push(op, rhs, line);
         }
         Ok(chain.finish())
     }
@@ -233,7 +233,7 @@ impl Parser<'_> {
             };
             let line = self.input.next()?.line;
             let rhs = self.parse_unary()?;
-            chain.push(self, op, rhs, line)?;
+            chain.push(op, rhs, line);
         }
         Ok(chain.finish())
     }
@@ -262,24 +262,15 @@ impl Parser<'_> {
                 operand: Box::new(operand),
                 line,
             }),
-            _ => self.negate(operand, line)?,
+            // Never constant-folded, a literal operand included: `-5` is a
+            // negation of `5` and charges `Negate` like `-k` does, since the
+            // same operation costs the same however it is spelled
+            // (docs/budget.md, "Arithmetic").
+            _ => Expr::new(ExprKind::Neg {
+                operand: Box::new(operand),
+                line,
+            }),
         })
-    }
-
-    /// Negation, folding a number literal operand into its negated literal.
-    /// A folded constant keeps its operand's stamp; a refused fold (negative
-    /// zero, NaN, a full pool) stays a charged negation.
-    fn negate(&mut self, operand: Expr, line: u32) -> Result<Expr> {
-        if let ExprKind::Num(idx) = operand.kind {
-            let value = -self.number_literal(idx)?;
-            if let Some(folded) = self.try_fold_literal(value)? {
-                return Ok(Expr::new(ExprKind::Num(folded)));
-            }
-        }
-        Ok(Expr::new(ExprKind::Neg {
-            operand: Box::new(operand),
-            line,
-        }))
     }
 
     /// Parse an exponentiation expression (`^`). Right-associative, Precedence 1.
@@ -287,12 +278,7 @@ impl Parser<'_> {
         let base = self.parse_primary()?;
         if let Some(token) = self.input.try_pop(TokenKind::Caret)? {
             let exponent = self.parse_unary()?;
-            // `^` is deliberately never constant-folded, unlike `+ - * / %`.
-            // The runtime `pow` is the in-crate correctly rounded one
-            // (`crmath::pow`), identical on every host, so folding would be
-            // bit-safe; it stays unfolded because a folded literal is free
-            // while a runtime `^` is charged as an instruction, and folding
-            // would move cost charges.
+            // No operator is constant-folded (see `parse_unary`).
             return Ok(Expr::new(ExprKind::Pow {
                 base: Box::new(base),
                 exponent: Box::new(exponent),
@@ -481,10 +467,8 @@ impl Parser<'_> {
     }
 }
 
-/// A same-precedence arithmetic chain under construction. While every
-/// operand so far has folded into one number literal, a further literal
-/// operand folds too, exactly when the emitting parser's last two
-/// instructions were both literal pushes.
+/// A same-precedence arithmetic chain under construction. Nothing folds:
+/// literal operands stay runtime operations, charged like any other.
 struct ChainBuilder {
     first: Expr,
     rest: Vec<ArithLink>,
@@ -498,22 +482,8 @@ impl ChainBuilder {
         }
     }
 
-    fn push(&mut self, parser: &mut Parser<'_>, op: ArithOp, rhs: Expr, line: u32) -> Result<()> {
-        if self.rest.is_empty()
-            && op.foldable()
-            && let (ExprKind::Num(lhs), ExprKind::Num(rhs_idx)) = (&self.first.kind, &rhs.kind)
-        {
-            let value = (op.function())(
-                parser.number_literal(*lhs)?,
-                parser.number_literal(*rhs_idx)?,
-            );
-            if let Some(folded) = parser.try_fold_literal(value)? {
-                self.first = Expr::new(ExprKind::Num(folded));
-                return Ok(());
-            }
-        }
+    fn push(&mut self, op: ArithOp, rhs: Expr, line: u32) {
         self.rest.push(ArithLink { op, rhs, line });
-        Ok(())
     }
 
     fn finish(self) -> Expr {

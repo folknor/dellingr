@@ -92,7 +92,12 @@ fn region_outcome_at(
     state
         .set_cost_budget(i64::MAX)
         .expect("the State is metered");
-    state.get_global("peek").expect("peek is defined");
+    state.get_global("peek").expect("peek is read");
+    // `peek = function ...` is a charged global write: a budget too small
+    // for it leaves no closure, the same on both paths.
+    if state.typ(-1) == dellingr::LuaType::Nil {
+        return (completed, used, [f64::MIN; 3]);
+    }
     state
         .call(ArgCount::Fixed(0), RetCount::Fixed(3))
         .expect("peek runs unmetered");

@@ -7,8 +7,10 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::support;
 
-const BENCH_SETUP_COST_BUDGET: i64 = 2_000_000;
-const BENCH_KERNEL_COST_BUDGET: i64 = 40_000_000;
+// A setup fills tables of up to a million entries in a numeric `for`: one
+// write and one loop step (an `Add`) per entry.
+const BENCH_SETUP_COST_BUDGET: i64 = 4_000_000;
+const BENCH_KERNEL_COST_BUDGET: i64 = 80_000_000;
 const BENCH_SCRIPT_WORKERS: usize = 8;
 
 // The generated parse probe has no separate verdict-side benchmark file.

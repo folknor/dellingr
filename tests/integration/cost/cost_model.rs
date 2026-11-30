@@ -43,8 +43,13 @@ const CASES: &[(Charge, &str)] = &[
     (Charge::NewTable, "return {}"),
     (Charge::TableWrite, "local t = {} t.x = 1"),
     (Charge::ArrayElement, "return {1, 2}"),
-    (Charge::Rawset, "rawset({}, 'k', 1)"),
-    (Charge::MathAbs, "math.abs(1)"),
+    (Charge::Join, "local a = 'x' return a .. a"),
+    (Charge::NumberToText, "return tostring(5)"),
+    (Charge::TextToNumber, "return tonumber('5')"),
+    (Charge::NumberToByte, "return string.format('%c', 65)"),
+    (Charge::Substring, "return string.sub('abc', 1, 2)"),
+    (Charge::MatchStep, "string.match('abc', 'b')"),
+    (Charge::ScanCompare, "string.find('abc', 'b', 1, true)"),
     (Charge::MathAcos, "math.acos(0.5)"),
     (Charge::MathAsin, "math.asin(0.5)"),
     (Charge::MathAtan, "math.atan(1)"),
@@ -56,8 +61,6 @@ const CASES: &[(Charge, &str)] = &[
     (Charge::MathFloor, "math.floor(1.5)"),
     (Charge::MathFmod, "math.fmod(5, 3)"),
     (Charge::MathLog, "math.log(2)"),
-    (Charge::MathMax, "math.max(1, 2)"),
-    (Charge::MathMin, "math.min(1, 2)"),
     (Charge::MathModf, "math.modf(1.5)"),
     (Charge::MathRad, "math.rad(1)"),
     (Charge::MathRandom, "math.random()"),
@@ -65,7 +68,6 @@ const CASES: &[(Charge, &str)] = &[
     (Charge::MathSqrt, "math.sqrt(4)"),
     (Charge::MathTan, "math.tan(1)"),
     (Charge::StringFind, "string.find('abc', 'b')"),
-    (Charge::StringFormat, "string.format('%s', 'x')"),
     (
         Charge::StringGmatch,
         "for _ in string.gmatch('ab', '%a') do end",
@@ -74,13 +76,8 @@ const CASES: &[(Charge, &str)] = &[
     (Charge::StringLower, "string.lower('ABC')"),
     (Charge::StringMatch, "string.match('abc', 'b')"),
     (Charge::StringReverse, "string.reverse('abc')"),
-    (Charge::StringSub, "string.sub('abc', 1, 2)"),
     (Charge::StringUpper, "string.upper('abc')"),
-    (Charge::TableConcat, "table.concat({'a', 'b'}, ',')"),
-    (Charge::TableInsert, "table.insert({}, 1)"),
-    (Charge::TableMove, "table.move({1, 2}, 1, 2, 3)"),
-    (Charge::TablePack, "table.pack(1, 2)"),
-    (Charge::TableRemove, "table.remove({1, 2})"),
+    (Charge::FormatQuote, "string.format('%q', 'x')"),
     (Charge::TableSort, "table.sort({2, 1})"),
 ];
 
@@ -229,27 +226,35 @@ fn library_weights_scale_flat_charges() {
     assert_eq!(cost_under(&model, "string.upper('')"), 3);
     assert_eq!(cost_under(&model, "string.upper('abcd')"), 3);
     assert_eq!(cost_under(&model, "string.upper('abcdefgh')"), 3);
-    let model = only(Charge::StringSub, 4);
+    let model = only(Charge::Substring, 4);
     assert_eq!(cost_under(&model, "string.sub('hello', 1, 3)"), 4);
     assert_eq!(cost_under(&model, "string.sub('hello', 1, 0)"), 4);
-    // The table-library flat charges stay flat however much they move.
-    let model = only(Charge::TableInsert, 6);
+    assert_eq!(cost_under(&only(Charge::MathSqrt, 9), "math.sqrt(4)"), 9);
+}
+
+#[test]
+fn library_writes_are_the_table_write_event() {
+    // Every library write weighs what an assignment does: an append is one
+    // write (and an `Add`), a positional insert one per shifted element plus
+    // the value, `rawset` one.
+    let model = only(Charge::TableWrite, 6);
     assert_eq!(cost_under(&model, "local t = {} table.insert(t, 1)"), 6);
+    assert_eq!(cost_under(&model, "local t = {} t[#t + 1] = 1"), 6);
     assert_eq!(
         cost_under(&model, "local t = {1, 2, 3, 4} table.insert(t, 1, 0)"),
-        6
+        30
     );
-    assert_eq!(cost_under(&only(Charge::MathSqrt, 9), "math.sqrt(4)"), 9);
-    assert_eq!(
-        cost_under(&only(Charge::Rawset, 8), "rawset({}, 'k', 1)"),
-        8
-    );
+    assert_eq!(cost_under(&model, "rawset({}, 'k', 1)"), 6);
+    assert_eq!(cost_under(&model, "local t = {} t.k = 1"), 6);
+    let add = only(Charge::Add, 5);
+    assert_eq!(cost_under(&add, "local t = {} table.insert(t, 1)"), 5);
+    assert_eq!(cost_under(&add, "local t = {} t[#t + 1] = 1"), 5);
 }
 
 #[test]
 fn a_library_weight_covers_only_its_own_function() {
-    // The weight of string.match does not touch string.find, and the other
-    // way round, including the pattern work each runs.
+    // The per-call weight of string.match does not touch string.find, and
+    // the other way round; the pattern work each runs is a shared event.
     let find = "string.find('hello world', 'o w')";
     let matched = "string.match('hello world', 'o w')";
     assert_eq!(cost_under(&only(Charge::StringMatch, 5), find), 0);
@@ -259,32 +264,31 @@ fn a_library_weight_covers_only_its_own_function() {
 }
 
 #[test]
-fn a_library_weight_covers_its_matcher_and_scan_work() {
+fn matcher_steps_are_one_event_whichever_function_runs_them() {
     let short = "a".repeat(10);
     let long = "a".repeat(100);
-    for (charge, function) in [(Charge::StringFind, "find"), (Charge::StringMatch, "match")] {
-        let model = only(charge, 3);
-        let cost =
-            |subject: &str| cost_under(&model, &format!("string.{function}('{subject}', '%a+%d')"));
-        let short_cost = cost(&short);
-        let long_cost = cost(&long);
+    let model = only(Charge::MatchStep, 3);
+    let cost = |function: &str, subject: &str| {
+        cost_under(&model, &format!("string.{function}('{subject}', '%a+%d')"))
+    };
+    for function in ["find", "match"] {
         // The matcher work grows with the subject, and all of it is weighted.
-        assert!(long_cost > short_cost, "{function}");
-        assert_eq!(short_cost % 3, 0, "{function}");
-        assert_eq!(long_cost % 3, 0, "{function}");
+        assert!(cost(function, &long) > cost(function, &short), "{function}");
+        assert_eq!(cost(function, &long) % 3, 0, "{function}");
         assert_eq!(
-            long_cost / 3,
+            cost(function, &long) / 3,
             cost_under(
-                &only(charge, 1),
+                &only(Charge::MatchStep, 1),
                 &format!("string.{function}('{long}', '%a+%d')")
             ),
             "{function}"
         );
     }
-    let model = only(Charge::StringGsub, 2);
+    // The same search pays the same steps through either function.
+    assert_eq!(cost("find", &long), cost("match", &long));
     let gsub = |subject: &str| cost_under(&model, &format!("string.gsub('{subject}', '%a', 'x')"));
     assert!(gsub(&long) > gsub(&short));
-    assert_eq!(gsub(&long) % 2, 0);
+    assert_eq!(gsub(&long) % 3, 0);
 }
 
 #[test]
@@ -293,7 +297,7 @@ fn zero_weights_make_work_free() {
     assert_eq!(cost_under(&model, "local a = 3 local b = a + a"), 0);
     // Other charges still apply.
     assert_eq!(cost_under(&model, "local a = 3 local b = a * a"), 1);
-    let model = CostModel::default().with(Charge::StringFormat, 0);
+    let model = CostModel::default().with(Charge::Join, 0);
     assert_eq!(
         cost_under(&model, "string.format('%s %s', 'long', 'text')"),
         0
@@ -321,7 +325,12 @@ fn a_zero_weight_opcode_skips_the_budget_check() {
 
 #[test]
 fn a_zero_weight_library_call_skips_the_budget_check() {
-    let mut state = metered(only(Charge::MathSqrt, 0).with(Charge::Add, 1));
+    // The loop's step is an `Add`, made free here with the call.
+    let mut state = metered(
+        CostModel::default()
+            .with(Charge::MathSqrt, 0)
+            .with(Charge::Add, 0),
+    );
     state.set_cost_budget(0).expect("the State is metered");
     support::try_run(&mut state, "for i = 1, 100 do math.sqrt(i) end")
         .expect("a free library call needs no budget");
@@ -424,7 +433,7 @@ fn table_move_stops_at_the_first_element_that_starts_with_no_budget() {
     // Each copied element is a charge unit of weight 3. The element in flight
     // when the budget crosses zero completes; the next one never starts.
     fn after_move(budget: i64) -> (bool, Vec<f64>, u64) {
-        let mut state = metered(only(Charge::TableMove, 3));
+        let mut state = metered(only(Charge::TableWrite, 3));
         support::run(&mut state, "t = {1, 2, 3, 4, 5}");
         state.set_cost_budget(budget).expect("metered");
         let result = support::try_run(&mut state, "table.move(t, 1, 4, 2)");
@@ -449,17 +458,14 @@ fn table_move_stops_at_the_first_element_that_starts_with_no_budget() {
     assert_eq!(after_move(10), (false, vec![1.0, 1.0, 2.0, 3.0, 4.0], 12));
 }
 
-/// `string.format` charges each directive as one atomic unit, admitted
-/// before its argument is rendered, and a call with no directive one unit
-/// once it has succeeded; literal text (a `%%` escape included) is free.
-/// Every budget across the call must stop where that charge sequence does.
+/// `string.format` charges one `Join` per boundary between its template's
+/// pieces (each maximal literal run, `%%` escapes inside it, and each
+/// directive), one unit at a time once the output is built. Every budget
+/// across the call must stop where that charge sequence does.
 #[test]
-fn format_directives_stop_at_the_first_directive_that_starts_with_no_budget() {
+fn format_joins_stop_at_the_first_join_that_starts_with_no_budget() {
     const WEIGHT: u32 = 3;
-    enum Step {
-        Atomic(u64),
-    }
-    // One charge: refused only when it starts with no budget left.
+    // One unit: refused only when it starts with no budget left.
     fn charge(remaining: &mut i64, used: &mut u64, cost: u64) -> bool {
         if *remaining <= 0 {
             return false;
@@ -468,42 +474,36 @@ fn format_directives_stop_at_the_first_directive_that_starts_with_no_budget() {
         *used += cost;
         true
     }
-    // Where the charge sequence stops under `budget`: (refused, cost used).
-    fn expected(steps: &[Step], budget: i64) -> (bool, u64) {
+    // Where `joins` one-unit charges stop under `budget`: (refused, used).
+    fn expected(joins: u64, budget: i64) -> (bool, u64) {
         let (mut remaining, mut used) = (budget, 0u64);
-        let weight = u64::from(WEIGHT);
-        for step in steps {
-            let admitted = match *step {
-                Step::Atomic(units) => charge(&mut remaining, &mut used, units * weight),
-            };
-            if !admitted {
+        for _ in 0..joins {
+            if !charge(&mut remaining, &mut used, u64::from(WEIGHT)) {
                 return (true, used);
             }
         }
         (false, used)
     }
 
-    for (source, steps) in [
-        ("string.format('ab%%cd')", vec![Step::Atomic(1)]),
-        ("string.format('ab%dcd%%', 42)", vec![Step::Atomic(1)]),
-        (
-            "string.format('%d, %s and %q', 1, 'two', 'three')",
-            vec![Step::Atomic(1), Step::Atomic(1), Step::Atomic(1)],
-        ),
+    for (source, joins) in [
+        ("string.format('ab%%cd')", 0),
+        ("string.format('ab%dcd%%', 42)", 2),
+        ("string.format('%d, %s and %q', 1, 'two', 'three')", 4),
+        ("string.format('%s%s', '', '')", 1),
     ] {
-        let full = expected(&steps, i64::MAX).1;
+        let full = expected(joins, i64::MAX).1;
         assert_eq!(
-            cost_under(&only(Charge::StringFormat, WEIGHT), source),
+            cost_under(&only(Charge::Join, WEIGHT), source),
             full,
             "{source}"
         );
         for budget in 0..=i64::try_from(full).expect("a small cost") {
-            let mut state = metered(only(Charge::StringFormat, WEIGHT));
+            let mut state = metered(only(Charge::Join, WEIGHT));
             state.set_cost_budget(budget).expect("metered");
             let result = support::try_run(&mut state, source);
             assert_eq!(
                 (is_budget_exceeded(&result), state.cost_used()),
-                expected(&steps, budget),
+                expected(joins, budget),
                 "{source} under budget {budget}"
             );
         }
@@ -519,9 +519,9 @@ fn scans_and_matchers_stop_mid_way_at_a_weight_above_one() {
     ] {
         let model = only(
             if source.starts_with("string.find") {
-                Charge::StringFind
+                Charge::ScanCompare
             } else {
-                Charge::StringMatch
+                Charge::MatchStep
             },
             3,
         );

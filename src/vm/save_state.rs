@@ -4620,9 +4620,9 @@ mod tests {
     }
 
     #[test]
-    fn fused_and_folded_closures_round_trip_through_save_load() {
+    fn fused_branch_and_literal_arithmetic_closures_round_trip_through_save_load() {
         // A parser-emitted closure carrying fused compare-and-branch opcodes
-        // and folded literals must pass the load-side verifier and run.
+        // and literal arithmetic must pass the load-side verifier and run.
         let mut state = State::new();
         crate::Program::compile("function count(n)\n  local i = 0\n  while i < n do i = i + 1 end\n  if i == n then return i + 60 * 1000 end\n  return -1\nend", None).and_then(|program| state.load(&program))
             .expect("script compiles");

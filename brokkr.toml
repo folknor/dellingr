@@ -303,7 +303,7 @@ only = [
     "instr::tests::persisted_encodings_match_fixture",
     "library::crmath_golden::",
     "library::replay_goldens::remainder",
-    "library::replay_goldens::folded_remainder",
+    "library::replay_goldens::literal_remainder",
     "snapshot::save_golden::",
 ]
 

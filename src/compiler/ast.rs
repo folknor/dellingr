@@ -2,7 +2,7 @@
 //! consumes.
 //!
 //! The parser keeps every side effect it had when it emitted bytecode
-//! directly - literal-pool insertion, constant folding, upvalue resolution,
+//! directly - literal-pool insertion, upvalue resolution,
 //! limit checks - at the same parse events, and records here what each
 //! emission point knew: the line stamp of every instruction that can fault
 //! or name a call site, and the upvalue-close decisions made at scope and
@@ -72,7 +72,7 @@ pub(super) enum ExprKind {
     Nil,
     True,
     False,
-    /// A number literal by pool index (folded results included).
+    /// A number literal by pool index.
     Num(u16),
     /// A string literal by pool index.
     Str(u16),

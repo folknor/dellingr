@@ -262,11 +262,11 @@ impl<'a> Parser<'a> {
                 Ok(step)
             }
             TokenKind::Do => {
-                // The implicit step is a required bytecode constant, unlike an
-                // optional folded result. LOAD_NUM has no immediate-number
-                // form, so it needs a pool slot even without a source numeral.
-                // Synthesizing 1 through arithmetic would charge extra cost and
-                // make a full pool change loop setup semantics.
+                // The implicit step is a required bytecode constant. LOAD_NUM
+                // has no immediate-number form, so it needs a pool slot even
+                // without a source numeral. Synthesizing 1 through arithmetic
+                // would charge extra cost and make a full pool change loop
+                // setup semantics.
                 let i = self.find_or_add_number(1.0)?;
                 Ok(Expr::new(ExprKind::Num(i)))
             }

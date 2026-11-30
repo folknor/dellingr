@@ -53,8 +53,8 @@ struct GlobalRef(usize);
 /// Ordered literal storage for one chunk while parsing.
 ///
 /// The string set becomes the bytecode pool at chunk completion. The number
-/// vector stays in the chunk for constant folding, while its map stores only
-/// equality keys and indices.
+/// vector lives in the chunk, while its map stores only equality keys and
+/// indices.
 #[derive(Debug, Default)]
 struct LiteralPoolIndices {
     strings: IndexSet<Vec<u8>>,
@@ -341,39 +341,6 @@ impl<'a> Parser<'a> {
             self.funcs.literal_indices.numbers.insert(key, index);
         }
         Ok(index)
-    }
-
-    /// The value of a number literal by pool index.
-    fn number_literal(&self, idx: u16) -> Result<f64> {
-        self.funcs
-            .chunk
-            .number_literals
-            .get(usize::from(idx))
-            .copied()
-            .ok_or_else(|| self.internal_error(ParserFault::FoldedLiteralOutOfRange))
-    }
-
-    /// Folding must preserve signed zero and NaN behavior, and a full pool
-    /// must leave otherwise valid source compilable using runtime arithmetic.
-    ///
-    /// Folding is a deliberate, documented exception to "naming an intermediate
-    /// must not make a script more expensive": the folded expression charges
-    /// nothing, while the same arithmetic over locals is charged at runtime. The
-    /// operand literals stay in `number_literals` as dead entries (they count
-    /// toward the literal limit, are serialized into snapshots and occupy
-    /// runtime literal slots). They are not compacted away because that would
-    /// change snapshot contents for identical source, which is replay-visible.
-    fn try_fold_literal(&mut self, value: f64) -> Result<Option<u16>> {
-        if value.is_nan() || (value == 0.0 && value.is_sign_negative()) {
-            return Ok(None);
-        }
-        match self.find_or_add_number(value) {
-            Ok(index) => Ok(Some(index)),
-            Err(error) => match error.kind() {
-                ErrorKind::SyntaxError(SyntaxError::TooManyNumbers) => Ok(None),
-                _ => Err(error),
-            },
-        }
     }
 
     /// A literal-kind token that arrived without the value the lexer builds

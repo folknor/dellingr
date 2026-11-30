@@ -85,26 +85,41 @@ fn basic_native_charges_are_exact() {
         ("return string.gmatch('', '')", 1),
         ("return string.gsub('', '', '')", 1),
         ("return string.gsub('abcdef', 'x', 'y', 0)", 1),
-        // format: 1 per directive, at least 1; literal text is free.
-        ("return string.format('')", 1),
-        ("return string.format('literal text %% only')", 1),
-        ("return string.format('%s', 'abcdef')", 1),
-        ("return string.format('%d %5.2f %q', 1, 2, 'x')", 3),
-        // Table constructor, its array elements, then concat's flat 1.
-        ("return table.concat({}, '')", 2),
-        ("return table.concat({}, 'x')", 2),
-        ("return table.concat({'a', 'b'}, '')", 4),
-        ("return table.concat({'a', 'bb'}, ',')", 4),
+        // format: each conversion's events, then a join per boundary
+        // between pieces; literal text and a string's own `%s` are free.
+        ("return string.format('')", 0),
+        ("return string.format('literal text %% only')", 0),
+        ("return string.format('%s', 'abcdef')", 0),
+        ("return string.format('%.2s', 'abcdef')", 1),
+        // Two renders, a quote, and four joins between five pieces.
+        ("return string.format('%d %5.2f %q', 1, 2, 'x')", 7),
+        // A parse and a render, as `tonumber` then `%d` would pay.
+        ("return string.format('%d', '12')", 2),
+        ("return string.format('%c', 65)", 1),
+        // Table constructor, its array elements, then concat's joins; a
+        // given separator is a piece of its own.
+        ("return table.concat({}, '')", 1),
+        ("return table.concat({}, 'x')", 1),
+        ("return table.concat({'a', 'b'})", 4),
+        ("return table.concat({'a', 'b'}, '')", 5),
+        ("return table.concat({'a', 'bb'}, ',')", 5),
+        ("return table.concat({1, 'bb'}, ',')", 6),
+        // A number argument is rendered once.
+        ("return string.upper(12)", 2),
+        ("return string.sub(12345, 2, 3)", 2),
+        // Two renders, the call, and three scan comparisons.
+        ("return string.find(12345, 3)", 6),
     ] {
         assert_eq!(support::cost_of(source), expected, "{source}");
     }
 }
 
 /// Output that crosses the string size cap is refused with the size error,
-/// and the bytes produced are free either way: both calls charge only their
-/// one directive.
+/// and the bytes produced are free either way. The joins are charged once
+/// the output is built, so the refused call charges none and the fitting
+/// call its one.
 #[test]
-fn format_output_across_the_size_cap_charges_only_its_directives() {
+fn format_output_across_the_size_cap_charges_only_built_joins() {
     fn after_format(format: &str) -> (dellingr::Result<()>, u64) {
         let mut state = State::new();
         state
@@ -127,7 +142,7 @@ fn format_output_across_the_size_cap_charges_only_its_directives() {
             if *size == MAX_STRING_BYTES + 2 && *limit == MAX_STRING_BYTES),
         "{error}"
     );
-    assert_eq!(crossing_cost, fitting_cost);
+    assert_eq!(crossing_cost, 0);
     assert_eq!(fitting_cost, 1);
 }
 
@@ -218,7 +233,9 @@ fn matcher_refusal_is_a_budget_error_at_the_exact_budget() {
 fn gsub_does_not_return_a_partial_result_and_keeps_callback_effects() {
     let (mut state, error) = run_with_budget(
         "calls = 0; result = string.gsub('aaaa', 'a', function() calls = calls + 1; return 'xx' end)",
-        3,
+        // The first global write, the call, the first match's comparison,
+        // and the first replacement's add and write.
+        5,
     );
     assert!(matches!(error.kind(), ErrorKind::BudgetExceeded { .. }));
     support::eval(&mut state, "return calls, result", 2);
@@ -350,8 +367,9 @@ fn refusal_leaves_snapshot_state_quiescent() {
 #[test]
 fn table_concat_cost_is_identical_with_or_without_a_budget() {
     for (source, expected_cost, expect_invalid_value) in [
-        ("return table.concat({'a', 'bb'}, ',')", 4, false),
-        ("return table.concat({'a', false, 'bb'}, ',')", 5, true),
+        ("return table.concat({'a', 'bb'}, ',')", 5, false),
+        // The constructor's charges; the joins are never reached.
+        ("return table.concat({'a', false, 'bb'}, ',')", 4, true),
     ] {
         for budget in [None, Some(1_000_000)] {
             let mut state = State::new();

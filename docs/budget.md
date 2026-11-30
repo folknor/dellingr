@@ -1,20 +1,84 @@
 # Cost budget
 
 The budget is a game-design instrument, not a CPU meter. Charges are design
-decisions. Flat and free charges are often deliberate, and structural
-semantics are free on purpose: extracting a helper, naming an intermediate or
-any other legible refactor must not make a script more expensive. Host work
-out of proportion to its charge is a performance concern, not a cost-model
-defect.
+decisions. Host work out of proportion to its charge is a performance
+concern, not a cost-model defect.
 
-There is one deliberate exception: constant folding. The compiler evaluates
-`+ - * / %` over two number literals, and negation of a literal, at compile
-time, so `60 * 1000` costs nothing while `local k = 60; x = k * 1000` is
-charged for the multiplication. `^` is never folded and is always charged, as
-is any operation whose result would be NaN or negative zero, or that finds the
-literal pool full.
-Folding is a compile-time optimization the cost model does not undo; the
-operand literals also stay in the chunk's literal pool as unused entries.
+**The same work costs the same however it is spelled.** Verbose code must
+not cost more than terse code, and obscure code must not cost less. "The same
+work" means the same specified operations, not the same answer: the budget
+prices a schedule of primitive events (see "The event schedule"), and every
+spelling that performs an event, an operator, a library call, a library
+function the dispatch loop runs itself or a typed loop region, charges it
+identically, under the default weights and under any other. Extracting a
+helper, naming an intermediate or any other legible refactor performs the
+same events, so it costs the same. Reads, moves, comparisons, calls and
+control flow are not events and are free.
+
+Nothing is constant-folded: `60 * 1000` performs the multiplication at
+runtime and costs what `local k = 60; x = k * 1000` costs, and `-5` is a
+negation of `5`, like `-k`.
+
+## The event schedule
+
+Each event is one `Charge`, weight 1 under the default model:
+
+- **Arithmetic result** (`Add`, `Sub`, `Mul`, `Div`, `Mod`, `Pow`,
+  `Negate`): the operators, the numeric `for` step on every `FOR_LOOP`
+  execution (the one that ends the loop included, as a `while` loop's
+  `i = i + 1` adds on its last pass), the `ipairs` index advance on every
+  step (the last one, which finds nil, included; the iterator called
+  directly too), an append's `#t + 1` in `table.insert`, and a negation
+  `math.abs` makes.
+- **Table write** (`TableWrite`): constructor fields, indexed and field
+  stores, global stores (`x = v` writes `_G` as `_G.x = v` does), `rawset`,
+  and every write a library call makes.
+- **New table** and **array element** (`NewTable`, `ArrayElement`): a
+  constructor, and the elements its array batch stores (all at once).
+- **Number to text** (`NumberToText`): a number rendered as text, wherever
+  it happens: `tostring(n)`, each number operand of `..`, a numeric
+  `string.format` directive or `%s` of a number, a number argument to the
+  string library (`string.len(n)` included), a number element or separator
+  of `table.concat`, `print(n)` (host output is free; the rendering is not),
+  a number a `__tostring` handler returns, a `gsub` replacement that is or
+  returns a number, and a position capture a `gsub` template writes. The
+  rule attaches to the conversion, not to the operator: `"x=" .. n` and
+  `"x=" .. tostring(n)` both cost 2, `"x=" .. s` costs 1.
+- **Text to number** (`TextToNumber`): `tonumber` of a string (with or
+  without a base, whether or not it parses), a numeral string given to a
+  numeric `string.format` directive, and a numeral string a `__len` handler
+  returns to the table library. `tonumber` of a number is free.
+- **Join** (`Join`): each boundary between the pieces of a string being
+  built, explicit empty pieces included. A `..` chain of k operands pays
+  k - 1 (`"" .. s` pays 1); a `string.format` template pays its pieces minus
+  one, by its grammar (each maximal literal run, `%%` escapes inside it, and
+  each directive); `table.concat` pays its pieces minus one, a given
+  separator (an explicit `""` included) counted as a piece.
+- **Substring** (`Substring`): `string.sub`, and `%s` with a precision.
+- **Number to byte** (`NumberToByte`): `string.format`'s `%c`.
+- **Pattern matcher step** and **substring scan comparison** (`MatchStep`,
+  `ScanCompare`): the work a pattern match or a plain search does, whichever
+  function runs it.
+
+Library functions with no primitive spelling have a published price of their
+own: one unit per call of `find`, `match`, `gmatch` (at creation), `gsub`,
+`upper`, `lower` and `reverse`, of each math function but `abs`, `min` and
+`max`, of `%q` quoting a string (`FormatQuote`), and `table.sort`'s length up
+front. "Native charges" lists each function's events.
+
+Free: reads, moves, comparisons (string `<` and `==` included), `#`,
+`select("#", ...)`, calls, control flow, `tostring` and `%s` of a string,
+and host output.
+
+What the schedule leaves open:
+
+- Counts and positions an API promises with no event behind them (an
+  empty-needle `find`, an empty-pattern `gsub`'s count, position captures
+  themselves) are free, pending a ruling.
+- Comparing a string against constant prefixes identifies its first byte
+  for free (`sub(s, 1, 1)` costs 1), and branch trees and lookup tables
+  compute anything from free comparisons and reads. "The same work" is the
+  same specified operations, so these are not spellings of priced events.
 
 ## Mechanics
 
@@ -33,8 +97,16 @@ operand literals also stay in the chunk's literal pool as unused entries.
   into a Rust callback, a metamethod handler or an iterator function, so the
   reset never races the batch. (A generic `for` step that the dispatch loop
   completes itself for `next` or the `ipairs` iterator invokes no iterator and
-  keeps the batch pending; for a step it declines, the batch is flushed before
-  the iterator call is attempted.)
+  keeps the batch pending, an `ipairs` step's `Add` included; for a step it
+  declines, the batch is flushed before the iterator call is attempted.)
+- A site that makes several events admits them one unit at a time, in its
+  order, so a budget crossed partway stops at the event its separate
+  spellings would: a `..` charges its conversions then its joins before it
+  runs (all at once when they fit the pending batch, which nothing below the
+  threshold can refuse); `string.format` and `table.concat` charge each
+  conversion as its piece renders and their joins once the result is built;
+  a library write is admitted before it is made, and a shift a budget stops
+  partway leaves the writes it paid for, as the hand-written loop would.
 - Loading a snapshot restores the saved counters. Call `set_cost_budget`
   afterwards.
 - Stack-cap enforcement charges nothing.
@@ -82,12 +154,13 @@ extra budget), and Lua has no `pcall` to catch the error.
 ## Static opcode charges
 
 Each opcode declares one charging rule in the opcode table (`OpcodeCharge` in
-`src/instr.rs`): free, one unit of a `Charge` per execution, or, for
-`SET_LIST` alone, one unit per element it stores. Dispatch and static analysis
-both read that declaration. These rows give each opcode charge's static cost
-under the default cost model, where every weight is 1; a row is a `Charge`,
-and "none" covers every free opcode, `CALL` included. The table is checked
-against every declared opcode by a unit test in `vm/frame.rs`.
+`src/instr.rs`): free, one unit of a `Charge` per execution, for `SET_LIST`
+alone one unit per element it stores, or for `CONCAT` alone one unit per
+join. Dispatch and static analysis both read that declaration. These rows
+give each opcode charge's static cost under the default cost model, where
+every weight is 1; a row is a `Charge`, and "none" covers every free opcode,
+`CALL` included. The table is checked against every declared opcode by a unit
+test in `vm/frame.rs`.
 
 | Charge | Operation | Default static cost |
 | --- | --- | --- |
@@ -102,66 +175,74 @@ against every declared opcode by a unit test in `vm/frame.rs`.
 | `NewTable` | `table constructor` | 1 |
 | `TableWrite` | `table write` | 1 |
 | `ArrayElement` | `table constructor array element` | encoded count |
+| `Join` | `join` | operand count minus 1 |
+
+The numeric `for` step (`FOR_LOOP`) is an `Add`, charged on every execution,
+the one that ends the loop included, as a `while` loop's `i = i + 1` adds on
+its last pass. Global stores (`SET_GLOBAL`, `SET_BUILTIN`) are a
+`TableWrite`, as `_G.x = v` and `rawset(_G, "x", v)` are.
 
 A `SET_LIST` ending in a call or `...` has an open count, so static analysis
 counts zero for it; at runtime it charges the live number of elements, all
-at once.
+at once. A `CONCAT` also charges one `NumberToText` per number operand, which
+only the run can see, so static analysis counts its joins alone.
 
 ## Free by design
 
-- Structural constructs, for example `while true do end`.
-- `..`: concatenation output bytes are uncharged; string size remains capped.
-  The same holds for every byte a library call reads or produces (see
-  "String costs").
-- `print`: host output is free by design.
+- Structural constructs, for example `while true do end`: reads, moves,
+  comparisons, calls and control flow are not events.
+- Bytes: a string's length, and the bytes `..` or a library call reads or
+  produces, are never charged; string size remains capped. A string is
+  priced by the events that build it (see "String costs").
+- `print`: host output is free; rendering a number for it is not.
 - `select`: it moves its arguments once, as passing `...` along does.
 - `unpack` and `table.unpack`: free however many elements they visit.
-- `string.len`, `tostring`.
-- Base-library operations `type`, `tonumber`, `rawget`, `rawequal`, `rawlen`,
-  `next`, `pairs`, `ipairs` and its iterator, `getmetatable`, `setmetatable`,
-  and `error`.
+- `string.len` and `tostring` of a string, `tonumber` of a number.
+- Base-library operations `type`, `rawget`, `rawequal`, `rawlen`, `next`,
+  `pairs`, `ipairs` (its iterator pays its index advance), `getmetatable`,
+  `setmetatable`, and `error` (a `__tostring` handler returning a number for
+  it pays that rendering).
 
 ## String costs
 
-A string library call costs 1, and `string.format` 1 per directive (at least
-1); pattern matching adds 1 per matcher step or substring-scan comparison.
-Bytes read and produced are free, as `..`'s are. `table.concat` costs a flat
-1, like `insert`, `remove` and `pack`. "Native charges" below gives each
-function's charge as a consequence.
+A string is priced by the events that build it: one `NumberToText` per
+number rendered, one `Join` per boundary between pieces, one `Substring` per
+extraction, the matcher steps and scan comparisons of a search, and a
+published unit per call of the functions with no primitive spelling. Bytes
+read and produced are free. "Native charges" below gives each function's
+events.
 
 Why this rule:
 
-- **Building strings is structural.** `..`, `tostring` and `#` are free, so a
-  charge for the bytes a library call produces only rewards spelling the same
-  string out by hand. Charging what a call reads would do the same: `"" .. s`
-  reads `s` for nothing.
+- **The same work costs the same.** `"x=" .. n`, `"x=" .. tostring(n)`,
+  `string.format("x=%d", n)` and `table.concat({"x=", n})` render one number
+  and join two pieces, so each costs 2. Charging the bytes instead would
+  reward spelling a string out by hand, since `..` reads and writes them all.
+- **Conversions are priced.** Free text-number conversions turn strings into
+  a free calculator (negation as `tonumber("-" .. tostring(x))`, digit-wise
+  arithmetic by reading `tostring(x)`, unary counting by appending and taking
+  `#`); with them priced, each of those spellings pays at least what the
+  arithmetic it replaces would.
 - **Matching is the priced work.** A pattern match is a search whose work,
   backtracking included, is out of proportion to one call, so each step it
   takes is charged. Its price is a game-design choice; it does not claim that
   free code cannot search.
-- **One unit per call.** Every other string call costs what a math function
-  costs. `format` costs per directive because one call can run many number
-  conversions (rounding, base conversion) that would otherwise each be
-  separate charged operations.
 
 What the rule leaves open:
 
-- A library call can stand in for several priced operations at its flat
-  price, as `table.insert` shifting many elements does. Charges are
-  deliberate prices, not an equivalence with the code a call replaces, under
-  the default model or any other.
-- Strings as a table substitute: appending with `..` saves the `TableWrite`
-  an append to a table would cost; reading a part back through the library
-  costs a call. Accepted.
-- Building a large string is free. It is bounded by `MAX_STRING_BYTES`
-  (16 MiB per string); the host copying behind repeated `..` is a
-  performance concern.
+- `upper`, `lower` and `reverse` cost 1 however long the string; a per-byte
+  price would match a `gsub("%l", map)` spelling.
+- Building a large string pays its joins, not its bytes. It is bounded by
+  `MAX_STRING_BYTES` (16 MiB per string); the host copying behind repeated
+  `..` is a performance concern.
 
 ## Runaway loops are not the VM's problem
 
 Structural code is free, so a loop that does only free work never exhausts a
 budget: `while true do end`, a busy-wait such as `while unit.hp > 0 do end`, or
-a loop whose increment was forgotten runs until the host stops it. This is
+a loop whose increment was forgotten runs until the host stops it. (A numeric
+`for` pays its step, an `Add`, because it performs one; that prices the work,
+it does not bound the loop.) This is
 deliberate. dellingr has no instruction-count limit and no time limit, and
 will not get one: nothing stops a script on its own. A host that wants to
 stop one on demand triggers an interrupt (see "Stopping a script from the
@@ -181,7 +262,7 @@ The arguments for a limit, and why they don't hold here:
 - *"The budget should bound running time."* It bounds the work a script does,
   as a game-design instrument (see the top of this page). It was never a
   running-time bound, and making loops cost something to turn it into one
-  would break the rule that structural code is free.
+  would price control flow, which the schedule leaves free.
 - *"Costed work in the loop would end it anyway."* It does, and loops that only
   read, compare and call cost nothing by design. That changes nothing above:
   such a loop is a bug its author finds while testing.
@@ -194,8 +275,8 @@ The arguments for a limit, and why they don't hold here:
   convenience while developing doesn't justify a limit in the dispatch loop and
   its contract.
 
-Configurable costs (`Costing`) do not change this: loops stay free under every
-model.
+Configurable costs (`Costing`) do not change this: control flow stays free
+under every model.
 
 ## Stopping a script from the host
 
@@ -259,63 +340,99 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   not save it.
 - **Cost.** An interrupted operation has charged what it charged before the
   safepoint. Raw `table.move` prepays its whole range, so after an
-  interruption `cost_used` can count copies it never made. Interrupted runs
-  are not replayable, so this never reaches a replay.
+  interruption `cost_used` can count copies it never made; `table.concat`
+  and `string.format` charge their joins once their result is built, so an
+  interrupted call has paid none. Interrupted runs are not replayable, so
+  this never reaches a replay.
 
 ## Native charges
 
-Base library: `rawset` charges a flat 1, like a `TableWrite` opcode.
+Each library function charges the events it performs (see "The event
+schedule"), or its published unit.
 
-Math library: each function charges a flat 1: `abs`, `acos`, `asin`, `atan`,
-`atan2`, `ceil`, `cos`, `deg`, `exp`, `floor`, `fmod`, `log`, `max`, `min`,
-`modf`, `rad`, `random`, `sin`, `sqrt`, and `tan`.
+Base library:
 
-String library (the rule and its reasoning are under "String costs" above):
+- `tostring`: one `NumberToText` when it renders a number (the argument, or
+  a `__tostring` result); free for anything else.
+- `tonumber`: one `TextToNumber` for a string argument; free for a number.
+- `print`: one `NumberToText` per number it renders; the output is free.
+- `rawset`: one `TableWrite`.
+- The `ipairs` iterator: one `Add` per step, the one that finds nil
+  included, however it is called.
+- `error`: free, except a `__tostring` handler returning a number for it.
 
-- `sub`, `upper`, `lower`, `reverse`: 1 per call.
-- `find`, `match`, `gsub`: 1 per call, plus 1 per matcher step on the
-  Lua-pattern path, or per substring-scan comparison on the plain path. A call
-  that runs no step (an empty pattern or needle, `init` past the end, a `gsub`
-  limit of zero) costs 1. Captures, `gsub` output and reading the replacement
-  are free.
-- `gmatch`: 1 when the iterator is created, then the matcher steps of each
-  call. A leading `^`, which `gmatch` matches as a literal byte, runs the same
-  steps as `%^`. An empty pattern's iterator runs no matcher and charges
-  nothing. A search that finds no match exhausts the iterator, so later
-  calls run no matcher and charge nothing; an interrupted or refused search
-  does not.
-- `format`: 1 per directive, at least 1 per call. Each directive's unit is
-  atomic, charged after the directive parses and validates and before its
-  argument is rendered, so a refused directive runs no `__tostring`; a
-  budget crossed at one directive lets it finish and refuses the next. A
-  format string with no directive charges its 1 once the call has succeeded.
-  Literal text and `%%` escapes are free.
+Math library: `abs` charges one `Negate` when its argument's sign bit is set
+(a negative number or -0) and nothing otherwise, as `x < 0 and -x or x` pays
+its negation only when it takes it; `min` and `max` only compare and are
+free; every other function (`acos`, `asin`, `atan`, `atan2`, `ceil`, `cos`,
+`deg`, `exp`, `floor`, `fmod`, `log`, `modf`, `rad`, `random`, `sin`,
+`sqrt`, `tan`) charges its own published unit per call. Its arguments are
+validated first, so an argument error costs nothing.
+
+String library (the rule and its reasoning are under "String costs" above).
+A number argument pays one `NumberToText` when it is rendered:
+
+- `sub`: one `Substring`.
+- `upper`, `lower`, `reverse`: their own unit per call.
+- `len`: free for a string.
+- `find`, `match`, `gsub`: their own unit per call, plus one `MatchStep` per
+  matcher step on the Lua-pattern path, or one `ScanCompare` per
+  substring-scan comparison on the plain path. A call that runs no step (an
+  empty pattern or needle, `init` past the end, a `gsub` limit of zero) costs
+  its unit. Captures, `gsub` output and reading the replacement are free; a
+  `gsub` replacement that is a number, or a function or table result that is
+  one, pays its rendering, and a template's `%N` naming a position capture
+  pays one `NumberToText` per application (charged once the scan ends).
+- `gmatch`: its unit when the iterator is created, then the `MatchStep`s of
+  each call. A leading `^`, which `gmatch` matches as a literal byte, runs
+  the same steps as `%^`. An empty pattern's iterator runs no matcher and
+  charges nothing. A search that finds no match exhausts the iterator, so
+  later calls run no matcher and charge nothing; an interrupted or refused
+  search does not.
+- `format`: each directive's conversion as it renders (`%d`, `%i`, `%u`,
+  `%o`, `%x`, `%X`, `%e`, `%E`, `%f`, `%g`, `%G`, `%a`, `%A`: one
+  `NumberToText`, after one `TextToNumber` for a numeral string; `%c`: one
+  `NumberToByte`, after a `TextToNumber` for a numeral string; `%s`: one
+  `NumberToText` for a number or a `__tostring` result that is one, plus a
+  `Substring` when it has a precision; `%q`: one `FormatQuote` for a string,
+  one `NumberToText` for a number; `nil`, booleans and `%p` free), then one
+  `Join` per boundary between the template's pieces, one unit at a time, once
+  the output is built. A numeric template pays its rendering. Literal text and
+  `%%` escapes are free.
 
 Table library:
 
-- `insert`, `remove`, `pack`: flat 1, however many elements they shift or
-  store. This is a deliberate cost-model choice. The metamethod path charges
-  the same. The metamethod paths for `insert` and `remove` reject a shift
-  distance at or above `TABLE_SORT_MAX_LEN` with `SequenceShiftTooLarge`
-  before any `__index` or `__newindex` shift access.
-- `move`: 1 per element copied, with an empty range charging 1.
-- `concat`: flat 1, however many elements it joins, admitted after every
-  argument check (including the length, which honours `__len`, and the range)
-  and before the first element is read. An argument error costs nothing.
+- `insert`: an append (`table.insert(t, v)`) is one `Add` and one
+  `TableWrite`, as `t[#t + 1] = v`; an insert at a position is one
+  `TableWrite` per shifted element plus one for the value.
+- `remove`: one `TableWrite` per shifted element plus the final clear, made
+  even on an empty sequence.
+- `pack`: one `NewTable`, the `n` field's `TableWrite`, then one
+  `ArrayElement` per value, as `{n = select("#", ...), ...}`.
+- `move`: one `TableWrite` per element copied; an empty range copies, and
+  charges, nothing.
+- `concat`: one `NumberToText` per number element (and once for a number
+  separator), then its joins once the result is built. An argument error, or
+  an invalid element, costs no join.
 - `sort`: the length of the original range (at least 1), charged before any
   comparator runs. A Lua comparator also incurs its normal execution cost, as
   do sequence-library metamethod handlers.
 
+Every library write is admitted before it is made, after its source read on
+the metamethod paths. A raw shift whose writes the budget admits only in
+part makes the admitted ones, in shift order, and fails, as the hand-written
+loop and raw `table.move` do. The metamethod paths for `insert` and `remove`
+reject a shift distance at or above `TABLE_SORT_MAX_LEN` with
+`SequenceShiftTooLarge` before any `__index` or `__newindex` shift access.
+
 ## The cost registry
 
-Every costed operation is registered in `src/cost_model.rs` as a `Charge`:
-each costed operator opcode (`+ - * / % ^`, unary `-`, table creation, table
-write, and each array element a constructor stores) and each costed library
-function. A charge site measures its work in the units listed above (one per
-call, per directive, per element or per matcher step) and charges units times the
-charge's weight, saturating. A library function's weight also covers the
-matcher and substring-scan work it runs. The default model weighs every charge
-1, which gives the charges this page lists. Free operations have no registry
+Every costed event is registered in `src/cost_model.rs` as a `Charge`: the
+primitive events of "The event schedule", which every spelling shares, and
+the published units of the library functions that have no primitive
+spelling. A charge site measures its work in events and charges units times
+the charge's weight, saturating. The default model weighs every charge 1,
+which gives the charges this page lists. Free operations have no registry
 entry, so no model can make them cost anything. `Charge::ALL` lists the
 registry and `Charge::name` names each entry.
 
@@ -328,7 +445,7 @@ use dellingr::{Charge, CostModel, Costing, State};
 
 let model = CostModel::default()
     .with(Charge::Pow, 10)
-    .with(Charge::StringFormat, 0);
+    .with(Charge::Join, 0);
 let state = State::builder().costing(Costing::Metered(model)).build();
 ```
 
@@ -350,9 +467,9 @@ built with.
   budget to exhaust, so a script can run unbounded.
 - **Host charges are raw.** `consume_cost` is never weighted.
 - **Admission is unchanged by weights.** Each site keeps the granularity it
-  has at weight 1. An atomic charge (an opcode, a flat library charge, a
-  sort's up-front charge) completes when it crosses the budget, and the next
-  one fails. A per-unit charge stops at the first unit that starts with no
+  has at weight 1. An atomic charge (an opcode, a library call's unit, a
+  sort's up-front charge, a constructor's or `table.pack`'s array batch)
+  completes when it crosses the budget, and the next one fails. A per-unit charge stops at the first unit that starts with no
   budget left: `table.move` copies exactly the elements it paid for, and a
   scan or pattern match stops part way. A unit that starts with budget left
   completes at its full weight, so the budget can be overshot by less than one
@@ -365,13 +482,14 @@ built with.
 Snapshots save and restore the costing along with the counters (see
 `save-state.md`).
 
-## Flat charges are deliberate
+## Units are part of the model
 
-The units each site measures are part of the cost model. Changing any of them
-or a default weight, including making a free function charge, changes
-`cost_used` for existing scripts and replays, so it needs a
-new `COST_MODEL_VERSION` if the current version has shipped. Do not "fix" a
-flat charge to be proportional.
+The events each site measures are part of the cost model. Changing any of
+them or a default weight, including making a free function charge, changes
+`cost_used` for existing scripts and replays, so it needs a new
+`COST_MODEL_VERSION` if the current version has shipped. A site charges the
+events its work performs, so that every spelling of the same work pays the
+same; a published unit stands where no primitive spelling exists.
 
 ## `COST_MODEL_VERSION`
 
@@ -392,8 +510,8 @@ compiler emission.
 `tests/fixtures/cost_golden.txt` pins source costs and fixed-input native
 charges. The cost tests also check that every function registered in `_G`,
 `math`, `string` and `table` has a call probe there; the documented free
-functions are probed for a zero charge, and the `ipairs` probe also calls the
-iterator it returns. Specialized tests read named pins (mostly cost deltas)
+functions are probed for a zero charge, and a source row calls the `ipairs`
+iterator for its one advance. Specialized tests read named pins (mostly cost deltas)
 from the same fixture, so those values are versioned too.
 
 Changing a released fixture row requires an unreleased version and its
@@ -418,7 +536,9 @@ under the version contract above.
 
 `analyze_cost` (and `dellingr --analyze`) sums each costed opcode once across
 the main chunk and every nested function body, whether or not invoked. Loops
-and branches count once. Call opcodes have no static charge, and the analyzer
+and branches count once (a numeric `for` step among them). A `..` counts its
+joins; its number conversions depend on its operands at runtime and are
+excluded, as an `ipairs` step's advance is. Call opcodes have no static charge, and the analyzer
 does not inspect their callees, so all native library charges are excluded,
 both flat and data-dependent. The estimate does not bound runtime cost or
 estimate native-library cost.

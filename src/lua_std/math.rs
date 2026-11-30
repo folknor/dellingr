@@ -26,10 +26,13 @@ use crate::crmath;
 use crate::error::{ArgDetail, ErrorKind, LibraryError, LibraryFunction};
 use std::f64::consts::PI;
 
-// Every math function charges one unit per call under its own `Math*` charge.
-// The charges are registered in `crate::cost_model` (units measured here, the
-// weight from the registry). The units are data-independent: no function here
-// does work proportional to its inputs.
+// Every math function but three charges one unit per call under its own
+// `Math*` charge, a published price with no primitive spelling. `abs`, `min`
+// and `max` charge the primitive events they perform instead (a `Negate`
+// when `abs` negates; comparisons, which are free), so they cost what the
+// same operations spelled with operators cost. The charges are registered in
+// `crate::cost_model` (units measured here, the weight from the registry).
+// No function here does work proportional to its inputs.
 // Keep registration order stable: it determines table iteration order and
 // snapshot baselines.
 // The constants follow the functions in the math table; keep their order stable.
@@ -78,17 +81,20 @@ pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         state.push_number(x.sqrt())?;
         Ok(1)
     }),
-    // math.abs(x) - costs 1
+    // math.abs(x) - one `Negate` when it negates (the sign bit is set: a
+    // negative number or -0), else free, as `x < 0 and -x or x` pays for
+    // its negation only when it takes it
     ("math.abs", |state| {
-        state.charge(Charge::MathAbs, 1)?;
         let x = check_number_named(state, 1, "abs")?;
+        if abs_negates(x) {
+            state.charge(Charge::Negate, 1)?;
+        }
         state.set_top(0)?;
         state.push_number(x.abs())?;
         Ok(1)
     }),
-    // math.min(...) - costs 1, returns minimum of all arguments
+    // math.min(...) - free, a comparison per argument; returns the minimum
     ("math.min", |state| {
-        state.charge(Charge::MathMin, 1)?;
         let n = state.top_isize();
         let mut result = check_number_named(state, 1, "min")?;
         // bounded: one step per argument, at most MAX_ARGUMENTS.
@@ -99,9 +105,8 @@ pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         state.push_number(result)?;
         Ok(1)
     }),
-    // math.max(...) - costs 1, returns maximum of all arguments
+    // math.max(...) - free, a comparison per argument; returns the maximum
     ("math.max", |state| {
-        state.charge(Charge::MathMax, 1)?;
         let n = state.top_isize();
         let mut result = check_number_named(state, 1, "max")?;
         // bounded: one step per argument, at most MAX_ARGUMENTS.
@@ -292,6 +297,13 @@ pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 // The computations below are shared by the callbacks above and by the
 // dispatch loop's direct execution of library leaves (`vm/leaf.rs`), so the
 // two paths cannot drift apart.
+
+/// Whether `math.abs(x)` negates: the sign bit is set (a negative number,
+/// -0, or a NaN carrying it), so the result's bits differ from `x`'s. The
+/// callback and the leaf charge one `Negate` exactly then.
+pub(crate) fn abs_negates(x: f64) -> bool {
+    x.is_sign_negative()
+}
 
 /// One step of `math.min`: the running minimum after seeing `v`.
 pub(crate) fn min_step(result: f64, v: f64) -> f64 {

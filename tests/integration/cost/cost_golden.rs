@@ -2,7 +2,7 @@
 //!
 //! `COST_MODEL_VERSION` covers the cost of a given source: per-opcode charges,
 //! native library charges and compiler emission (which opcodes a source turns
-//! into, e.g. constant folding). If one of these assertions fails, the cost of
+//! into, e.g. fused branches). If one of these assertions fails, the cost of
 //! identical source changed. Review it under the versioning policy in
 //! `docs/budget.md` before updating the fixture.
 //!
@@ -128,28 +128,28 @@ fn unpack_charges_nothing_for_lookups_reached_before_an_index_error() {
     assert_eq!(costs, [expected, expected]);
 }
 
-/// `table.insert`, `table.remove` and `table.pack` charge a flat 1 and
-/// `unpack` is free, however many elements are shifted, visited or stored.
-/// This is a deliberate game-design choice of the cost model (the budget is
-/// not a CPU meter), pinned here so it is not re-filed as a bug. Each pair
-/// performs the same costed bytecode operations on different data, so the
-/// difference is exactly the data-dependent library charge: zero.
+/// `table.insert` and `table.remove` charge one `TableWrite` per element
+/// they shift (plus their own write), `table.pack` one `ArrayElement` per
+/// value, as the same work spelled with assignments and a constructor does,
+/// and `unpack` is free whatever it visits. Each pair performs the same
+/// costed bytecode operations on different data, so the difference is
+/// exactly the data-dependent library charge.
 #[test]
-fn table_library_charges_are_flat() {
+fn table_library_charges_count_their_events() {
     let setup = "local t = {} for i = 1, 50 do t[i] = i end";
     let pairs: &[(&str, &str, &str)] = &[
-        // Front insert and append cost the same.
-        ("insert", "local d = -49", "local d = 1"),
-        // Front remove and pop cost the same.
-        ("remove", "local d = -49", "local d = 0"),
+        // A front insert shifts 50 elements an insert at #t + 1 does not.
+        ("insert", "local d = 1 - 50", "local d = 51 - 50"),
+        // A front remove shifts 49 elements a pop does not.
+        ("remove", "local d = 1 - 50", "local d = 50 - 50"),
         // unpack is free whatever the range.
         ("unpack", "local j = 10", "local j = 1"),
         ("unpack_empty", "local j = 1", "local j = 0"),
-        // pack costs 1 whatever the argument count.
+        // pack stores 9 more elements.
         ("pack", "local j = 10", "local j = 1"),
     ];
     for &(name, wide, narrow) in pairs {
-        let expected = pinned_cost(&format!("flat:{name}"));
+        let expected = pinned_cost(&format!("events:{name}"));
         let body = match name {
             "insert" => "local p = #t + d table.insert(t, p, 0)",
             "remove" => "local p = #t + d table.remove(t, p)",
@@ -225,7 +225,7 @@ fn fixture_fingerprint(fixture: &str) -> u64 {
 /// version's fingerprint after review. The last entry must match the current
 /// version and fingerprint, and fingerprints are unique across versions.
 /// The history starts at version 8, when this fixture replaced the in-test corpus.
-const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0xc724_4687_ecc5_8014)];
+const COST_MODEL_HISTORY: &[(u16, u64)] = &[(8, 0x7731_8aae_9088_6a97), (9, 0xae6e_bd82_b568_bb30)];
 
 const PIN_CONSUMER_SOURCES: &[(&str, &str)] = &[
     ("cost_golden", include_str!("cost_golden.rs")),
@@ -435,7 +435,8 @@ fn mid_run_budget_reset_sees_a_flushed_meter() {
             state
                 .set_cost_budget(1_000_000)
                 .expect("the State is metered");
-            state.set_user_data(prefix + setup_cost);
+            // Each prefix iteration is one add and one loop step.
+            state.set_user_data(2 * prefix + setup_cost);
             state.push_new_rust_fn(reset).unwrap();
             state.set_global("reset").unwrap();
             support::run(

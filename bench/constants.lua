@@ -1,6 +1,6 @@
 -- brokkr verdict workload derived from examples/numerics/constants.lua
--- (see that file for the probe rationale: the regression tracker for
--- parse-time constant folding). Same kernel, repeated K times
+-- (see that file for the probe rationale: literal-only arithmetic, which
+-- no longer folds). Same kernel, repeated K times
 -- per _bench call so one call is ~100ms and the standalone run takes a
 -- few seconds in a release build.
 

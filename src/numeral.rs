@@ -1,5 +1,5 @@
 //! Lua numeral recognition and numeric semantics shared by runtime-facing
-//! conversions and the compile-time constant folder.
+//! conversions, the dispatch loop and the typed loop regions.
 
 /// The one quiet-NaN bit pattern that stands in for every NaN wherever its
 /// bits must not depend on the host: hardware default NaNs differ by host
@@ -23,10 +23,8 @@ pub(crate) fn canonical_nan(n: f64) -> f64 {
     }
 }
 
-// The VM dispatch calls these named functions directly and the constant
-// folder reaches the same definitions through the opcode rows
-// (`ArithOp::function`), so a folded result is bit-identical to the runtime
-// one by construction.
+// The VM dispatch and the typed loop regions call these named functions
+// directly, so every path computes bit-identical results by construction.
 
 /// Lua `+` on numbers.
 #[inline(always)]
@@ -54,8 +52,8 @@ pub(crate) fn lua_div(a: f64, b: f64) -> f64 {
 
 /// Lua 5.4 floored modulo, including its special floating-point cases.
 ///
-/// The parser's constant folder must produce the bit-exact result the VM
-/// would compute at runtime, so both call this one definition.
+/// Every path that computes `%` calls this one definition, so their results
+/// are bit-exact.
 pub(crate) fn lua_modulo(a: f64, b: f64) -> f64 {
     let mut m = a % b;
     if (m > 0.0 && b < 0.0) || (m < 0.0 && b > 0.0) {

@@ -344,7 +344,7 @@ fn same_table_move_order_depends_on_overlap() {
 }
 
 #[test]
-fn negative_len_removals_charge_the_flat_cost() {
+fn negative_len_removals_charge_one_write_per_shift() {
     let script = |pos| {
         format!(
             "local t = setmetatable({{}}, {{__len = function() return -2 end, \
@@ -352,9 +352,12 @@ fn negative_len_removals_charge_the_flat_cost() {
              table.remove(t, {pos})"
         )
     };
-    // table.remove charges a flat 1 on the metamethod path too, however many
-    // elements shift; a deliberate game-design choice of the cost model.
-    assert_eq!(support::cost_of(script(-5)), support::cost_of(script(-4)));
+    // table.remove charges one write per shifted element on the metamethod
+    // path too: from -5 it shifts once more than from -4.
+    assert_eq!(
+        support::cost_of(script(-5)) - support::cost_of(script(-4)),
+        1
+    );
 }
 
 #[test]

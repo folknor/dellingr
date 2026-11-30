@@ -89,13 +89,15 @@ fn numeric_strings_and_percent_are_supported() {
 }
 
 #[test]
-fn string_format_charges_one_unit_per_directive_whatever_its_bytes() {
+fn string_format_charges_its_events_whatever_its_bytes() {
     for (source, expected, cost) in [
+        // A precision keeps a prefix: one substring.
         ("return string.format('%.1s', 'abcdef')", &b"a"[..], 1),
+        // A quote, a numeral parsed then rendered, and two joins.
         (
             "return string.format('%q|%d', 'abc', '12')",
             &b"\"abc\"|12"[..],
-            2,
+            5,
         ),
     ] {
         let mut state = State::new();

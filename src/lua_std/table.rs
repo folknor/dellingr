@@ -63,15 +63,16 @@ fn clear_raw_move_interrupt_test_hook() {
 // Each entry is named by its full catalog id; the `table` table key is the part
 // after `table.` (`lua_std::CatalogSegment`).
 pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
-    // table.insert(t, [pos,] value) - costs 1
+    // table.insert(t, [pos,] value)
     // Inserts value at position pos in t, shifting elements up.
     // If pos is omitted, inserts at the end.
     //
-    // The flat cost of insert and remove is a deliberate game-design choice
-    // of the cost model (the budget is not a CPU meter), even though a
-    // mid-array call shifts every later element. Charging
-    // by shift distance would change costs for existing scripts and require a
-    // COST_MODEL_VERSION bump. The metamethod path charges the same flat 1.
+    // Charges the events the call performs (docs/budget.md, "Native
+    // charges"): an append is a length read, an `Add` and a `TableWrite`,
+    // as `t[#t + 1] = v` is; an insert at a position is one `TableWrite` per
+    // shifted element plus the value's. Each write is admitted one unit at a
+    // time in shift order, so a budget crossed partway leaves the writes it
+    // paid for, as the hand-written shift would.
     //
     // Both follow Lua 5.4: the length comes from `__len` and every read and
     // write goes through `__index`/`__newindex` (5.4's lua_geti/lua_seti). A
@@ -79,7 +80,6 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // storage shift instead; the two paths are observably identical there and
     // charge the same.
     ("table.insert", |state| {
-        state.charge(Charge::TableInsert, 1)?;
         check_type_named(state, 1, LuaType::Table, "insert")?;
         let num_args = state.get_top();
 
@@ -94,6 +94,8 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         if num_args == 2 {
             // table.insert(t, value) - append at end
             let len = state.table_len(1)?;
+            state.charge(Charge::Add, 1)?;
+            state.charge(Charge::TableWrite, 1)?;
             state.sequence_insert(1, len + 1, len)?;
         } else if num_args == 3 {
             // table.insert(t, pos, value)
@@ -104,6 +106,18 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 return Err(position_out_of_bounds(state, "insert"));
             }
             let pos = usize::try_from(pos).expect("validated insertion position is positive");
+            let writes = (len + 1 - pos) as u64 + 1;
+            let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
+            if paid < writes {
+                // The shift's first `paid` writes, top down, then the
+                // refusal: what the hand-written shift leaves.
+                // bounded: fewer writes than the shift, itself bounded by
+                // the table's array part.
+                for step in 0..usize::try_from(paid).expect("fewer writes than the shift") {
+                    state.raw_sequence_move(1, len - step, len + 1 - step)?;
+                }
+                return Err(state.budget_exceeded_error());
+            }
             state.sequence_insert(1, pos, len)?;
         } else {
             return Err(state.library_error(LibraryError::WrongNumberOfArguments {
@@ -114,13 +128,14 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         state.set_top(0)?;
         Ok(0)
     }),
-    // table.remove(t [, pos]) - costs 1
+    // table.remove(t [, pos])
     // Removes and returns the element at position pos.
     // If pos is omitted, removes the last element.
     //
-    // Flat charge: see table.insert.
+    // Charges one `TableWrite` per shifted element plus the final clear,
+    // which Lua makes even on an empty sequence (`t[0] = nil`), admitted as
+    // table.insert's are.
     ("table.remove", |state| {
-        state.charge(Charge::TableRemove, 1)?;
         check_type_named(state, 1, LuaType::Table, "remove")?;
         if state.has_sequence_metamethods(1)? {
             return crate::native_call!(
@@ -146,6 +161,22 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 
         state.set_top(1)?;
         // Stack: [t]
+        let shifted = if (1..=len).contains(&pos) {
+            len - pos
+        } else {
+            0
+        };
+        let writes = shifted as u64 + 1;
+        let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
+        if paid < writes {
+            // The shift's first `paid` writes, bottom up, then the refusal.
+            // bounded: fewer writes than the shift, itself bounded by the
+            // table's array part.
+            for step in 0..usize::try_from(paid).expect("fewer writes than the shift") {
+                state.raw_sequence_move(1, pos + step + 1, pos + step)?;
+            }
+            return Err(state.budget_exceeded_error());
+        }
         state.sequence_remove(1, pos, len)?;
         // Stack: [t, removed_value]
         state.remove(1)?; // Remove table, leave value
@@ -188,16 +219,16 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // Returns list[i], list[i+1], ..., list[j].
     // Default: i=1, j=#list
     ("table.unpack", table_unpack_values),
-    // table.pack(...) - costs 1
+    // table.pack(...)
     // Returns a new table with all arguments stored into keys 1, 2, etc.
     // and with a field "n" with the total number of arguments.
     //
-    // The flat charge is a deliberate game-design choice of the cost model
-    // (the budget is not a CPU meter), not an oversight: do not charge per
-    // argument.
+    // Charges what `{n = select("#", ...), ...}` does, in its order: a
+    // `NewTable`, the `n` field's `TableWrite`, then one `ArrayElement` per
+    // value, those at once as a constructor's array batch is.
     ("table.pack", |state| {
-        state.charge(Charge::TablePack, 1)?;
         let num_args = state.top_isize();
+        state.charge_pack(num_args.unsigned_abs() as u64)?;
         state.pack_arguments()?;
 
         // Move the table into slot 1 and drop the arguments in one truncate,
@@ -225,13 +256,22 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // An owned copy, so the separator's slot is dropped (and it can be
         // collected) during `__index` as before; a short one, the usual
         // case, is copied into a stack array without an allocation.
-        let sep = if state.is_none_or_nil(2)? {
-            BytesCopy::new(b"")
-        } else {
+        // A given separator is a piece between every two elements, an
+        // explicit "" included, as `a .. "" .. b` joins it; an omitted or
+        // nil one joins the elements directly.
+        let separated = !state.is_none_or_nil(2)?;
+        let sep = if separated {
             if state.typ(2) != LuaType::Number {
                 check_type_named(state, 2, LuaType::String, "concat")?;
             }
-            BytesCopy::of_string_or_number(state, 2)?
+            let sep = BytesCopy::of_string_or_number(state, 2)?;
+            if state.typ(2) == LuaType::Number {
+                // Rendered once, here.
+                state.charge(Charge::NumberToText, 1)?;
+            }
+            sep
+        } else {
+            BytesCopy::new(b"")
         };
         let sep = sep.as_slice();
 
@@ -240,13 +280,12 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 
         state.set_top(1)?;
 
-        // A flat 1 per call, like insert, remove and pack (docs/budget.md,
-        // "String costs"): bytes read and joined are free. It is admitted
-        // after every argument check, including `__len`, and before the
-        // first element read, so argument errors cost nothing and no
-        // `__index` runs on a spent budget.
+        // Charges (docs/budget.md, "String costs"): one `NumberToText` per
+        // number element as it is read and rendered, then, once the result
+        // is built, one `Join` per boundary between its pieces, one unit at
+        // a time, as the single chain `t[i] .. sep .. t[i + 1]` charges.
+        // Bytes read and joined are free.
         if i > j {
-            state.charge(Charge::TableConcat, 1)?;
             state.set_top(0)?;
             state.push_bytes(b"")?;
             return Ok(1);
@@ -255,7 +294,12 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // Keys past +-2^53 would round onto each other as f64 keys; refuse
         // such ranges as table.move, insert and remove do.
         check_sequence_keys(state, i, j, LibraryFunction::Concat)?;
-        state.charge(Charge::TableConcat, 1)?;
+        let elements = (j - i).unsigned_abs() + 1;
+        let joins = if separated {
+            2 * (elements - 1)
+        } else {
+            elements - 1
+        };
 
         let mut result = state.take_result_buffer();
         for idx in i..=j {
@@ -282,19 +326,26 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // Reference wording (5.4.7, and the installed 5.2 agrees): the
             // element's type and its index, not the generic concatenation
             // TypeError, which loses the index.
-            if let ConcatRead::Invalid(value_type) = read {
-                return Err(state.library_error(LibraryError::InvalidConcatValue {
-                    value_type,
-                    index: idx,
-                }));
+            match read {
+                ConcatRead::Invalid(value_type) => {
+                    return Err(state.library_error(LibraryError::InvalidConcatValue {
+                        value_type,
+                        index: idx,
+                    }));
+                }
+                ConcatRead::Appended { number: true } => {
+                    state.charge(Charge::NumberToText, 1)?;
+                }
+                ConcatRead::Appended { number: false } | ConcatRead::NeedsIndex => {}
             }
         }
 
+        state.charge_units(Charge::Join, joins)?;
         state.set_top(0)?;
         state.push_result_buffer(result)?;
         Ok(1)
     }),
-    // table.move(a1, f, e, t [, a2]) - costs one per copied element
+    // table.move(a1, f, e, t [, a2]) - one `TableWrite` per copied element
     // Moves elements from table a1 to table a2 (or a1 if not given).
     // Copies a1[f..e] to a2[t..t+(e-f)]. Returns a2.
     // Follows Lua 5.4 (the function is absent in 5.2): reads go through
@@ -357,16 +408,17 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         let same_table = count > 0 && state.raw_equal(1, dest_idx);
         let backwards = same_table && t > f && t <= e;
         if count == 0 {
-            state.charge(Charge::TableMove, 1)?;
+            // No copy, no write: an empty range charges nothing, as an empty
+            // hand-written copy loop does.
         } else if honour_meta {
-            // A handler can fail during a read or write, so charge each
-            // attempted metamethod copy immediately before dispatch.
+            // A handler can fail during a read or write, so each copy's
+            // `TableWrite` is admitted between its read and its store
+            // (`move_element`).
             for step in 0..count {
                 let i = if backwards { count - 1 - step } else { step };
                 // Before the charge, so an interruption has paid only for
                 // the copies attempted.
                 state.poll_gc_checkpoint()?;
-                state.charge(Charge::TableMove, 1)?;
                 crate::native_call!(
                     "lib:table.move->move_element:metamethods",
                     move_element(state, f + i, t + i, dest_idx, honour_meta)
@@ -381,7 +433,7 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // therefore do not depend on whether a budget is configured, and
             // the hot copy loop carries no budget checks.
             let admitted = state
-                .charge_meter(Charge::TableMove)
+                .charge_meter(Charge::TableWrite)
                 .consume_units_admitted(
                     u64::try_from(count).expect("a nonempty move count is positive"),
                 );
@@ -482,6 +534,9 @@ fn move_element(
             "move_element->get_table_unguarded",
             state.get_table_unguarded(1)
         )?;
+        // The copy's write, admitted after its source read and before its
+        // store, as `a2[t] = a1[f]` admits it.
+        state.charge(Charge::TableWrite, 1)?;
         crate::native_call!("move_element->set_index", set_index(state, dest_idx))
     } else {
         state.get_table_raw(1)?;
@@ -514,7 +569,11 @@ pub(super) fn sequence_len(
     // the result with lua_tointegerx, including numeral strings.
     let len = match state.typ(-1) {
         LuaType::Number => exact_i64(state.to_number(-1)?),
-        LuaType::String => parse_lua_numeral(state.to_bytes(-1)?).and_then(exact_i64),
+        LuaType::String => {
+            // The parse `tonumber` would make of the handler's result.
+            state.charge(Charge::TextToNumber, 1)?;
+            parse_lua_numeral(state.to_bytes(-1)?).and_then(exact_i64)
+        }
         _ => None,
     };
     state.pop(1)?;
@@ -536,7 +595,8 @@ fn set_index(state: &mut State, table_idx: isize) -> Result<()> {
 
 /// `table.insert` for a table with sequence metamethods, following Lua 5.4's
 /// `tinsert`: length via `__len`, shifts through `__index`/`__newindex`.
-/// Charges like the raw path: the flat 1 already paid by the caller.
+/// Charges the raw path's events, each write admitted after its source
+/// read and before its store, as the hand-written `t[i] = t[i - 1]` is.
 fn insert_through_metamethods(state: &mut State, num_args: usize) -> Result<u8> {
     let first_empty = crate::native_call!(
         "insert_through_metamethods->sequence_len",
@@ -558,6 +618,8 @@ fn insert_through_metamethods(state: &mut State, num_args: usize) -> Result<u8> 
         }
         pos
     } else {
+        // The append's `#t + 1`, made before its key is checked.
+        state.charge(Charge::Add, 1)?;
         first_empty
     };
     // A negative length can admit pos > first_empty, where only pos is written.
@@ -577,6 +639,7 @@ fn insert_through_metamethods(state: &mut State, num_args: usize) -> Result<u8> 
             "insert_through_metamethods->get_table_unguarded",
             state.get_table_unguarded(1)
         )?;
+        state.charge(Charge::TableWrite, 1)?;
         crate::native_call!(
             "insert_through_metamethods->set_index:shift",
             set_index(state, 1)
@@ -586,6 +649,7 @@ fn insert_through_metamethods(state: &mut State, num_args: usize) -> Result<u8> 
     state.push_number(pos as f64)?;
     // The value is the last argument: index 3 with a position, else 2.
     state.push_value(if num_args == 3 { 3 } else { 2 })?;
+    state.charge(Charge::TableWrite, 1)?;
     crate::native_call!(
         "insert_through_metamethods->set_index:value",
         set_index(state, 1)
@@ -595,7 +659,8 @@ fn insert_through_metamethods(state: &mut State, num_args: usize) -> Result<u8> 
 }
 
 /// `table.remove` for a table with sequence metamethods, following Lua 5.4's
-/// `tremove`. Charges like the raw path.
+/// `tremove`. Charges the raw path's events, each write admitted after its
+/// source read and before its store.
 fn remove_through_metamethods(state: &mut State) -> Result<u8> {
     let size = crate::native_call!(
         "remove_through_metamethods->sequence_len",
@@ -625,6 +690,7 @@ fn remove_through_metamethods(state: &mut State) -> Result<u8> {
             "remove_through_metamethods->get_table_unguarded:shift",
             state.get_table_unguarded(1)
         )?;
+        state.charge(Charge::TableWrite, 1)?;
         crate::native_call!(
             "remove_through_metamethods->set_index:shift",
             set_index(state, 1)
@@ -633,6 +699,7 @@ fn remove_through_metamethods(state: &mut State) -> Result<u8> {
     }
     state.push_number(pos as f64)?;
     state.push_nil()?;
+    state.charge(Charge::TableWrite, 1)?;
     crate::native_call!(
         "remove_through_metamethods->set_index:clear",
         set_index(state, 1)
@@ -697,7 +764,7 @@ fn sort_through_metamethods(state: &mut State, has_comp: bool) -> Result<u8> {
 }
 
 /// Bound the shifts of a metamethod-path `table.insert` or `table.remove`
-/// independently of their flat charge, before any shift handler runs. The
+/// independently of their per-write charges, before any shift handler runs. The
 /// exclusive limit is the one `table.sort` uses; the error names `function`.
 /// A distance of zero or less (an append, or a negative `__len`) always passes.
 fn check_shift_distance(state: &State, distance: i64, function: LibraryFunction) -> Result<()> {
@@ -721,7 +788,7 @@ mod tests {
     fn raw_move_polls_interrupt_after_an_exact_number_of_copies() {
         const COPY_COUNT: usize = 5;
 
-        let model = CostModel::zero().with(Charge::TableMove, 1);
+        let model = CostModel::zero().with(Charge::TableWrite, 1);
         let mut state = State::builder().costing(Costing::Metered(model)).build();
 
         let setup = Program::compile("source = {[1] = 42, [5] = 99} dest = {}", None)

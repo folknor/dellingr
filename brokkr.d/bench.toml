@@ -177,7 +177,7 @@ xxhash = "a2875cde6c135d563ab052742df457c4"
 
 [data.workloads.bench.constants]
 file = "bench/constants.lua"
-xxhash = "468576a94bddba291b96b604288b988c"
+xxhash = "98849130669a8703664be9da59dd3e01"
 
 [data.workloads.bench.math]
 file = "bench/math.lua"
@@ -473,7 +473,7 @@ xxhash = "7f6872ee5a301537ec57436c30278e9b"
 
 [data.workloads.hotpath.constants]
 file = "examples/numerics/constants.lua"
-xxhash = "04a3cab7b19967cd1f71ad224c5a5ea6"
+xxhash = "8b46bfc540888d49f350e242ede5cc77"
 
 [data.workloads.hotpath.math]
 file = "examples/numerics/math.lua"

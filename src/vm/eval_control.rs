@@ -89,14 +89,16 @@ impl State {
     }
 
     /// The generic-for step for `next` and the `ipairs` iterator, done in
-    /// the dispatch loop: true when it wrote the loop variables, false when
-    /// the step needs the iterator call (`instr_tfor_call`). It recognizes
-    /// the catalog entries of `next` and the `ipairs` iterator, the same
-    /// identity `Val` equality and snapshot naming use. The fast paths are
-    /// semantically transparent: each does what its entry's function does.
-    /// They invoke no iterator or callback, read no meter, record no call
-    /// site and cannot fail, so the step needs neither a call-site record nor a
-    /// published cost batch.
+    /// the dispatch loop: whether it wrote the loop variables, and for an
+    /// `ipairs` step that it advanced the index, or `Declined` when the step
+    /// needs the iterator call (`instr_tfor_call`). It recognizes the catalog
+    /// entries of `next` and the `ipairs` iterator, the same identity `Val`
+    /// equality and snapshot naming use. The fast paths are semantically
+    /// transparent: each does what its entry's function does. They invoke
+    /// no iterator or callback, read no meter, record no call site and cannot
+    /// fail, so the step needs neither a call-site record nor a published
+    /// cost batch; the dispatch arm charges an `ipairs` step's index advance
+    /// (`Add`) through its batch, as the iterator callback charges it.
     ///
     /// Forced inline only when debug assertions are off: measured in
     /// `native_bytes_per_level` cycles, forcing it cost the dev build 48
@@ -108,19 +110,26 @@ impl State {
         num_vars: u8,
         cursor_slot: Option<u8>,
         caches: &RuntimeCaches,
-    ) -> bool {
+    ) -> FastStep {
         let ValKind::RustFn(f) = self.stack[base].kind() else {
-            return false;
+            return FastStep::Declined;
         };
         let state = self.stack[base + 1];
         let control = self.stack[base + 2];
         if f == crate::lua_std::NEXT {
-            return self.instr_tfor_call_next(base, state, control, num_vars, cursor_slot, caches);
+            return if self.instr_tfor_call_next(base, state, control, num_vars, cursor_slot, caches)
+            {
+                FastStep::Stepped
+            } else {
+                FastStep::Declined
+            };
         }
-        if f == crate::lua_std::IPAIRS_ITER {
-            return self.instr_tfor_call_ipairs(base, state, control, num_vars);
+        if f == crate::lua_std::IPAIRS_ITER
+            && self.instr_tfor_call_ipairs(base, state, control, num_vars)
+        {
+            return FastStep::Advanced;
         }
-        false
+        FastStep::Declined
     }
 
     /// TForCall: Call iterator(state, control) from the registers at `base`,
@@ -305,6 +314,18 @@ impl State {
         self.take_tfor_results(base, num_vars, call_base, usize::from(num_ret_reported));
         Ok(())
     }
+}
+
+/// What `State::tfor_fast_step` did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FastStep {
+    /// The step needs the iterator call.
+    Declined,
+    /// A `next` step wrote the loop variables.
+    Stepped,
+    /// An `ipairs` step advanced the index (one `Add`, the caller's to
+    /// charge) and wrote the loop variables.
+    Advanced,
 }
 
 /// What one `ipairs` step does without its callback (`State::ipairs_step`).

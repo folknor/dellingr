@@ -39,13 +39,17 @@ use crate::cost_model::{Charge, CostModel, Costing};
 /// that never reach the stack cap charge exactly as under version 6. Version 8
 /// charges one unit for each `rawset` call, like a `TableWrite` opcode, and
 /// `string.gsub` rejects an invalid replacement argument before charging for
-/// its subject and pattern. Version 9 adopts one rule for string costs: a
-/// string library call charges 1 (`string.format` 1 per directive, at least
-/// 1), pattern matching adds its matcher steps and substring-scan
-/// comparisons, and no byte read or produced is charged; `table.concat`
-/// charges a flat 1 admitted after its argument checks. The subject, pattern,
-/// replacement-template, capture, output and separator byte charges are gone,
-/// and so is `string.gmatch`'s first-call pattern charge.
+/// its subject and pattern. Version 9 adopts one rule: the same work costs
+/// the same however it is spelled. The registry becomes a schedule of
+/// primitive events (arithmetic results, table writes, new tables and array
+/// elements, joins, number-to-text and text-to-number conversions, number to
+/// byte, substrings, matcher steps, substring-scan comparisons) charged
+/// identically by every spelling, plus a published unit for the library
+/// functions with no primitive spelling. The numeric `for` step and the
+/// `ipairs` advance are adds, global stores are table writes, `..` pays its
+/// joins and number conversions, nothing is constant-folded, and the table
+/// library pays per write; no byte read or produced is charged, and
+/// `string.gmatch`'s first-call pattern charge is gone.
 pub const COST_MODEL_VERSION: u16 = 9;
 
 /// Debug-only dispatch batching controls and charged-opcode observations.
@@ -466,7 +470,7 @@ mod tests {
         assert!(!cost.set_budget(10));
         assert!(cost.meter().consume(u64::MAX));
         assert_eq!(
-            cost.charge_meter(Charge::TableMove)
+            cost.charge_meter(Charge::TableWrite)
                 .consume_units_admitted(9),
             9
         );

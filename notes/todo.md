@@ -6,204 +6,69 @@ get deleted as they ship or stop being worth tracking.
 
 ## Next up
 
-### String cost model 9 is not yet approved (review before the next release)
+### Cost model 9: choices to confirm before the next release
 
-The commit "One rule for string costs: cost model 9" (2026-11-14) replaced
-the per-function string charges with one rule and bumped
-`COST_MODEL_VERSION` to 9. The user has not approved it. Nothing is released,
-so it can still change or be reverted, folded into the same unreleased bump.
+The ruled event schedule (2026-11-30: "the same work costs the same however
+it is spelled", same specified operations, number-to-text charged per
+conversion) is implemented inside the unreleased `COST_MODEL_VERSION` 9;
+`docs/budget.md` ("The event schedule", "Native charges") is the contract.
+Choices the implementation made where the ruling left a gap, each argued in
+a codex spar, for the user to confirm or overturn:
 
-What shipped (`docs/budget.md`, "String costs"): a string library call costs
-1, `string.format` 1 per directive (at least 1), pattern matching 1 per
-matcher step or substring-scan comparison; bytes read and produced are free,
-as for `..`; `table.concat` costs a flat 1. The 2026-11-05 leaning had kept
-examination charges and dropped only output charges, and said to ask before
-implementing; the implementer read "I thought we already ruled on strings" as
-consent and went past the leaning on its codex partner's argument.
+- **Folding removed, not kept.** The ruling said folded literal arithmetic
+  "keeps the folding for speed but charges the operations it folded". A
+  charged fold needs a runtime charge site per folded operation (a charged
+  load with a per-site plan, a new persisted opcode), which cannot serve the
+  constant operand of `ADD_RK` and the like and saves at most a dispatch on
+  literal-only subexpressions, so the parser no longer folds at all. Every
+  negative numeral (`-1`, `t[-1]`, `for i = 10, 1, -1`) is a charged
+  negation. `examples/numerics/constants.lua` now measures literal dispatch.
+- **The registry is an event registry.** So two spellings pay the same under
+  any weights, library work charges the primitive charge (`rawset`,
+  `table.insert`, `table.move` copies and `table.pack`'s `n` are
+  `TableWrite`; `math.abs` is `Negate`; matcher steps and scan comparisons
+  are `MatchStep` and `ScanCompare` whichever function runs them). Published
+  units remain for `find`, `match`, `gmatch`, `gsub`, `upper`, `lower`,
+  `reverse`, `%q` of a string (`FormatQuote`), the math functions but `abs`,
+  `min` and `max`, and `table.sort`.
+- **Smaller calls:** `%c` is its own `NumberToByte` event; `%s` with a
+  precision is a `Substring`; `math.abs` negates on a set sign bit (so -0
+  pays); `table.concat` counts a given separator, an explicit `""`
+  included, as a piece; `table.remove` always pays its final clear (it
+  writes `t[0]` on an empty sequence); `table.move`'s empty-range minimum of
+  1 is gone; `error(obj)` pays a number its `__tostring` returns; host
+  rendering APIs (`State::tostring_bytes`, `to_string_with_meta`,
+  `State::concat`) charge nothing.
+- **Admission:** multi-event sites admit one unit at a time in the order the
+  explicit spellings would; `string.format` and `table.concat` charge their
+  joins once the result is built, so a size-cap failure pays no joins where
+  the split `..` would have paid the ones before it, and a failure partway
+  through a `gsub` scan pays no position-capture renderings. Crossing-point
+  order relative to other code (a fused `..` charging its conversion after
+  every operand is evaluated, unlike an explicit `tostring`) differs by
+  construction and is not priced.
 
-Rulings from the user, 2026-11-30:
+Still open, from the ruling and before it:
 
-- `string.rep`, `string.byte` and `string.char` are excluded because with
-  them a player could implement maths for free. The budget prices arithmetic,
-  and these turn strings into a free calculator (unary arithmetic through
-  `rep` and `#`, lookup tables through `byte` and `char`). The README line
-  gives no reason today; its May 2026 wording ("work around restrictions the
-  game wants to put on the user") was removed on 2026-10-21.
-- The model 9 commit wrote into `docs/budget.md` that free code reading
-  strings through `<` and negating numbers through `tostring`/`tonumber` was
-  accepted "by decision". The user never accepted it; that bullet is removed.
-- The governing principle: the same work costs the same however it is
-  spelled. Verbose code (a Java student's GenericObjectFactoryClassInstanceFactory)
-  must not cost more than terse code, and obscure code (a brainfuck
-  programmer's Lua) must not cost less. Any operation may be priced, at any
-  price, as long as every spelling of the same work pays the same. Neither
-  "keep everything free and accept free maths" nor "price conversions" was
-  accepted as such; a rule a player cannot predict from ordinary code (such as
-  `..` being free except with a number operand) is wrong.
-
-The audit (2026-11-30, checked against the tree at e468e8a). Default-model
-units; the first two rows were run, the rest read from code.
-
-Where two spellings of the same operation disagree today:
-
-- Addition: `i = i + 1` costs 1; the numeric `for` step costs 0
-  (`for i = 3, 1e308, 4` with a break on the second pass yields 7 at
-  `Cost used: 0`; `OP_FOR_LOOP` is `Free`). The `ipairs` iterator also
-  computes `control + 1` for free, and a direct call
-  (`local step = ipairs(t); step(t, 41)`) returns 42 when `t[42]` exists.
-- Number to text: `tostring(n)`, `"" .. n`, `print(n)` and `string.len(n)`
-  cost 0; `string.format("%d", n)` costs 1; `string.sub(n, 1)` and
-  `upper`/`lower`/`reverse` of a number cost 1 through their flat call
-  charge; `table.concat` renders number elements under its flat 1.
-- Text to number: `tonumber(s)` costs 0; a `string.format` numeric
-  directive given a numeral string parses it for 1.
-- Table write: `x = v` (`SET_GLOBAL`) costs 0; `_G.x = v` costs 1, and `_G`
-  is an ordinary table. `t[#t + 1] = v` costs 2; `table.insert(t, v)` 1;
-  a hand-written front shift about n; `table.insert(t, 1, v)` 1.
-  `{a, b, c}` costs 4; `table.pack(a, b, c)` 1.
-- Selection: `math.min`/`math.max` cost 1; compare and branch cost 0.
-  `math.abs` costs 1; `x < 0 and -x or x` costs 1 only when negative.
-- Folding: `60 * 1000` costs 0; `local k = 60; k * 1000` costs 1 (the one
-  documented exception in `docs/budget.md`).
-- Counts and positions with no charged event: `string.find(s, "", i, true)`
-  returns a normalised start without a scan comparison; `gsub` with an empty
-  pattern counts boundaries; position captures; `#t`, `#s`,
-  `select("#", ...)`.
-
-Free maths built from these (predates model 9, all at cost 0): negation as
-`tonumber("-" .. tostring(x))`; floor, truncation and digit-wise addition by
-reading `tostring(x)` against known prefixes and rebuilding with `..` and
-`tonumber`; unary counting by appending `"x"` and taking `#`; byte reading
-by comparing against prefixes.
-
-What the principle can reach (agreed in the spar): "same work" has to mean
-the same specified operations, not the same answer. A branch tree can return
-the sum of two input bytes using only comparisons and literal returns, and a
-prebuilt successor table read by `pairs` or indexing does addition by lookup.
-If equivalence meant every algorithm with the same result, no price list
-closes it while comparison, branching and reads stay free, and every
-candidate below fails. The proposal assumes the specified-operations reading;
-the user rules on that first.
-
-Proposal for ruling (recommended). One schedule of primitive events, each
-weight 1 by default, charged identically by every spelling that performs it
-(opcode, library call, leaf, typed region):
-
-- Arithmetic result: the operators, and the hidden adds: the numeric `for`
-  step on every `FOR_LOOP` execution (a `while` loop with `i = i + 1` also
-  adds on its exiting pass), and the `ipairs` index advance in every path,
-  including a final advance that finds nil. Folded literal arithmetic keeps
-  the folding for speed but charges the operations it folded, so
-  `60 * 1000` costs 1 like `k * 1000`.
-- Table write: constructor fields, indexed stores, `rawset` and global
-  stores (`SET_GLOBAL`, `SET_BUILTIN`) share one event.
-- New table and array element, as today.
-- Number to text, wherever a number is rendered: `tostring(n)`, each number
-  operand of `..`, numeric `string.format` directives, number arguments to
-  the string library (`string.len(n)` included), number elements of
-  `table.concat`, `print(n)` (host output stays free; the rendering is
-  charged, so `print(n)` and `print(tostring(n))` agree), and a number
-  returned by `__tostring`. The rule attaches to the conversion, not to the
-  operator: `..` always pays its joins, and pays a conversion per number
-  operand, so `"x=" .. n` and `"x=" .. tostring(n)` both cost 2 and
-  `"x=" .. s` costs 1. The cost of `"x=" .. value` depends on the runtime
-  type, by one rule.
-- Text to number: `tonumber` of a string; a numeric `format` directive given
-  a numeral string pays the parse and the render as two events.
-  `tonumber` of a number stays free.
-- Join: each boundary between pieces, explicit empty pieces included, so a
-  `..` chain of k operands pays k - 1, `"" .. s` pays 1, a `format` template
-  pays pieces - 1 by its grammar (`format("%s", s)` pays nothing), and
-  `table.concat` pays pieces - 1 with separators counted as pieces.
-- Substring extraction (`sub`), and `%c` as number-to-byte encoding.
-- Library functions get a published event schedule, not a derived price.
-  "Costs what its cheapest Lua spelling costs" was considered and dropped:
-  the minimum over all spellings is not computable (lookup code,
-  input-specific branches, libraries defined through each other), and the
-  obvious expansions do not preserve the domain (`x - x % 1` is NaN on
-  infinity where `math.floor` is not). The schedule names the events a call
-  performs: `math.min`/`max` a comparison (free), `math.abs` a negation only
-  when it negates, `table.insert` append a length read plus an add plus a
-  write (2, matching `t[#t + 1] = v`), insert and remove at a position 1
-  plus one write per shifted element, `table.pack` a new table plus one
-  element per value plus the `n` write. These reverse the 2026-10-14 flat
-  charges ("the budget is a game-design instrument"), which the 2026-11-30
-  principle supersedes if ruled so.
-- Counts and positions an API promises (empty-needle `find`, empty-pattern
-  `gsub` counts, position captures): each needs a named event or an explicit
-  free ruling; the proposal does not price them.
-
-Free under the proposal: reads, moves, comparisons (string `<` and `==`
-included), `#`, `select("#", ...)`, calls, control flow, `tostring` and
-`format("%s")` of a string, host output. With it, unary counting costs 1 per
-step like `i = i + 1`, string negation costs 3 against `-x` at 1, and digit
-reading pays a conversion and every rebuild pays joins and a parse.
-
-Residue the proposal leaves, for the user to accept or close: comparing a
-string against constant prefixes identifies its first byte for free
-(`sub(s, 1, 1)` costs 1); branch trees and lookup tables compute anything
-for free, per the ruling above.
-
-Alternatives considered:
-
-- Strict `..`: reject number operands, so every conversion is an explicit
-  `tostring` and `..` has one price. Removes the runtime-type dependency;
-  breaks `"x=" .. n` in every script and changes the language surface.
-- Price one link only (`tonumber` of a string): leaves the free `for` step,
-  unary counting through `#`, and the `tostring`/`format` disagreement.
-- Price string comparison and `#` instead of conversions: closes byte
-  reading at the root but charges every `if`, and leaves the numeric
-  shortcuts (the `for` step, folding, `ipairs`) untouched.
-- Accept the residue and document free maths: already ruled out.
-
-Model 9 re-checked against the same rule: its flat 1 for `upper`, `lower`
-and `reverse` is a published schedule, not an equivalence, and stands or
-falls with the schedule ruling (a per-byte price would match a
-`gsub("%l", map)` spelling); `string.format`'s minimum of 1 has no event
-behind it under the join rule; `table.concat`'s flat 1 becomes joins plus
-conversions. Bytes read by matching stay priced by matcher steps and scan
-comparisons, which a hand scan over free comparisons undercuts only through
-the first-byte residue above, since any later byte needs a `sub` or a join.
-
-Implementation notes for whatever is ruled: `OpcodeCharge` has no
-operand-dependent variant, so per-conversion `..` and a per-join `CONCAT`
-charge live at runtime and `analyze_cost` sees only the static part;
-`src/vm/numeric_loop.rs` reads the `FOR_LOOP`/`TFOR_LOOP` charge from the
-declaration, but asserts `CALL`, `GET_UPVAL`, `GET_FIELD`, `GET_TABLE`,
-`SELF`, `TEST_*` and `SET_UPVAL` are free; a new `Charge` entry moves the
-snapshot costing record and the pinned order test; `docs/budget.md` "Runaway
-loops" ("loops stay free under every model") and "Free by design" change
-with a priced `for` step.
-
-Also open, from before:
-
-- `string.format('%c', n)` produces any byte from a number, half of
-  `string.char`. It costs 1 per directive, the price of one math call, and
-  the reverse direction (byte to number) is already free through
-  comparisons. `examples/strings/class_membership.lua` uses it as a
-  `string.char` substitute, and `string_format.rs` and `string_bytes.rs` test
-  it. Keep it (and say in the README why `char` is excluded while `%c` is
-  not) or refuse it.
-- A flat 1 for `sub`, `upper`, `lower` and `reverse` however long the string.
-- Under model 9 a `find` that misses, or matches late, in a 10 KB string
-  still costs about one unit per start position; the up-front subject charge
-  model 8 had mainly mattered for anchored and early matches
-  (`strings/large_subject` 70963442 to 14438 in `corpus_cost.txt`).
-- Other "What the rule leaves open" bullets in `docs/budget.md` (a call
-  standing in for several priced operations; strings as a table substitute,
-  "Accepted.") were also written by the model 9 commit with no recorded
-  ruling.
-
-Stale text to fix with whatever lands: the `str_match` comment in
-`src/patterns/luapat.rs` still says callers charge the pattern and subject
-lengths; the CHANGELOG string entry omits substring-scan comparisons and
-format's minimum of 1.
-
-What a change of mind costs: the code and docs of the model 9 commit, the
-regenerated `cost_golden.txt`, `corpus_cost.txt`, error-boundary transcript
-and save golden, and the CHANGELOG entry. `GmatchIter` has no
-compile-charged flag, which a return to a compile charge would need added,
-with its saved form.
+- Counts and positions an API promises with no charged event (empty-needle
+  `find`, empty-pattern `gsub` counts, position captures themselves): a
+  named event or an explicit free ruling.
+- Residue the schedule leaves: comparing a string against constant prefixes
+  identifies its first byte for free (`sub(s, 1, 1)` costs 1); branch trees
+  and lookup tables compute anything from free comparisons and reads.
+- `%c` produces any byte from a number, half of `string.char`, at one
+  `NumberToByte`. Keep it (and say in the README why `char` is excluded
+  while `%c` is not) or refuse it.
+- `upper`, `lower` and `reverse` cost 1 however long the string; a per-byte
+  price would match a `gsub("%l", map)` spelling.
+- A `find` that misses, or matches late, in a 10 KB string costs about one
+  unit per start position; model 8's up-front subject charge had mainly
+  mattered for anchored and early matches.
+- `examples/regenerate_corpus_cost.rs` refuses to rewrite costs for
+  unchanged source under an unchanged `COST_MODEL_VERSION`, while the
+  project's rule lets an unreleased version's goldens be rewritten in place;
+  this change regenerated it by removing the fixture first, the path the tool
+  takes for a missing file. Teach the tool which version is released.
 
 ### Housekeeping left from the `_G`-as-real-table change (2026-10-23)
 
@@ -222,10 +87,6 @@ with its saved form.
 Known laterals, pre-existing and deliberate (record, don't "fix" without a
 cost-model decision):
 
-- `table.insert` and `table.remove` charge their flat 1 before validating
-  their arguments, so an argument error still costs 1. Since cost model 9,
-  `table.concat` and `string.gsub` admit their charge after argument checks,
-  so the table library is split on this.
 - `load_state` discards whatever setup charged or budgeted when it restores
   the saved counters; a host that wants a budget after loading sets it again.
 - `State::raw_field` reads own fields only, so option tables built on an

@@ -1,12 +1,10 @@
--- Historical probe: kept as the regression tracker for its fix. Literal-only
--- arithmetic in a hot loop: before parse-time constant folding (commit
--- 2685dd6), `60 * 1000` and `-5` re-executed their operand loads and
--- arithmetic on every iteration, each charging cost. The parser now folds
--- each literal subexpression to one number literal, so only the
--- accumulation into `sum` runs; this file guards against folding regressing.
--- Compare against numerics/arithmetic.lua, where every operand involves a
--- loop variable and nothing is foldable - that bench is deliberately immune
--- to folding, so the pair isolates it.
+-- Historical probe: literal-only arithmetic in a hot loop. It tracked
+-- parse-time constant folding (commit 2685dd6) until the cost model's
+-- one-schedule rule (the same work costs the same however it is spelled)
+-- removed folding: `60 * 1000` and `-5` now run, and are charged, on every
+-- iteration, as their spellings over locals are. It measures the dispatch
+-- of literal operand loads and arithmetic. Compare against
+-- numerics/arithmetic.lua, where every operand involves a loop variable.
 
 function _bench()
     local sum = 0

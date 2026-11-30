@@ -19,10 +19,14 @@
 //!
 //! - Anything off a leaf's success path (a missing or ill-typed argument, an
 //!   empty `math.random` interval, a `tonumber` base) declines before any side
-//!   effect, and the callback runs and raises its own error, after its own
-//!   charge.
+//!   effect, and the callback runs and raises its own error, with whatever
+//!   charge it makes first.
+//! - A leaf whose call makes several events (`table.insert`, `table.remove`,
+//!   `table.pack`) commits only when the budget admits all of them at once,
+//!   where admitting them together is what admitting each in turn does;
+//!   otherwise it declines and the callback charges event by event.
 //! - A committed leaf takes the callback's steps in the callback's order: the
-//!   entry interrupt poll `invoke_rust_fn` takes, then the flat charge (as
+//!   entry interrupt poll `invoke_rust_fn` takes, then its charge (as
 //!   `State::charge`, whose poison and environment checks cannot fail while
 //!   dispatch runs library code), then the computation, then a stack-slot
 //!   check at each length the callback pushed at (`check_stack_slot_at`),
@@ -134,13 +138,16 @@ impl State {
             Some(ValKind::Num(x)) => Some(Some(x)),
             Some(_) => None,
         };
-        let unary =
-            |state: &Self, charge: Charge, f: fn(f64) -> f64| num(state, 0).map(|x| (charge, f(x)));
+        let unary = |state: &Self, charge: Charge, f: fn(f64) -> f64| {
+            num(state, 0).map(|x| (Some(charge), f(x)))
+        };
         let number = match leaf {
             Leaf::Floor => unary(self, Charge::MathFloor, f64::floor),
             Leaf::Ceil => unary(self, Charge::MathCeil, f64::ceil),
             Leaf::Sqrt => unary(self, Charge::MathSqrt, f64::sqrt),
-            Leaf::Abs => unary(self, Charge::MathAbs, f64::abs),
+            Leaf::Abs => {
+                num(self, 0).map(|x| (math::abs_negates(x).then_some(Charge::Negate), x.abs()))
+            }
             Leaf::Deg => unary(self, Charge::MathDeg, f64::to_degrees),
             Leaf::Rad => unary(self, Charge::MathRad, f64::to_radians),
             Leaf::Sin => unary(self, Charge::MathSin, crate::crmath::sin),
@@ -151,28 +158,29 @@ impl State {
             Leaf::Exp => unary(self, Charge::MathExp, crate::crmath::exp),
             Leaf::Atan => num(self, 0)
                 .zip(opt_num(self, 1))
-                .map(|(y, x)| (Charge::MathAtan, math::atan_of(y, x))),
+                .map(|(y, x)| (Some(Charge::MathAtan), math::atan_of(y, x))),
             Leaf::Log => num(self, 0)
                 .zip(opt_num(self, 1))
-                .map(|(x, base)| (Charge::MathLog, math::log_of(x, base))),
+                .map(|(x, base)| (Some(Charge::MathLog), math::log_of(x, base))),
             Leaf::Atan2 => num(self, 0)
                 .zip(num(self, 1))
-                .map(|(y, x)| (Charge::MathAtan2, crate::crmath::atan2(y, x))),
+                .map(|(y, x)| (Some(Charge::MathAtan2), crate::crmath::atan2(y, x))),
             Leaf::Fmod => num(self, 0)
                 .zip(num(self, 1))
-                .map(|(x, y)| (Charge::MathFmod, x % y)),
+                .map(|(x, y)| (Some(Charge::MathFmod), x % y)),
             Leaf::Min | Leaf::Max => {
-                let (charge, step): (_, fn(f64, f64) -> f64) = if leaf == Leaf::Min {
-                    (Charge::MathMin, math::min_step)
+                let step: fn(f64, f64) -> f64 = if leaf == Leaf::Min {
+                    math::min_step
                 } else {
-                    (Charge::MathMax, math::max_step)
+                    math::max_step
                 };
                 let mut result = num(self, 0);
                 // bounded: one step per argument, at most MAX_ARGUMENTS.
                 for i in 1..n {
                     result = result.zip(num(self, i)).map(|(r, v)| step(r, v));
                 }
-                result.map(|r| (charge, r))
+                // Comparisons only: free.
+                result.map(|r| (None, r))
             }
             Leaf::Modf => return self.leaf_modf(idx, num(self, 0)),
             Leaf::Random => return self.leaf_random(idx, n),
@@ -209,14 +217,21 @@ impl State {
                 if arg(self, 1).is_some_and(|value| !value.is_nil()) {
                     return Ok(None);
                 }
-                let result = match value.kind() {
-                    ValKind::Num(_) => value,
+                // A string is parsed (`TextToNumber`); a number or any
+                // other value converts for free.
+                let (charge, result) = match value.kind() {
+                    ValKind::Num(_) => (None, value),
                     _ => match value.as_string(&self.heap) {
-                        Some(bytes) => parse_lua_numeral(bytes).map_or(Val::NIL, Val::num),
-                        None => Val::NIL,
+                        Some(bytes) => (
+                            Some(Charge::TextToNumber),
+                            parse_lua_numeral(bytes).map_or(Val::NIL, Val::num),
+                        ),
+                        None => (None, Val::NIL),
                     },
                 };
-                return self.leaf_free_result(idx, result);
+                self.enter_leaf(charge)?;
+                self.leaf_result(idx, result)?;
+                return Ok(Some(1));
             }
             Leaf::RawGet => {
                 if n < 2 {
@@ -245,18 +260,38 @@ impl State {
         let Some((charge, result)) = number else {
             return Ok(None);
         };
-        self.enter_leaf(Some(charge))?;
+        self.enter_leaf(charge)?;
         self.leaf_result(idx, Val::num(result))?;
         Ok(Some(1))
     }
 
     /// A committed leaf's entry: the callback entry's interrupt poll, then
-    /// the leaf's flat charge, if it has one.
+    /// the leaf's one-unit charge, if it has one.
     #[inline(always)]
     fn enter_leaf(&mut self, charge: Option<Charge>) -> Result<()> {
+        self.enter_leaf_cost(charge.map_or(0, |charge| self.cost.cost(charge, 1)))
+    }
+
+    /// A committed leaf's entry with a weighted `cost` summed over several
+    /// one-unit events: the leaf commits only when the whole of it is
+    /// admissible (`CostState::admits_charges`), where admitting the sum
+    /// at once is what admitting each event in turn would do. Otherwise it
+    /// declines, before any side effect, and the callback charges event by
+    /// event. `Ok(false)` is that decline.
+    #[inline(always)]
+    fn enter_leaf_events(&mut self, cost: u64) -> Result<bool> {
+        if cost != 0 && !self.cost.admits_charges(0, cost) {
+            return Ok(false);
+        }
+        self.enter_leaf_cost(cost)?;
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn enter_leaf_cost(&mut self, cost: u64) -> Result<()> {
         self.poll_interrupt()?;
-        if let Some(charge) = charge {
-            self.charge_cost(self.cost.cost(charge, 1))?;
+        if cost != 0 {
+            self.charge_cost(cost)?;
         }
         Ok(())
     }
@@ -352,7 +387,7 @@ impl State {
         if key.table_key().is_err() {
             return Ok(None);
         }
-        self.enter_leaf(Some(Charge::Rawset))?;
+        self.enter_leaf(Some(Charge::TableWrite))?;
         self.heap.edit_table(ptr).insert(key, value)?;
         self.stack[idx] = table;
         self.stack.truncate(idx + 1);
@@ -456,7 +491,19 @@ impl State {
             }
         };
         let value = self.stack[idx + n];
-        self.enter_leaf(Some(Charge::TableInsert))?;
+        // The callback's events: an append's `Add` and its write, or one
+        // write per shifted element plus the value's.
+        let cost = if n == 2 {
+            self.cost
+                .cost(Charge::Add, 1)
+                .saturating_add(self.cost.cost(Charge::TableWrite, 1))
+        } else {
+            self.cost
+                .cost(Charge::TableWrite, (len + 1 - pos) as u64 + 1)
+        };
+        if !self.enter_leaf_events(cost)? {
+            return Ok(None);
+        }
         self.heap
             .edit_table(ptr)
             .array_insert_at_len(pos, len, value)?;
@@ -486,7 +533,14 @@ impl State {
                 _ => return Ok(None),
             },
         };
-        self.enter_leaf(Some(Charge::TableRemove))?;
+        let shifted = if (1..=len).contains(&pos) {
+            len - pos
+        } else {
+            0
+        };
+        if !self.enter_leaf_events(self.cost.cost(Charge::TableWrite, shifted as u64 + 1))? {
+            return Ok(None);
+        }
         self.stack.truncate(idx + 2);
         self.check_stack_space_at(idx + 1, 1)?;
         let removed = self.heap.edit_table(ptr).array_remove_at_len(pos, len)?;
@@ -499,7 +553,9 @@ impl State {
     /// the callee slot (`State::pack_values`), saving the callback's
     /// argument move.
     fn leaf_pack(&mut self, idx: usize, n: usize) -> Result<Option<u8>> {
-        self.enter_leaf(Some(Charge::TablePack))?;
+        if !self.enter_leaf_events(self.pack_cost(n as u64))? {
+            return Ok(None);
+        }
         self.pack_values(idx + 1, n, Some(idx))?;
         self.stack.truncate(idx + 1);
         Ok(Some(1))

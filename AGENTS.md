@@ -6,7 +6,7 @@
 
 Ground rules that are easy to get wrong (the `docs/` pages have the detail):
 
-- **The cost budget is a game-design instrument, not a CPU meter** (`docs/budget.md`). Charges are design decisions: flat and free charges are often deliberate, and structural semantics are free on purpose. Host work that is out of proportion to its charge is a performance concern, not a cost-model defect.
+- **The cost budget is a game-design instrument, not a CPU meter** (`docs/budget.md`). Charges are design decisions, under one rule: the same work costs the same however it is spelled. The budget prices a schedule of primitive events that every spelling of an operation charges identically (`docs/budget.md`, "The event schedule"); reads, comparisons, calls and control flow are free on purpose, and nothing is constant-folded. Host work that is out of proportion to its charge is a performance concern, not a cost-model defect.
 - **Deliberate divergences from reference Lua** are listed in `docs/compatibility.md`. Check there before treating a difference from lua5.2/lua5.4 as a bug.
 - **Matching reference Lua is not a goal in itself.** A difference is a defect only when it hurts determinism, the cost model, or the script author (wrong results, a misleading message, a surprising behaviour). Don't report or "fix" a difference because it differs, and don't justify a change by "matches lua5.4" alone; error wording that already says what went wrong is fine as it is.
 - **Replay-visible changes must be called out**, never slipped in: `pairs` order, rendered numbers and strings, the RNG draw sequence, and snapshot contents all feed game replays.
@@ -49,7 +49,7 @@ Pipeline: source bytes -> `compiler::compile` (the parser builds each function's
 - **`src/instr.rs`**: fixed-width 64-bit register instructions. Constant operands are separate opcodes (`ADD_RK`, ...), not an RK bit. `Builtin` gives well-known globals array-indexed access through a mirror instead of a hash lookup.
 - **`src/vm.rs` + `src/vm/`**: the runtime. `State` owns the global environment (`_G` is an ordinary heap table, `vm/global_env.rs`), one shared value stack for Lua and Rust frames, the mark-and-sweep heap with interned strings (`vm/object.rs`), the cost meter (`cost_meter.rs`; the operation that crosses the budget completes, the next costed op fails), the execution-lifetime state in `in_flight` (`vm/inventory.rs`), host callbacks and user data, the seeded RNG, and the append-only Rust function table (`vm/rust_fn.rs`: a `Val::RustFn` is an index, never a code address).
 - **`src/lua_std/`**: the standard library, opened by `open_libs` when `StateBuilder::build` makes a non-raw State. **`src/patterns/`**: the in-crate Lua-pattern matcher (callers pass the whole subject plus a start offset, never a re-slice, so `%f` keeps its left context).
-- **Cost**: opcodes charge in `vm/eval.rs`'s dispatch; `analyze_cost` walks bytecode statically into a `ScopeCost` tree.
+- **Cost**: opcodes charge in the dispatch loop (`vm/frame.rs`); `analyze_cost` walks bytecode statically into a `ScopeCost` tree.
 
 Invariants that are easy to break:
 

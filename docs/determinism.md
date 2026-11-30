@@ -88,8 +88,8 @@ restore it. See `budget.md`.
   emulated runs are checked only if a player platform needs them. The library
   itself has no Unix dependency; only the repository's test suite and the
   `dellingr-bench` harness are Unix-only, so they do not build on Windows.
-- The compiler never constant-folds `^` (a folded literal would be free where
-  a runtime `^` is charged), so bytecode carries no precomputed `^` results.
+- The compiler never constant-folds (each operator is charged however it is
+  spelled), so bytecode carries no precomputed arithmetic results.
 
 ## Floating-point environment
 

@@ -11,8 +11,8 @@ use crate::error::{
 use crate::limits::{TONUMBER_BASE_MAX, TONUMBER_BASE_MIN};
 use crate::numeral::{MAX_EXACT_INTEGER, exact_i64, parse_lua_numeral};
 use crate::vm::MetaName;
-use crate::vm::TostringRendering;
 use crate::vm::Val;
+use crate::vm::{Rendering, TostringRendering};
 
 fn digit_value(byte: u8) -> Option<u32> {
     match byte {
@@ -121,6 +121,9 @@ pub(crate) fn base_ipairs_iter(state: &mut State) -> Result<u8> {
             function: LibraryFunction::Ipairs,
         }));
     };
+    // The index advance is an addition, charged as `+` is wherever it
+    // happens: here, the dispatch loop's fast step and the typed region.
+    state.charge(Charge::Add, 1)?;
     state.pop(1)?; // pop the old number
     state.push_number(new_index)?;
     crate::native_call!(
@@ -206,9 +209,11 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             }
             // The host receives the exact bytes, so the joined message is
             // bounded by the string cap on its raw length.
+            // Host output is free; rendering a number is not, so
+            // `print(n)` pays what `print(tostring(n))` does.
             let part = crate::native_call!(
                 "lib:print->tostring_bytes_unguarded",
-                state.tostring_bytes_unguarded(stack_index)
+                state.tostring_bytes_unguarded(stack_index, Rendering::Charged)
             )?;
             crate::limits::checked_string_growth(message.len(), part.len())?;
             message.extend_from_slice(&part);
@@ -282,6 +287,7 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             }
 
             let base = u32::try_from(base).expect("validated tonumber base fits in u32");
+            state.charge(Charge::TextToNumber, 1)?;
             let num = parse_integer_with_base(state.to_bytes(1)?, base);
             let top = state.top_isize();
             state.pop(top)?;
@@ -303,6 +309,8 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 Ok(1)
             }
             LuaType::String => {
+                // A parse attempt, successful or not, as `TextToNumber`.
+                state.charge(Charge::TextToNumber, 1)?;
                 let parsed = parse_lua_numeral(state.to_bytes(1)?);
                 state.set_top(0)?;
                 if let Some(num) = parsed {
@@ -340,6 +348,7 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // a short one never allocates; same refusal order and
             // collection point as the owned push.
             TostringRendering::Number(text) => {
+                state.charge(Charge::NumberToText, 1)?;
                 state.set_top(0)?;
                 state.push_bytes(text.as_bytes())?;
             }
@@ -404,7 +413,7 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // Sets table[index] = value without invoking __newindex metamethod.
     // Returns the table.
     ("rawset", |state| {
-        state.charge(Charge::Rawset, 1)?;
+        state.charge(Charge::TableWrite, 1)?;
         check_type_named(state, 1, LuaType::Table, "rawset")?;
         check_any_named(state, 2, "rawset")?;
         check_any_named(state, 3, "rawset")?;
