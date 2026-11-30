@@ -352,7 +352,12 @@ impl State {
     /// admissible (`CostState::fits`), where admitting the sum
     /// at once is what admitting each event in turn would do. Otherwise it
     /// declines, before any side effect, and the callback charges event by
-    /// event. `Ok(false)` is that decline.
+    /// event. `Ok(false)` is that decline. A decline means the events can
+    /// spend the whole finite balance, so it happens at most once per
+    /// budget (a count saturated at `u64::MAX` and the debug fold cap aside);
+    /// committing the leaf when only its last positive event crosses would
+    /// save that one callback run and is not done (the reasoning is at
+    /// `Fuel::fits`).
     #[inline(always)]
     fn enter_leaf_events(&mut self, cost: u64) -> Result<bool> {
         if !self.cost.fits(cost) {

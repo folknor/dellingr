@@ -255,38 +255,26 @@ What the local changes left open:
   template must not extend its life. Build if formatting throughput
   warrants it (`format_literals`).
 
-## PERF-015 - Residue of the one-live-balance meter
+## PERF-018 - Upper-bound admissions that miss repeatedly at the budget edge
 
-- The local-changes batch 605e10a (one-pass `CONCAT` pricing, commit-first
-  leaves, one closure read in `call_from_lua`, the leaf mirror seed,
-  `NumberText` arguments, budget-bounded plain search, decoded-size pattern
-  cache) landed without a matched A/B or a before/after
-  `native_bytes_per_level` comparison, though `call_from_lua` is live across
-  native re-entry; owed on `closure`, `constants`, `library_leaves` and
-  `short_results`, with `--meter finite` as well.
+Two fold sites test an upper bound rather than the sequence they will
+charge, so once the balance is below that bound they take their slow path
+again and again without spending the budget:
 
-Left by the commit that replaced the pending batch with `Fuel`
-(53eb604):
+- A control region (`run_control_region`, `src/vm/numeric_loop.rs`)
+  re-tests a segment weight that counts arms a pass may skip. With a zero
+  weight on the taken arm (say `Add` 0, `Sub` 5, one unit left) every pass
+  runs event by event and spends nothing, for as long as the loop runs.
+- Plain search (`scan_subslice`, `src/lua_std/string.rs`) prices a full
+  needle compare per candidate; a mismatch charges only the prefix compared,
+  so a long needle against a balance below its length misses `fits` per
+  candidate. The fallback still scans batched, so the cost is the limit
+  computation, not per-byte work.
 
-- `closed_mode` is 1.1 to 1.4% slower, 3 of 3 rounds in both meters
-  (invocation b8f6505173e94ae283de095c267532e8); not separated from code
-  layout, no layout sweep run.
-- Release native frames grew 32 to 80 bytes per level (gsub pattern rows 96
-  in the snapshot build); `reference/native-calls.md`'s bytes table was not
-  re-measured into the file.
-- The `cost-fold-cap` corpus differential runs only the default cost model
-  and has no mid-run budget-reset callback case.
-- Sequence admission is strict (`total < fuel`); admitting a sequence whose
-  last positive event crosses the budget would keep more sequences on fast
-  paths at the edge.
-  For the `insert`, `remove` and `pack` leaves this means deciding from
-  their ordered charges whether they finish: the last *positive* event
-  matters (an append with `Add` 2 and `TableWrite` 0 finishes on one unit
-  left; with `TableWrite` 1 it charges `Add` and refuses the write), a
-  positional shift is a homogeneous run `Fuel::admissible` answers, a
-  prefix that fits must still be applied by the callback in its shift order
-  (so a failed probe leaves fuel untouched), `pack`'s final array batch
-  stays atomic, and `remove`'s result-slot check stays after admission.
+Admitting a sequence whose last positive event crosses (refused at
+`Fuel::fits`) does not help either: the fix is admission from the path
+actually taken (a per-arm weight, or the compare length the scan reaches).
+Worth building only if an edge-of-budget workload shows it.
 
 ## PERF-016 - Residue of value captures and captured-number leaves
 

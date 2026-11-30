@@ -221,8 +221,20 @@ impl Fuel {
     /// below the balance leaves something after every event. A zero total
     /// always fits. A site that folds several charges into one debit
     /// ([`Fuel::debit`]) tests this first and otherwise admits them one at a
-    /// time, so folding never moves a refusal. Under the debug
-    /// `cost-fold-cap` feature the balance seen here is capped
+    /// time, so folding never moves a refusal.
+    ///
+    /// Strict on purpose. Admitting a sequence whose last positive event
+    /// crosses (`fuel > 0 && total - last_positive < fuel`) was considered
+    /// and not taken. For an exact sequence (a `..`, a table leaf's events)
+    /// the event-by-event fallback runs only when the sequence can spend the
+    /// whole balance, so it is the budget's last positive work. The sites
+    /// that miss repeatedly at the edge (a control region's pass bound that
+    /// counts arms a pass skips, a plain scan pricing a full needle compare
+    /// that a mismatch cuts short) test upper bounds, and a last-event
+    /// predicate does nothing for them: tightening those needs the path
+    /// actually taken. Every fold site would also have to carry its
+    /// sequence's last positive weight, which a region's pass total does
+    /// not keep. Under the debug `cost-fold-cap` feature the balance seen here is capped
     /// ([`fold_cap::with_cost_fold_cap`]).
     #[inline(always)]
     pub(crate) fn fits(&self, total: u64) -> bool {

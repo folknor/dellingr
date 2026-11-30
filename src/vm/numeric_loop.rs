@@ -2665,9 +2665,11 @@ pub(super) struct NumericLeaf {
     max_stack: usize,
     /// The constant slots' entry values, from the first constant slot
     /// (`Body::registers.len()`) on: each literal's value, and 0 for an
-    /// upvalue or field slot, which a direct call's entry fills. Every call
-    /// starts its mirror from this (`NumericLeaf::mirror`) rather than
-    /// walking the constants.
+    /// upvalue or field slot, which a direct call's entry fills. A region's
+    /// leaf calls (`NumericLeaf::eval`, `run_leaf_fields`) start their
+    /// mirror from this (`NumericLeaf::mirror`) rather than walking the
+    /// constants; a direct call (`State::try_numeric_leaf`) walks them for
+    /// its captures and writes the literals there.
     seed: Box<[f64]>,
 }
 
@@ -4527,7 +4529,7 @@ impl State {
         {
             return false;
         }
-        let mut x = leaf.mirror();
+        let mut x = [0.0f64; MIRROR_SLOTS];
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
@@ -4540,12 +4542,14 @@ impl State {
                 }
             }
         }
-        // The literals are in place from the seed; only captures are read
-        // per call.
+        // A zeroed mirror with the literals written here, not the leaf's
+        // seed (`NumericLeaf::mirror`): this loop walks the constants for the
+        // captures anyway, and the seed's runtime-length copy on this path
+        // measured slower on `bench/closure`.
         // bounded: at most MIRROR_SLOTS constants
         for &(slot, constant) in &body.constants {
             x[at(slot)] = match constant {
-                Constant::Number(_) => continue,
+                Constant::Number(value) => value,
                 // A number upvalue of the called closure, read once: the
                 // body writes no cell and no register a cell may name, so
                 // every load in the body would read this value. An open

@@ -320,20 +320,23 @@ impl State {
         method: bool,
     ) -> Result<bool> {
         let idx = self.call_base(num_args)?;
-        // A closure is read once here for both the leaf gate and admission,
-        // and is admitted directly: `begin_call`'s closure arm with no entry
-        // observer and no tail is exactly `admit_lua_call`. Only a closure
-        // with a leaf plan pays for the out-of-line numeric leaf attempt,
-        // and `try_numeric_leaf` still owns every reason to decline
-        // (`vm/numeric_loop.rs`). `admitted_frame` reads the closure again
-        // once the dispatch loop has exited.
+        // A closure is admitted directly: `begin_call`'s closure arm with no
+        // entry observer and no tail is exactly `admit_lua_call`. Only a
+        // closure with a leaf plan pays for the out-of-line numeric leaf
+        // attempt, and `try_numeric_leaf` still owns every reason to decline
+        // (`vm/numeric_loop.rs`). The callee's bytecode is read only after
+        // the leaf declines (a decline runs no Lua and moves nothing), so no
+        // admission value is live across the leaf call: holding one there
+        // measured 3 to 5 percent slower on `bench/closure`.
+        // `admitted_frame` reads the closure again once the dispatch loop
+        // has exited.
         if let Some(ptr) = self.stack[idx].as_closure_ptr() {
-            let closure = self.heap.closure(ptr);
-            let leaf = closure.runtime.numeric_leaf.is_some();
-            let callee = LuaCallee::of(closure.bytecode());
-            if leaf && self.try_numeric_leaf(idx, num_args, num_ret_expected) {
+            if self.heap.closure(ptr).runtime.numeric_leaf.is_some()
+                && self.try_numeric_leaf(idx, num_args, num_ret_expected)
+            {
                 return Ok(false);
             }
+            let callee = LuaCallee::of(self.heap.closure(ptr).bytecode());
             let old_stack_bottom = self.in_flight.stack_bottom;
             self.admit_lua_call(callee, num_args, old_stack_bottom, false)?;
             return Ok(true);

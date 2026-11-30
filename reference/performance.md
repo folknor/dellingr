@@ -54,6 +54,39 @@ local commit, three interleaved single-iteration cells each: `tail_call`
 unchanged; dev rows move 16 bytes, up on the index, newindex, length and
 generic-for rows and down on the rest.
 
+## Closure calls: no admission value across the numeric leaf, 2026-12-01
+
+The 2026-11-30 local-changes batch (605e10a) was measured after landing,
+on bygg, five interleaved matched `--commit` rounds against its parent
+ba6727b, both meters (invocation e4d74d90): `closure` 1252 to 1288 ms
+count and 1234 to 1291 finite (5 of 5 slower both), `constants` 1003 to
+1000 and 1003 to 997, `short_results` 834 to 824 and 831 to 812 (4 and 5
+of 5 faster), `library_leaves` flat. A layout sweep of the same pair on
+`closure` (invocation f45f8531) held the slowdown in every recipe, 32 to
+110 ms. Two of its changes sat on the closure path: `call_from_lua`
+computed the callee's admission layout before the out-of-line
+`try_numeric_leaf`, keeping it live across that call, and the direct leaf
+call started its mirror from the leaf's literal seed by a runtime-length
+copy. Variants on 8a3f500 (invocations 3d6fc144, 8b70c0ee, ad43edaa):
+the zeroed mirror alone recovered about half; the later callee read alone
+nothing measurable; both together brought `closure` to 1240 and 1228 ms
+against HEAD's 1325 and 1338 (4 and 5 of 5), level with ba6727b, with
+`constants` flat. Its layout sweep against 8a3f500 (invocation dcbb52f3,
+finite) is faster in every recipe, 62 to 121 ms. Both landed; the seed
+stays for a region's leaf calls.
+
+`native_bytes_per_level`: the change moves no dev, release or
+release-snapshot row (instrumented native-call-coverage rows are 16 bytes
+smaller on the host rows). 605e10a against ba6727b: every release row 48
+bytes smaller, release-snapshot rows 16 smaller (gsub pattern rows 16).
+`reference/native-calls.md`'s table is re-measured at this tree.
+
+`closed_mode`'s 1.1 to 1.4% slowdown at 53eb604 (against 183b8ea) is
+layout-sensitive: a layout sweep of that pair (invocation 3a91e094, both
+meters) is slower by 54 to 64 ms under `f6` and no alignment, and faster
+by 18 to 40 ms under `f6l64` and `l64`; it is not attributed to the
+mechanism.
+
 ## Long result-buffer misses copy out, 2026-11-30
 
 A long `gsub`, `string.format` or `table.concat` result that missed the
