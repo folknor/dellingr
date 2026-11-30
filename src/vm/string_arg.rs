@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use super::object::GcHeap;
-use super::{CostMeter, Result, State, Val};
+use super::{Fuel, Result, State, Val};
 use crate::cost_model::Charge;
 use crate::error::InternalFault;
 
@@ -67,17 +67,18 @@ impl State {
     }
 
     /// Run `operation` over the bytes of two arguments (a subject and a
-    /// plain needle) with a meter for `charge` and the interrupt flag. The
-    /// borrow ends when `operation` returns.
+    /// plain needle) with the live balance, the weight of one `charge`
+    /// event and the interrupt flag. The borrow ends when `operation`
+    /// returns.
     pub(crate) fn with_string_args<T>(
         &mut self,
         first: &StringArg,
         second: &StringArg,
         charge: Charge,
-        operation: impl FnOnce(&[u8], &[u8], CostMeter<'_>, &AtomicBool) -> T,
+        operation: impl FnOnce(&[u8], &[u8], &mut Fuel, u64, &AtomicBool) -> T,
     ) -> Result<T> {
-        self.with_string_arg_slices([first, second], charge, |[first, second], meter, flag| {
-            operation(first, second, meter, flag)
+        self.with_string_arg_slices([first, second], charge, |[first, second], fuel, w, flag| {
+            operation(first, second, fuel, w, flag)
         })
     }
 
@@ -86,15 +87,17 @@ impl State {
         &mut self,
         arg: &StringArg,
         charge: Charge,
-        operation: impl FnOnce(&[u8], CostMeter<'_>, &AtomicBool) -> T,
+        operation: impl FnOnce(&[u8], &mut Fuel, u64, &AtomicBool) -> T,
     ) -> Result<T> {
-        self.with_string_arg_slices([arg], charge, |[bytes], meter, flag| {
-            operation(bytes, meter, flag)
+        self.with_string_arg_slices([arg], charge, |[bytes], fuel, w, flag| {
+            operation(bytes, fuel, w, flag)
         })
     }
 
-    /// Run `operation` over the bytes of `N` arguments with a meter for
-    /// `charge` and the interrupt flag. Every slot is resolved and
+    /// Run `operation` over the bytes of `N` arguments with the live balance,
+    /// the weight of one `charge` event (read once here, so a kernel charges
+    /// each event as `Fuel::charge(w)` on the balance it borrows) and the
+    /// interrupt flag. Every slot is resolved and
     /// type-checked before any byte is borrowed; the borrow ends when
     /// `operation` returns, so a whole scan that never re-enters Lua (a
     /// string-replacement `gsub`) can run inside one borrow.
@@ -102,7 +105,7 @@ impl State {
         &mut self,
         args: [&StringArg; N],
         charge: Charge,
-        operation: impl FnOnce([&[u8]; N], CostMeter<'_>, &AtomicBool) -> T,
+        operation: impl FnOnce([&[u8]; N], &mut Fuel, u64, &AtomicBool) -> T,
     ) -> Result<T> {
         let mut slots = [None; N];
         // bounded: one step per argument, at most three.
@@ -118,11 +121,8 @@ impl State {
         let stack: &[Val] = stack;
         let heap: &GcHeap = heap;
         let bytes = std::array::from_fn(|i| resolved_bytes(args[i], slots[i], stack, heap));
-        Ok(operation(
-            bytes,
-            cost.charge_meter(charge),
-            heap.interrupt().flag(),
-        ))
+        let w = cost.weight(charge);
+        Ok(operation(bytes, &mut cost.fuel, w, heap.interrupt().flag()))
     }
 
     /// Push `range` of the argument as a new Lua string, copying only the

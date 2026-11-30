@@ -64,7 +64,7 @@ use std::sync::Arc;
 use super::Instr;
 use super::Result;
 use super::compiler::Bytecode;
-use super::cost_meter::{CostMeter, CostState};
+use super::cost_meter::{CostState, Fuel};
 use super::cost_model::{Charge, Costing};
 use super::error::Error;
 use super::error::ErrorKind;
@@ -788,18 +788,11 @@ impl State {
     /// [`State::consume_cost`] without the poison check.
     #[inline(always)]
     pub(crate) fn charge_cost(&mut self, cost: u64) -> Result<()> {
-        if self.cost_meter().consume(cost) {
+        if self.cost.fuel.consume(cost) {
             Ok(())
         } else {
             Err(self.budget_exceeded_error())
         }
-    }
-
-    /// Returns a meter for runtime work that does not need VM state, charging
-    /// raw cost (unit cost 1). Library work charges through
-    /// [`State::charge_meter`] instead, so its registry weight applies.
-    pub(crate) fn cost_meter(&mut self) -> CostMeter<'_> {
-        self.cost.meter()
     }
 
     /// Charge `units` units of `charge` as one operation: like
@@ -816,7 +809,8 @@ impl State {
     /// elsewhere (a join, a conversion).
     pub(crate) fn charge_units(&mut self, charge: Charge, units: u64) -> Result<()> {
         self.check_usable()?;
-        if self.charge_meter(charge).consume_units(units) {
+        let w = self.cost.weight(charge);
+        if self.cost.fuel.charge_run(units, w) == units {
             Ok(())
         } else {
             Err(self.budget_exceeded_error())
@@ -830,18 +824,19 @@ impl State {
     /// effects.
     pub(crate) fn charge_units_admitted(&mut self, charge: Charge, units: u64) -> Result<u64> {
         self.check_usable()?;
-        Ok(self.charge_meter(charge).consume_units_admitted(units))
+        Ok(self.charge_run(charge, units))
     }
 
-    /// A meter whose unit costs the weight of `charge`, for work that charges
-    /// as it runs without VM state (the pattern matcher).
-    pub(crate) fn charge_meter(&mut self, charge: Charge) -> CostMeter<'_> {
-        self.cost.charge_meter(charge)
+    /// [`State::charge_units_admitted`] without the usability check, for a
+    /// library site inside a running call (raw `table.move`).
+    pub(crate) fn charge_run(&mut self, charge: Charge, units: u64) -> u64 {
+        let w = self.cost.weight(charge);
+        self.cost.fuel.charge_run(units, w)
     }
 
-    /// The cost of one unit of `charge` (0 when costing is off), for a scan
-    /// that holds a meter for one charge and admits another one on it raw
-    /// (`CostMeter::consume`), so both compete for the same budget in order.
+    /// The cost of one event of `charge` (0 when costing is off), read once
+    /// by a native kernel that charges its events on the borrowed balance
+    /// (`Fuel::charge`, `Fuel::charge_run`) in order.
     pub(crate) fn charge_weight(&self, charge: Charge) -> u64 {
         self.cost.weight(charge)
     }
@@ -1029,7 +1024,8 @@ impl State {
         operation: impl FnOnce(
             &[u8],
             &mut LuaPattern,
-            CostMeter<'_>,
+            &mut Fuel,
+            u64,
             &std::sync::atomic::AtomicBool,
         ) -> T,
     ) -> Result<(T, LuaPattern)> {
@@ -1040,7 +1036,9 @@ impl State {
         let result = self.with_string_arg(
             &StringArg::Slot(subject_idx),
             Charge::MatchStep,
-            |subject, meter, interrupt| operation(subject, &mut matcher, meter, interrupt),
+            |subject, fuel, step, interrupt| {
+                operation(subject, &mut matcher, fuel, step, interrupt)
+            },
         )?;
         Ok((result, matcher))
     }

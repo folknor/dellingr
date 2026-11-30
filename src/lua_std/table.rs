@@ -432,11 +432,10 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // per-element loop would. cost_used and the partial mutation
             // therefore do not depend on whether a budget is configured, and
             // the hot copy loop carries no budget checks.
-            let admitted = state
-                .charge_meter(Charge::TableWrite)
-                .consume_units_admitted(
-                    u64::try_from(count).expect("a nonempty move count is positive"),
-                );
+            let admitted = state.charge_run(
+                Charge::TableWrite,
+                u64::try_from(count).expect("a nonempty move count is positive"),
+            );
             let paid = i64::try_from(admitted).expect("admitted units never exceed the move count");
             let paid_all = paid == count;
             // The range is the script's number, so each copy is a safepoint.

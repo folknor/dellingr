@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::{BytesCopy, STRING_LIBRARY_CAPACITY, arg_integer, opt_integer};
-use crate::cost_meter::CostMeter;
+use crate::cost_meter::Fuel;
 use crate::cost_model::Charge;
 use crate::error::{Error, ErrorKind, LibraryError, PatternErrorDetail, StringPatternFunction};
 use crate::instr::{ArgCount, RetCount};
@@ -42,7 +42,7 @@ fn charge_call(state: &mut State, charge: Charge) -> Result<()> {
 /// match), including where in the scan a finite budget runs out - the
 /// algorithm change is invisible through `cost_used`, only wall time moves.
 /// Both arguments are read in place (`StringArg`); the scan charges through
-/// the borrowed meter with per-unit admission (`CostMeter::consume_units`).
+/// the borrowed balance, each run of comparisons as `Fuel::charge_run`.
 fn find_subslice(
     state: &mut State,
     haystack: &StringArg,
@@ -54,8 +54,8 @@ fn find_subslice(
             haystack,
             needle,
             Charge::ScanCompare,
-            |haystack, needle, mut meter, interrupt| {
-                scan_subslice(&mut meter, interrupt, &haystack[from..], needle)
+            |haystack, needle, fuel, compare, interrupt| {
+                scan_subslice(fuel, compare, interrupt, &haystack[from..], needle)
             },
         )?
         .map_err(|err| match_error(state, StringPatternFunction::Find, err))
@@ -73,13 +73,15 @@ fn find_subslice(
 /// billed per compared byte when costing is on. It stays open as pure host
 /// work, never as a cost change.
 fn scan_subslice(
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
+    compare: u64,
     interrupt: &AtomicBool,
     haystack: &[u8],
     needle: &[u8],
 ) -> std::result::Result<Option<usize>, MatchError> {
-    let charge = |meter: &mut CostMeter<'_>, units: usize| {
-        if meter.consume_units(units as u64) {
+    let charge = |fuel: &mut Fuel, units: usize| {
+        let units = units as u64;
+        if fuel.charge_run(units, compare) == units {
             Ok(())
         } else {
             Err(MatchError::BudgetExceeded)
@@ -100,10 +102,10 @@ fn scan_subslice(
     // safepoint: polls the interrupt flag once per candidate, below.
     while start <= last_start {
         let Some(offset) = memchr::memchr(first, &haystack[start..=last_start]) else {
-            charge(meter, last_start - start + 1)?;
+            charge(fuel, last_start - start + 1)?;
             return Ok(None);
         };
-        charge(meter, offset)?;
+        charge(fuel, offset)?;
         // A safepoint per candidate: each prefix comparison is one bounded
         // pass, but a needle sharing a long prefix with every candidate
         // repeats it once per subject byte.
@@ -118,10 +120,10 @@ fn scan_subslice(
             .take_while(|(hay, need)| hay == need)
             .count();
         if prefix == needle.len() {
-            charge(meter, needle.len())?;
+            charge(fuel, needle.len())?;
             return Ok(Some(cand));
         }
-        charge(meter, prefix + 1)?;
+        charge(fuel, prefix + 1)?;
         start = cand + 1;
     }
     Ok(None)
@@ -227,7 +229,7 @@ fn map_ascii_case(
 /// number rendered once. Reading in place needs no shared ownership of heap
 /// string bytes: each read borrows the State only for its own span (the slot
 /// roots the string for the whole call, `gsub` replacement calls included),
-/// and the matcher and plain search charge through a meter split off the
+/// and the matcher and plain search charge the live balance split off the
 /// State while the bytes are borrowed.
 fn string_or_number_arg(state: &mut State, idx: isize, function_name: &str) -> Result<StringArg> {
     check_string_or_number(state, idx, function_name)?;
@@ -411,7 +413,7 @@ fn gsub_stop_error(state: &State, stop: GsubStop) -> Error {
 /// fails only when an application reaches it, after the output before it
 /// is appended, so a call with no match never looks at the replacement.
 ///
-/// The application's own events are admitted on the scan's meter as they
+/// The application's own events are admitted on the scan's balance as they
 /// happen: a position capture's `NumberToText` once its digits are written
 /// (as a replacement function returning it pays after its result is
 /// appended), then one `Join` per boundary between the template's pieces
@@ -423,7 +425,7 @@ fn apply_string_replacement(
     subject: &[u8],
     n_captures: usize,
     capture: impl Fn(usize) -> LuaCapture,
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
     weights: GsubWeights,
 ) -> std::result::Result<(), GsubStop> {
     let mut i = 0usize;
@@ -452,35 +454,38 @@ fn apply_string_replacement(
         if matches!(selected, LuaCapture::Position(_)) {
             // A position written as decimal digits is a number rendered as
             // text, as a replacement function returning it would be.
-            admit_raw(meter, weights.render)?;
+            admit(fuel, weights.render)?;
         }
         i += 2;
     }
     // bounded: one join per template piece, at most the template's length.
     for _ in 1..pieces {
-        admit_raw(meter, weights.join)?;
+        admit(fuel, weights.join)?;
     }
     Ok(())
 }
 
-/// Admit one unit of another charge, of weight `weight`, on a scan's meter.
-fn admit_raw(meter: &mut CostMeter<'_>, weight: u64) -> std::result::Result<(), GsubStop> {
-    if meter.consume(weight) {
+/// Admit one event of weight `weight` on a scan's balance.
+fn admit(fuel: &mut Fuel, weight: u64) -> std::result::Result<(), GsubStop> {
+    if fuel.charge(weight) {
         Ok(())
     } else {
         Err(GsubStop::Match(MatchError::BudgetExceeded))
     }
 }
 
-/// The weights of the events a string-replacement scan admits on its
-/// matcher's meter besides the matcher's own.
+/// The weights of the events a string-replacement scan admits on the
+/// balance it borrows, each read once per call: the scan's own step (a
+/// `MatchStep`, or a `ScanCompare` on the plain path), and the output's
+/// joins and position renderings.
 #[derive(Clone, Copy)]
 struct GsubWeights {
+    step: u64,
     join: u64,
     render: u64,
 }
 
-/// What a string-replacement scan is given besides its strings, meter and
+/// What a string-replacement scan is given besides its strings, balance and
 /// interrupt flag.
 #[derive(Clone, Copy)]
 struct GsubScanTerms {
@@ -585,7 +590,7 @@ struct GsubScan {
 /// `string.gsub` with a string or number replacement. No Lua runs during
 /// the scan, so the whole scan runs in one borrow of the subject, the
 /// replacement (a number's rendering, made up front: it allocates no heap
-/// object) and the pattern's needle on the plain path, with one meter and
+/// object) and the pattern's needle on the plain path, with the balance and
 /// the interrupt flag. The charges, safepoints, size-cap checks and failure
 /// order are the per-match ones of the callback paths. The replacement is
 /// read in place on every application rather than compiled, so there is no
@@ -598,11 +603,10 @@ fn gsub_with_string(
     max_replacements: Option<usize>,
 ) -> Result<u8> {
     let repl = rendered_string_arg(state, 3)?;
-    let terms = GsubScanTerms {
-        weights: GsubWeights {
-            join: state.charge_weight(Charge::Join),
-            render: state.charge_weight(Charge::NumberToText),
-        },
+    let join = state.charge_weight(Charge::Join);
+    let render = state.charge_weight(Charge::NumberToText);
+    let terms = |step| GsubScanTerms {
+        weights: GsubWeights { step, join, render },
         max_replacements,
     };
     let result = state.take_result_buffer();
@@ -610,16 +614,16 @@ fn gsub_with_string(
         state.with_string_arg_slices(
             [s, &repl],
             Charge::MatchStep,
-            |[subject, repl], mut meter, interrupt| {
-                gsub_empty_with_string(result, subject, repl, &mut meter, interrupt, terms)
+            |[subject, repl], fuel, step, interrupt| {
+                gsub_empty_with_string(result, subject, repl, fuel, interrupt, terms(step))
             },
         )?
     } else if crate::patterns::is_plain(state.string_arg_bytes(pattern)?) {
         state.with_string_arg_slices(
             [s, pattern, &repl],
             Charge::ScanCompare,
-            |[subject, needle, repl], mut meter, interrupt| {
-                gsub_plain_with_string(result, subject, needle, repl, &mut meter, interrupt, terms)
+            |[subject, needle, repl], fuel, step, interrupt| {
+                gsub_plain_with_string(result, subject, needle, repl, fuel, interrupt, terms(step))
             },
         )?
     } else {
@@ -627,15 +631,15 @@ fn gsub_with_string(
         state.with_string_arg_slices(
             [s, &repl],
             Charge::MatchStep,
-            |[subject, repl], mut meter, interrupt| {
+            |[subject, repl], fuel, step, interrupt| {
                 gsub_lua_with_string(
                     result,
                     &mut matcher,
                     subject,
                     repl,
-                    &mut meter,
+                    fuel,
                     interrupt,
-                    terms,
+                    terms(step),
                 )
             },
         )?
@@ -650,13 +654,14 @@ fn gsub_with_string(
 /// at the next boundary, since it could only rediscover the previous match
 /// there, so `n + 1` matches on an `n`-byte subject pay `n + 1` steps.
 fn empty_match_step(
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
+    step: u64,
     interrupt: &AtomicBool,
 ) -> std::result::Result<(), MatchError> {
     if crate::vm::interrupt_requested(interrupt) {
         return Err(MatchError::Interrupted);
     }
-    if meter.consume_units(1) {
+    if fuel.charge(step) {
         Ok(())
     } else {
         Err(MatchError::BudgetExceeded)
@@ -675,7 +680,7 @@ fn gsub_empty_with_string(
     mut result: Vec<u8>,
     subject: &[u8],
     repl: &[u8],
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
     interrupt: &AtomicBool,
     terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
@@ -697,18 +702,18 @@ fn gsub_empty_with_string(
             return Err(GsubStop::Match(MatchError::Interrupted));
         }
         if max_replacements.is_none_or(|max| count < max) {
-            empty_match_step(meter, interrupt).map_err(GsubStop::Match)?;
+            empty_match_step(fuel, weights.step, interrupt).map_err(GsubStop::Match)?;
             apply_string_replacement(
                 &mut result,
                 repl,
                 subject,
                 1,
                 |_| LuaCapture::Bytes { start: i, end: i },
-                meter,
+                fuel,
                 weights,
             )?;
             if pieces.joined() {
-                admit_raw(meter, weights.join)?;
+                admit(fuel, weights.join)?;
             }
             run_open = false;
             count += 1;
@@ -718,7 +723,7 @@ fn gsub_empty_with_string(
             if !run_open {
                 run_open = true;
                 if pieces.joined() {
-                    admit_raw(meter, weights.join)?;
+                    admit(fuel, weights.join)?;
                 }
             }
         }
@@ -737,7 +742,7 @@ fn gsub_plain_with_string(
     subject: &[u8],
     needle: &[u8],
     repl: &[u8],
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
     interrupt: &AtomicBool,
     terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
@@ -754,8 +759,8 @@ fn gsub_plain_with_string(
         if max_replacements.is_some_and(|max| count >= max) {
             break;
         }
-        let Some(offset) =
-            scan_subslice(meter, interrupt, &subject[pos..], needle).map_err(GsubStop::Match)?
+        let Some(offset) = scan_subslice(fuel, weights.step, interrupt, &subject[pos..], needle)
+            .map_err(GsubStop::Match)?
         else {
             break;
         };
@@ -768,7 +773,7 @@ fn gsub_plain_with_string(
         }
         append_bytes(&mut result, &subject[pos..start])?;
         if start > pos && pieces.joined() {
-            admit_raw(meter, weights.join)?;
+            admit(fuel, weights.join)?;
         }
         apply_string_replacement(
             &mut result,
@@ -776,11 +781,11 @@ fn gsub_plain_with_string(
             subject,
             1,
             |_| LuaCapture::Bytes { start, end },
-            meter,
+            fuel,
             weights,
         )?;
         if pieces.joined() {
-            admit_raw(meter, weights.join)?;
+            admit(fuel, weights.join)?;
         }
         pos = end;
         count += 1;
@@ -800,7 +805,7 @@ fn gsub_lua_with_string(
     matcher: &mut LuaPattern,
     subject: &[u8],
     repl: &[u8],
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
     interrupt: &AtomicBool,
     terms: GsubScanTerms,
 ) -> std::result::Result<GsubScan, GsubStop> {
@@ -822,7 +827,7 @@ fn gsub_lua_with_string(
             break;
         }
         if !matcher
-            .matches_bytes_from(subject, pos, meter, interrupt)
+            .matches_bytes_from(subject, pos, fuel, weights.step, interrupt)
             .map_err(GsubStop::Match)?
         {
             break;
@@ -841,7 +846,7 @@ fn gsub_lua_with_string(
         }
         append_bytes(&mut result, &subject[copied..range.start])?;
         if range.start > copied && pieces.joined() {
-            admit_raw(meter, weights.join)?;
+            admit(fuel, weights.join)?;
         }
         apply_string_replacement(
             &mut result,
@@ -849,11 +854,11 @@ fn gsub_lua_with_string(
             subject,
             matcher.num_matches(),
             |i| matcher.capture(i),
-            meter,
+            fuel,
             weights,
         )?;
         if pieces.joined() {
-            admit_raw(meter, weights.join)?;
+            admit(fuel, weights.join)?;
         }
         count += 1;
         pos = range.end;
@@ -1058,8 +1063,8 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 .with_string_arg(
                     &subject,
                     Charge::MatchStep,
-                    |subject, mut meter, interrupt| {
-                        matcher.matches_bytes_from(subject, init, &mut meter, interrupt)
+                    |subject, fuel, step, interrupt| {
+                        matcher.matches_bytes_from(subject, init, fuel, step, interrupt)
                     },
                 )?
                 .map_err(|err| match_error(state, StringPatternFunction::Find, err))?;
@@ -1172,8 +1177,8 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         }
         let mut matcher = pattern_matcher(state, &pattern)?;
         let matched = state
-            .with_string_arg(&s, Charge::MatchStep, |subject, mut meter, interrupt| {
-                matcher.matches_bytes_from(subject, init, &mut meter, interrupt)
+            .with_string_arg(&s, Charge::MatchStep, |subject, fuel, step, interrupt| {
+                matcher.matches_bytes_from(subject, init, fuel, step, interrupt)
             })?
             .map_err(|err| match_error(state, StringPatternFunction::Match, err))?;
         state.set_top(subject_floor(&s))?;
@@ -1474,8 +1479,8 @@ fn gsub_lua_pattern(
         }
 
         let found = state
-            .with_string_arg(s, Charge::MatchStep, |subject, mut meter, interrupt| {
-                program.search_captures(subject, pos, &mut meter, interrupt, &mut captures)
+            .with_string_arg(s, Charge::MatchStep, |subject, fuel, step, interrupt| {
+                program.search_captures(subject, pos, fuel, step, interrupt, &mut captures)
             })?
             .map_err(|err| match_error(state, StringPatternFunction::Gsub, err))?;
         let Some(range) = found else {
@@ -1628,7 +1633,7 @@ pub(super) fn gmatch_step(state: &mut State) -> Result<u8> {
     state.push_string_ptr(pattern)?;
 
     let (matched, matcher) =
-        state.with_gmatch_program(iterator, 2, |subject, matcher, mut meter, interrupt| {
+        state.with_gmatch_program(iterator, 2, |subject, matcher, fuel, step, interrupt| {
             // Lua 5.4 semantics: an empty match ending where the previous accepted
             // match ended is rejected and the scan resumes one byte later, so
             // `gmatch("abc", "%a*")` yields only "abc", not 5.2's "abc" then "".
@@ -1638,7 +1643,7 @@ pub(super) fn gmatch_step(state: &mut State) -> Result<u8> {
             // bounded: at most two matcher runs (one retry), each of which
             // polls per step.
             loop {
-                match matcher.matches_bytes_from(subject, search, &mut meter, interrupt) {
+                match matcher.matches_bytes_from(subject, search, fuel, step, interrupt) {
                     Ok(true) => {
                         let found = matcher.range();
                         if found.start == found.end && lastmatch == Some(found.end) {

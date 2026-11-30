@@ -413,6 +413,29 @@ index-key scenarios and shrank 16 on `host_invoke`, everything else equal
 the dev frame grew 96 to 256 bytes a level, from the iterator's dispatch
 arms in `begin_call` and `instr_tfor_call`.
 
+## Native kernels charge the live balance directly, 2026-11-30
+
+The matcher, plain scan and string-replacement `gsub` charged through a
+`CostMeter` (a borrow of the balance plus a unit) whose per-unit admission
+divided by the unit on every finite-budget call, a single step included, and
+which the matcher reached through two pointers. Each event is now
+`Fuel::charge(w)` with a weight read once per call, and a run is
+`Fuel::charge_run`: one debit when the run fits, the quotient only on the
+clipping path. Costs, refusals and errors are unchanged. A kernel-local lease
+was considered and not taken (reasoned at `Fuel::charge_run`).
+
+Matched interleaved `--commit` pairs, 53eb604 against c9b79c6, three rounds,
+on bygg (ms, `wall`):
+
+| workload | meter | before | after |
+|---|---|---|---|
+| `patterns` | finite | 1100, 1100, 1100 | 771, 749, 746 |
+| `gsub_replace` | finite | 755, 757, 761 | 444, 460, 431 |
+| `patterns` | count | 761, 761, 757 | 729, 725, 734 |
+| `gsub_replace` | count | 465, 467, 477 | 424, 417, 446 |
+
+The finite budget now runs as fast as count-only.
+
 ## Batched matcher kernels, 2026-11-17
 
 Every matcher step polled the interrupt flag and entered the cost meter,

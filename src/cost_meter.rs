@@ -241,12 +241,77 @@ impl Fuel {
         self.fuel -= total;
     }
 
-    /// Charges `cost` from a raw source (host `consume_cost`, a library
-    /// charge), returning false when a positive charge is blocked. Admits
-    /// everything when costing is off.
+    /// Charges `cost` from a raw source (host `consume_cost`), returning
+    /// false when a positive charge is blocked. Admits everything when
+    /// costing is off. Library and kernel events never come here: their
+    /// weights are effective ones (all 0 when off) and go through
+    /// [`Fuel::charge`] or [`Fuel::charge_run`].
     #[inline(always)]
     pub(crate) fn consume(&mut self, cost: u64) -> bool {
         self.off || self.charge(cost)
+    }
+
+    /// Admit a run of `n` events of weight `w` with the exact outcome of `n`
+    /// consecutive [`Fuel::charge`]s of `w`: on a finite budget the run
+    /// stops at the first event that starts with nothing left, the crossing
+    /// one completing at its full weight. Returns how many were admitted.
+    ///
+    /// A run whose total fits ([`Fuel::fits`]) is one debit; only a run the
+    /// balance does not cover (or a count saturating, or the debug fold cap)
+    /// takes the clipping path, the one place a quotient is computed. `w`
+    /// is an effective weight, 0 when costing is off.
+    ///
+    /// Kernels charge this balance directly, each event as `charge(w)` with
+    /// weights they read once. A kernel-local lease (copy the room out,
+    /// settle it back on every exit and before any re-entry) was considered
+    /// and not taken: the matcher's state is behind a `&mut` across
+    /// `match_at`'s native recursion, so the local would be a memory word
+    /// too, and it would bring back the deferred settlement the one live
+    /// balance removed, owed on every error path.
+    #[inline(always)]
+    pub(crate) fn charge_run(&mut self, n: u64, w: u64) -> u64 {
+        debug_assert!(!self.off || w == 0, "costing off has only zero weights");
+        if let Some(total) = n.checked_mul(w)
+            && self.fits(total)
+        {
+            self.debit(total);
+            return n;
+        }
+        self.charge_run_cold(n, w)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_run_cold(&mut self, n: u64, w: u64) -> u64 {
+        if self.off || n == 0 || w == 0 {
+            return n;
+        }
+        if self.limit.is_none() {
+            // Count-only never refuses; a total past the counter saturates.
+            self.charge(n.saturating_mul(w));
+            return n;
+        }
+        if self.fuel == 0 {
+            return 0;
+        }
+        // Events that start with budget left: ceil(fuel / w).
+        let allowed = n.min(self.fuel.div_ceil(w));
+        self.charge(allowed.saturating_mul(w));
+        allowed
+    }
+
+    /// How many further events of weight `w` ([`Fuel::charge`] each) would
+    /// be admitted: `u64::MAX` when nothing can block (off, count-only, a
+    /// zero weight), otherwise the events that start with budget left, the
+    /// crossing one included. A kernel that batches per-event work reads
+    /// this once at its scan boundary to stop exactly where the
+    /// event-at-a-time loop would.
+    #[inline]
+    pub(crate) fn admissible(&self, w: u64) -> u64 {
+        if self.off || self.limit.is_none() || w == 0 {
+            return u64::MAX;
+        }
+        self.fuel.div_ceil(w)
     }
 
     fn remaining(&self) -> i64 {
@@ -308,12 +373,6 @@ impl CostState {
         self.fuel.fits(total)
     }
 
-    /// A meter whose unit costs the weight of `charge`.
-    pub(crate) fn charge_meter(&mut self, charge: Charge) -> CostMeter<'_> {
-        let unit = self.weight(charge);
-        self.meter().with_unit(unit)
-    }
-
     /// Sets a finite budget and zeroes `used`. Refused, changing nothing,
     /// when costing is off.
     pub(crate) fn set_budget(&mut self, limit: i64) -> bool {
@@ -334,11 +393,6 @@ impl CostState {
 
     pub(crate) fn limit(&self) -> i64 {
         self.fuel.limit.unwrap_or(i64::MAX)
-    }
-
-    /// A meter charging raw cost (unit cost 1).
-    pub(crate) fn meter(&mut self) -> CostMeter<'_> {
-        CostMeter::new(&mut self.fuel)
     }
 
     // Retain the existing snapshot layout, including canonical unbounded sentinels.
@@ -388,100 +442,18 @@ impl CostState {
     }
 }
 
-/// Charges native work against the live balance, one unit costing `unit`
-/// (the weight of the charge the meter was made for, see
-/// [`crate::cost_model`]). [`CostMeter::consume`] charges raw cost and
-/// ignores it.
-///
-/// The meter borrows only the balance, so data-dependent native work stays
-/// independent of [`crate::State`].
-pub(crate) struct CostMeter<'a> {
-    fuel: &'a mut Fuel,
-    unit: u64,
-}
-
-impl<'a> CostMeter<'a> {
-    /// A meter over `fuel` with unit cost 1.
-    pub(crate) fn new(fuel: &'a mut Fuel) -> Self {
-        Self { fuel, unit: 1 }
-    }
-
-    /// This meter with `unit` as the cost of one unit of work.
-    pub(crate) fn with_unit(mut self, unit: u64) -> Self {
-        self.unit = unit;
-        self
-    }
-
-    /// Charges `n` units with the exact outcome of `n` consecutive
-    /// `consume(unit)` calls: on a finite budget the charge stops at the
-    /// first unit that starts with nothing remaining and reports blocked,
-    /// leaving `used` exactly where the unit-at-a-time loop would have left
-    /// it. This lets scans that charge per comparison batch their accounting
-    /// without becoming observably different from the loop they replaced.
-    #[inline]
-    pub(crate) fn consume_units(&mut self, n: u64) -> bool {
-        self.consume_units_admitted(n) == n
-    }
-
-    /// [`CostMeter::consume_units`], returning how many of the `n` units
-    /// were admitted (all `n` unless the budget blocked one).
-    #[inline]
-    pub(crate) fn consume_units_admitted(&mut self, n: u64) -> u64 {
-        let fuel = &mut *self.fuel;
-        if fuel.off || n == 0 || self.unit == 0 {
-            return n;
-        }
-        if fuel.limit.is_none() {
-            fuel.charge(n.saturating_mul(self.unit));
-            return n;
-        }
-        if fuel.fuel == 0 {
-            return 0;
-        }
-        // Units that start with budget left: ceil(fuel / unit).
-        let allowed = n.min(fuel.fuel.div_ceil(self.unit));
-        fuel.charge(allowed.saturating_mul(self.unit));
-        allowed
-    }
-
-    /// How many further one-unit charges ([`CostMeter::consume_units`] of 1
-    /// each) would be admitted: `u64::MAX` when nothing can block (off,
-    /// count-only, a zero unit), otherwise the units that start with budget
-    /// left, the crossing one included. A kernel that batches per-unit work
-    /// reads this to stop exactly where the unit-at-a-time loop would.
-    #[inline]
-    pub(crate) fn admissible_units(&self) -> u64 {
-        if self.fuel.off || self.fuel.limit.is_none() || self.unit == 0 {
-            return u64::MAX;
-        }
-        self.fuel.fuel.div_ceil(self.unit)
-    }
-
-    /// Charges `cost`, returning false when a positive charge is blocked.
-    ///
-    /// Like [`crate::State::consume_cost`], a charge that begins with a
-    /// positive remaining budget may cross zero and still succeeds.
-    #[inline(always)]
-    pub(crate) fn consume(&mut self, cost: u64) -> bool {
-        self.fuel.consume(cost)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CostMeter, CostState, Fuel};
+    use super::{CostState, Fuel};
     use crate::cost_model::{Charge, CostModel, Costing};
 
     #[test]
     fn off_admits_everything_and_counts_nothing() {
         let mut cost = CostState::new(Costing::Off);
         assert!(!cost.set_budget(10));
-        assert!(cost.meter().consume(u64::MAX));
-        assert_eq!(
-            cost.charge_meter(Charge::TableWrite)
-                .consume_units_admitted(9),
-            9
-        );
+        assert!(cost.fuel.consume(u64::MAX));
+        let w = cost.weight(Charge::TableWrite);
+        assert_eq!(cost.fuel.charge_run(9, w), 9);
         assert_eq!(cost.cost(Charge::Add, 5), 0);
         assert_eq!(cost.used(), 0);
         assert_eq!(cost.remaining(), i64::MAX);
@@ -492,11 +464,8 @@ mod tests {
         let model = CostModel::default().with(Charge::StringFind, 3);
         let mut cost = CostState::new(Costing::Metered(model));
         assert!(cost.set_budget(7));
-        assert_eq!(
-            cost.charge_meter(Charge::StringFind)
-                .consume_units_admitted(5),
-            3
-        );
+        let w = cost.weight(Charge::StringFind);
+        assert_eq!(cost.fuel.charge_run(5, w), 3);
         assert_eq!(cost.used(), 9);
         assert_eq!(cost.remaining(), -2);
     }
@@ -551,7 +520,7 @@ mod tests {
                 assert!(cost.set_budget(limit));
             }
             for charge in [0, 3, 0, u64::MAX, 1] {
-                let accepted = cost.meter().consume(charge);
+                let accepted = cost.fuel.consume(charge);
                 let fields = cost.snapshot_fields();
                 let mut restored = CostState::from_snapshot(
                     Costing::default(),
@@ -562,7 +531,7 @@ mod tests {
                 )
                 .expect("runtime counters must be restorable");
                 assert_eq!(restored.snapshot_fields(), fields);
-                assert_eq!(restored.meter().consume(1), cost.meter().consume(1));
+                assert_eq!(restored.fuel.consume(1), cost.fuel.consume(1));
                 assert_eq!(restored.snapshot_fields(), cost.snapshot_fields());
                 if !accepted {
                     assert!(cost.remaining() <= 0);
@@ -573,10 +542,10 @@ mod tests {
         }
     }
 
-    /// Charge `n` units one at a time - the loop `consume_units` must match.
+    /// Charge `n` events one at a time - the loop `charge_run` must match.
     fn naive_units(fuel: &mut Fuel, n: u64, unit: u64) -> u64 {
         for admitted in 0..n {
-            if !CostMeter::new(fuel).consume(unit) {
+            if !fuel.charge(unit) {
                 return admitted;
             }
         }
@@ -584,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn consume_units_matches_the_unit_at_a_time_loop_exactly() {
+    fn charge_run_matches_the_event_at_a_time_loop_exactly() {
         for unit in [0u64, 1, 2, 3, 7] {
             for start in [-3i64, 0, 1, 4, 5, 6, 100] {
                 for n in [0u64, 1, 4, 5, 6, 50] {
@@ -593,19 +562,14 @@ mod tests {
                     let start_fuel = Fuel::at(false, Some(limit), 7);
                     let mut fuel_a = start_fuel.clone();
                     let mut fuel_b = start_fuel.clone();
-                    let batched = CostMeter::new(&mut fuel_a)
-                        .with_unit(unit)
-                        .consume_units_admitted(n);
+                    let batched = fuel_a.charge_run(n, unit);
                     let looped = naive_units(&mut fuel_b, n, unit);
                     let at = format!("unit={unit} start={start} n={n}");
                     assert_eq!(batched, looped, "admitted mismatch at {at}");
                     assert_eq!(fuel_a.used(), fuel_b.used(), "used mismatch at {at}");
                     assert_eq!(fuel_a.fuel, fuel_b.fuel, "balance mismatch at {at}");
-                    // `admissible_units` predicts the loop's stopping point.
-                    let mut fuel_c = start_fuel.clone();
-                    let admissible = CostMeter::new(&mut fuel_c)
-                        .with_unit(unit)
-                        .admissible_units();
+                    // `admissible` predicts the loop's stopping point.
+                    let admissible = start_fuel.admissible(unit);
                     assert_eq!(looped, n.min(admissible), "admissible mismatch at {at}");
                 }
             }
@@ -626,12 +590,19 @@ mod tests {
     }
 
     #[test]
-    fn consume_units_counts_without_a_budget() {
+    fn charge_run_counts_without_a_budget() {
         let mut fuel = Fuel::count_only();
-        assert!(CostMeter::new(&mut fuel).consume(3));
-        assert!(CostMeter::new(&mut fuel).consume_units(9));
+        assert!(fuel.consume(3));
+        assert_eq!(fuel.charge_run(9, 1), 9);
         assert_eq!(fuel.used(), 12);
-        assert!(CostMeter::new(&mut fuel).with_unit(3).consume_units(2));
+        assert_eq!(fuel.charge_run(2, 3), 2);
         assert_eq!(fuel.used(), 18);
+        // A count near saturation admits every event and saturates.
+        let mut fuel = Fuel::at(false, None, u64::MAX - 1);
+        assert_eq!(fuel.charge_run(2, 1), 2);
+        assert_eq!(fuel.used(), u64::MAX);
+        let mut fuel = Fuel::count_only();
+        assert_eq!(fuel.charge_run(u64::MAX, 3), u64::MAX);
+        assert_eq!(fuel.used(), u64::MAX);
     }
 }

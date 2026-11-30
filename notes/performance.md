@@ -189,51 +189,6 @@ measured, and every payoff is a hypothesis. "Rewrite" and "local" are the
 hunters' own classifications. Where two hunters proposed different
 redesigns for one bottleneck, the entry records both.
 
-## PERF-004 - Native kernels charge through the shared meter per event
-
-Raised by the strings and cost-machinery hunters (both models).
-
-**Bottleneck:** `CostMeter` (a borrow of the live balance plus a unit) is
-rebuilt per operation; each matcher step (`MatchState::charge` ->
-`consume_units(1)`), scan comparison, join and inline rendering is a separate
-read-modify-write of the balance through it,
-serialised through store forwarding because `match_at` and the search entry
-points are out of line. On a finite budget `consume_units` divides
-(`fuel.div_ceil(unit)`) on every call, `n == 1` included; `admissible_units`
-divides again at
-each kernel entry. One meter carries a `unit` for one charge kind and other
-kinds are admitted "raw" beside it (`admit_raw`, `GsubWeights`).
-Model 9 added two to five such events per `gsub` match.
-
-**Redesigns:**
-
-- Opus (strings) and Opus (cost): a lease. `CostState::lease` hands a kernel
-  its room (or the count of admissible units); events are a compare and add
-  on locals; settle once on exit and before any re-entry, which a borrow of
-  `CostState` enforces. Weight is per event, read once per scan; the
-  `unit`/raw split goes. Kernels can scan first
-  and admit after, computing the exact prefix only when the batch fails.
-  `find_subslice_matches_the_naive_scan_at_every_budget` and the
-  unit-at-a-time test become the oracle.
-- Codex (cost and strings): a local cost cursor with weights resolved once,
-  a direct single-event operation for scalar steps, `(n - 1) * weight < room`
-  before any quotient, and mixed events debited in order on one balance
-  across a callback-free scan; publish the prefix at errors and before user
-  callbacks.
-
-**Payoff:** removes the serial memory chain from every string event and, on
-a finite budget, a divide and a store per event. The Opus hunter expects most
-of the `gsub_replace` and `patterns` loss back and the budgeted path to end
-faster than before model 9.
-
-**Risks:** exactness at the edge (the crossing unit is admitted, the next
-refused; rounding each homogeneous run independently can lose the exact
-balance when a different weight intervenes); settling before every
-`call_unguarded`; a kernel scanning past the budget does up to one extra
-subject pass on the failing call.
-
-**Classification:** rewrite, high conviction.
-
 ## PERF-005 - Literal arithmetic re-evaluated every pass in typed regions
 
 Raised by both literal hunters.
@@ -381,7 +336,8 @@ replacement still counts as a piece; a malformed replacement fails only when
 a match uses it; rejected empty matches still pay steps and a size check;
 result publication and interning order.
 
-**Classification:** codex rewrite; Opus local, after PERF-004.
+**Classification:** codex rewrite; Opus local (its single-compare admission
+is `Fuel::fits` on the live balance; the lease it assumed was not taken).
 
 ## PERF-009 - Closures created and called once per iteration
 
@@ -518,14 +474,28 @@ Medium or small, each the hunter's own:
   numeric `for`, so each call takes a full activation before the typed inner
   loop; a whole-function numeric plan could remove that handoff (codex
   literal).
-- Callback-path joins charge through `State::charge_units` and
-  string-path joins through `admit_raw`: two spellings of one event (Opus
-  strings).
 - Long `gsub`/`format` results are adopted as string storage, so the next
   `take_result_buffer` is empty and long subjects reallocate every call
   (Opus strings).
 - Plain search computes a candidate's full prefix before learning how much
   the budget admits (codex cost and strings).
+
+## PERF-015 - Residue of the one-live-balance meter
+
+Left by the commit that replaced the pending batch with `Fuel`
+(53eb604):
+
+- `closed_mode` is 1.1 to 1.4% slower, 3 of 3 rounds in both meters
+  (invocation b8f6505173e94ae283de095c267532e8); not separated from code
+  layout, no layout sweep run.
+- Release native frames grew 32 to 80 bytes per level (gsub pattern rows 96
+  in the snapshot build); `reference/native-calls.md`'s bytes table was not
+  re-measured into the file.
+- The `cost-fold-cap` corpus differential runs only the default cost model
+  and has no mid-run budget-reset callback case.
+- Sequence admission is strict (`total < fuel`); admitting a sequence whose
+  last positive event crosses the budget would keep more sequences on fast
+  paths at the edge.
 
 ## Accounts added to existing entries
 

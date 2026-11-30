@@ -4,7 +4,7 @@ use core::{ops, result};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
-use crate::cost_meter::CostMeter;
+use crate::cost_meter::Fuel;
 use crate::limits::{LUA_MAXCAPTURES, MAXCCALLS};
 use crate::saturate::saturating_cast;
 
@@ -620,10 +620,14 @@ impl<'a> Compiler<'a> {
     }
 }
 
-struct MatchState<'data, 'meter, 'cost> {
+struct MatchState<'data, 'fuel> {
     subject: &'data [u8],
     pattern: &'data CompiledPattern,
-    meter: &'meter mut CostMeter<'cost>,
+    /// The live balance every step is debited from, borrowed directly: one
+    /// pointer from the state to the counter.
+    fuel: &'fuel mut Fuel,
+    /// The weight of one matcher step, read once per search.
+    step: u64,
     /// The host's interrupt request, polled every step: backtracking can
     /// repeat bounded passes over the subject without bound.
     interrupt: &'data AtomicBool,
@@ -652,13 +656,17 @@ struct MatchState<'data, 'meter, 'cost> {
     captures: [Capture; LUA_MAXCAPTURES],
 }
 
-impl MatchState<'_, '_, '_> {
-    /// Take one matcher step: an interrupt safepoint, then its charge at the
-    /// meter's unit cost.
+impl MatchState<'_, '_> {
+    /// Take one matcher step: an interrupt safepoint, then its charge, one
+    /// event of the step weight on the live balance (`Fuel::charge`).
     #[inline(always)]
     fn charge(&mut self) -> MatchResult<()> {
         self.poll()?;
-        self.settle(1)
+        if self.fuel.charge(self.step) {
+            Ok(())
+        } else {
+            Err(MatchError::BudgetExceeded)
+        }
     }
 
     /// The interrupt safepoint alone: a kernel polls once before its scan.
@@ -671,7 +679,7 @@ impl MatchState<'_, '_, '_> {
         }
     }
 
-    /// How many further steps the meter admits, the crossing one included.
+    /// How many further steps the balance admits, the crossing one included.
     ///
     /// The kernels below replace a run of scalar steps with one scan and one
     /// batched charge. They inspect only bytes whose steps fit inside this
@@ -679,21 +687,22 @@ impl MatchState<'_, '_, '_> {
     /// steps would; when the count rather than the subject ends a kernel, it
     /// hands the exact logical position back to the scalar code, whose
     /// `charge` does the refusal (poll first, as always). The batched charge
-    /// leaves `used` where the unit-at-a-time steps
-    /// would (`CostMeter::consume_units`), and the matching between charges
+    /// leaves `used` where the step-at-a-time charges
+    /// would (`Fuel::charge_run`), and the matching between charges
     /// is pure, so cost, matches, captures and errors are unchanged. Only a
     /// host interrupt is observed at the kernel's one poll instead of per
     /// byte; a kernel is at most one pass over the subject.
     #[inline(always)]
     fn admissible(&self) -> usize {
-        saturating_cast(self.meter.admissible_units())
+        saturating_cast(self.fuel.admissible(self.step))
     }
 
     /// Charge `steps` matcher steps a kernel has polled for and that
     /// `admissible` admitted.
     #[inline(always)]
     fn settle(&mut self, steps: usize) -> MatchResult<()> {
-        if self.meter.consume_units(saturating_cast(steps)) {
+        let steps: u64 = saturating_cast(steps);
+        if self.fuel.charge_run(steps, self.step) == steps {
             Ok(())
         } else {
             Err(MatchError::BudgetExceeded)
@@ -775,9 +784,9 @@ impl MatchState<'_, '_, '_> {
         Ok((skipped <= tail.len()).then_some(pos + skipped))
     }
     /// One byte against one class: the matcher's per-byte step. Inlined into
-    /// every caller: since the cost meter gained its `Off` variant the
-    /// optimizer outlined it, a call per subject byte (`patterns` measured
-    /// 4.4% slower; reference/performance.md).
+    /// every caller: left to the optimizer it was once outlined, a call per
+    /// subject byte (`patterns` measured 4.4% slower; reference/performance.md,
+    /// "2026-11-04: weighted library charges").
     #[inline(always)]
     fn singlematch(&mut self, pos: usize, class: ClassId) -> MatchResult<bool> {
         self.charge()?;
@@ -1081,7 +1090,8 @@ pub(super) fn str_match<T>(
     pattern: &CompiledPattern,
     init: usize,
     publish: impl FnOnce(ops::Range<usize>, &[Capture]) -> T,
-    meter: &mut CostMeter<'_>,
+    fuel: &mut Fuel,
+    step: u64,
     interrupt: &AtomicBool,
 ) -> MatchResult<Option<T>> {
     // `""`, and `"^"` under `AnchorMode::Honour`, compile to no items and
@@ -1091,7 +1101,8 @@ pub(super) fn str_match<T>(
     let mut state = MatchState {
         subject,
         pattern,
-        meter,
+        fuel,
+        step,
         interrupt,
         captures: CaptureSlots::new().0,
     };
