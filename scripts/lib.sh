@@ -12,17 +12,8 @@ readonly DEFAULT_DIFF_TIMEOUT=5s
 # runner reads this exact line (tests/integration/support/process.rs), so keep
 # it a bare `readonly TEST_LIMIT_KB=<integer>` assignment.
 readonly TEST_LIMIT_KB=2097152
-readonly HYPERFINE_WARMUP=2
 REFERENCE_LUAS=("lua5.2" "lua5.4")
 REFERENCE_LUA_LABELS=("Lua 5.2" "Lua 5.4")
-
-hyperfine_warmup() {
-    if [ "$#" -ne 0 ]; then
-        echo "usage: hyperfine_warmup" >&2
-        return 2
-    fi
-    printf '%s\n' "$HYPERFINE_WARMUP"
-}
 
 brokkr_artifact() {
     if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
@@ -80,86 +71,6 @@ dellingr_bin_built() {
         return 2
     fi
     brokkr_artifact "$1" dellingr bin
-}
-
-# This is the curated benchmark subset registered in brokkr.d/bench.toml, not an
-# examples corpus walk.
-workload_hotpath_files() {
-    if [ "$#" -gt 1 ]; then
-        echo "usage: workload_hotpath_files [workload-name]" >&2
-        return 2
-    fi
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "missing tool: python3 (needed to read brokkr.d/bench.toml)" >&2
-        return 1
-    fi
-
-    python3 - "$@" <<'PY'
-import sys
-
-if sys.version_info < (3, 11):
-    print("Python 3.11 or newer is required to read brokkr.d/bench.toml", file=sys.stderr)
-    raise SystemExit(1)
-
-import tomllib
-from pathlib import Path
-
-CONFIG = "brokkr.d/bench.toml"
-try:
-    with Path(CONFIG).open("rb") as registry_file:
-        registry = tomllib.load(registry_file)
-except OSError as error:
-    print(f"cannot read {CONFIG}: {error}", file=sys.stderr)
-    raise SystemExit(1)
-except tomllib.TOMLDecodeError as error:
-    print(f"cannot parse {CONFIG}: {error}", file=sys.stderr)
-    raise SystemExit(1)
-
-workloads = registry.get("data", {}).get("workloads", {}).get("hotpath")
-if not isinstance(workloads, dict) or not workloads:
-    print(f"no [data.workloads.hotpath] workloads found in {CONFIG}", file=sys.stderr)
-    raise SystemExit(1)
-
-def hotpath_file(name, workload):
-    if not isinstance(workload, dict):
-        print(f"invalid workload entry in {CONFIG}: {name}", file=sys.stderr)
-        raise SystemExit(1)
-    path = workload.get("file")
-    if not isinstance(path, str):
-        print(f"workload has no file: {name}", file=sys.stderr)
-        raise SystemExit(1)
-    parts = path.split("/")
-    if (
-        not path.startswith("examples/")
-        or not path.endswith(".lua")
-        or any(part in ("", ".", "..") for part in parts)
-    ):
-        print(
-            f"hotpath workload file must be a Lua file under examples/: {name}",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    return path
-
-if len(sys.argv) == 1:
-    for name, workload in workloads.items():
-        print(hotpath_file(name, workload))
-else:
-    name = sys.argv[1]
-    if name not in workloads:
-        print(f"unknown workload: {name}", file=sys.stderr)
-        print("available workloads: " + ", ".join(workloads), file=sys.stderr)
-        raise SystemExit(1)
-    print(hotpath_file(name, workloads[name]))
-PY
-}
-
-shell_quote() {
-    if [ "$#" -ne 1 ]; then
-        echo "usage: shell_quote <argument>" >&2
-        return 2
-    fi
-    printf '%q' "$1"
 }
 
 # Regular files only, in C-locale byte order. For the directories

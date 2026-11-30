@@ -7,416 +7,105 @@ All notable changes to dellingr are documented here. The format follows
 ## [Unreleased]
 
 Saves from 0.7.x do not load: snapshot `FORMAT_VERSION` is 15.
-`COST_MODEL_VERSION` is 9 (was 8): string costs follow one rule. Re-measure
-tick budgets and re-record replays.
+`COST_MODEL_VERSION` is 9 (was 8): re-measure tick budgets and re-record
+replays.
 
 ### Changed (breaking)
 
-- `State::push_string` takes `&str` and `State::push_bytes` takes `&[u8]`
-  instead of `impl AsRef`, so no caller conversion runs between the
-  floating-point environment check and the allocation. Callers passing a
-  `String`, `Vec<u8>`, array or `&str` to `push_bytes` borrow it (`&s`,
-  `b"..."`). A conversion now runs before the method's checks, as any
-  argument does, so a panicking one panics even on a poisoned State. Refusal
-  order inside the method is unchanged. Not replay-visible.
-- The value-moving stack methods (`push_nil`, `push_boolean`,
-  `push_number`, `push_value`, `push_anchor`, `push_rust_fn`, `pop`,
-  `set_top`, `insert`, `remove`, `replace`, `copy_val`, `to_number`,
-  `to_bytes`, `try_to_boolean`, `try_typ`) refuse a poisoned State but no
-  longer read the floating-point control register, since nothing they do
-  depends on it; an unsupported environment is refused at the next method
-  that computes or at a callback's return, before any Lua runs
-  (docs/determinism.md). The read cost about 5.6 ns on x86_64, and a host
-  call built from stack operations is about 27% faster. Not replay-visible.
-- **Replay-visible:** automatic garbage collection paces by a score of
-  objects, distinct strings and resident table backing and string bytes (one
-  unit per 256 bytes), not by objects and strings alone (docs/limits.md,
-  "Garbage collection policy"). A large live table no longer forces a rescan
-  of all its slots every few unrelated allocations, and large dead payload
-  brings a collection forward. Automatic collection also services pressure
-  at taken backward jumps, Lua call admission (including tail calls), and
-  between copies in `table.move`. Collection timing, and with it `%p` ids,
-  `object_count` and snapshot contents, moves in any State holding table or
-  string payload. Table backing is charged at a fixed 16 bytes per array
-  slot and 48 per hash entry (key, value and its share of the lookup
-  index), not at the in-memory value width or the hash index's real
-  allocation, so pacing does not move with the value representation or
-  between 64-bit targets and hashbrown group backends (docs/determinism.md,
-  "Garbage collection timing"). Automatic thresholds (`gc_threshold`) are in the new
-  `State::gc_score` units; a `gc_set_threshold` threshold still counts
-  `heap_size`. The next automatic threshold is at least the live score plus
-  one, so growth factors 0 and 1 no longer collect again on an unchanged heap.
 - **Replay-visible:** string costs follow one rule (docs/budget.md, "String
-  costs"): a string library call costs 1, `string.format` 1 per directive
-  (at least 1), and pattern matching adds 1 per matcher step or
-  substring-scan comparison. No byte read or produced is charged, as none is
-  for `..`. Gone: the subject and pattern charges of `find`, `match`,
-  `gmatch` and `gsub` (including `gmatch`'s first-call pattern charge and
-  `gsub`'s subject charge at a limit of zero), capture-byte charges, every
-  `gsub` output and replacement-template charge, `string.format`'s
-  format-string, literal-text, argument and output charges, and the
-  input-or-output byte charges of `sub`, `upper`, `lower` and `reverse`.
-  `table.concat` charges a flat 1 like `insert`, `remove` and `pack`,
-  admitted after its argument checks (so an argument error costs nothing)
-  and before the first element read. A `string.format` directive's unit is
-  admitted before its argument is rendered, so a refused directive runs no
-  `__tostring`. Charges named in a `CostModel` are unchanged; only their units
-  and admission are.
-- **Replay-visible:** a `string.gmatch` search that finds no match leaves the
-  iterator exhausted (saved position one past the subject's end), so calling
-  it again runs no matcher steps instead of rescanning the rest of the
-  subject and charging those steps again. An interrupted, budget-refused or
-  malformed-pattern search still leaves the iterator where it was. A repeat
-  call no longer pushes the subject and pattern, so near the stack cap it
-  returns no values where the rescan could fail with a stack overflow.
-- **Replay-visible:** string results that are already a string value are
-  returned as that value instead of being copied and interned again, which
-  removes a collection point from each: `string.gsub` with no match, `upper`
-  and `lower` of a string with no byte to change, and `tostring` of a value
-  whose `__tostring` returns a string. `string.sub` of a string interns its
-  range straight from the source, which now stays rooted across that
-  intern's collection point. Results and costs are unchanged; collection
-  timing, and with it `%p` ids and object counts, can move.
-- **Replay-visible:** conditions, literal-key indexing and generic `for`
-  compile to fewer instructions. `and`, `or` and `not` in a condition
-  become jumps that test their operands in place, with no result register;
-  a comparison against a number literal, or an equality against a string
-  literal or `nil`, branches on the literal without loading it (opcodes
-  70-79); `t["k"]` reads and stores like `t.k`, through the field cache;
-  and the generic `for` step sits below its body, so `TFOR_LOOP` is now the
-  loop's polled back edge and a continuing iteration runs two loop
-  instructions instead of three. Costs and results are unchanged. Frames
-  can be smaller, so stack-cap refusals, register reuse and with it
-  collection timing can move, and save bytes change. Bracket literal keys
-  now take field-cache slots, which can leave a later field site past the
-  per-function cache capacity uncached. An interrupt pending when a `next`
-  or `ipairs` loop ends is now observed at the next safepoint after the
-  loop rather than before the final step. Old binaries reject saves
-  containing the new opcodes as invalid bytecode.
-- **Replay-visible:** `GET_TABLE` carries a cache operand (its D byte),
-  and each function records a count of `GET_TABLE` key-hint slots, so
-  save bytes and `--dump-bytecode` listings change (format 15 is not yet
-  released, so its number stays). A site with a string key reads the
-  position its key last sat at, checked against the live table and key,
-  before a hash lookup. Results, costs and `__index` behaviour are
-  unchanged.
-- **Replay-visible:** adjacent nil loads (consecutive value-less `local`
-  statements, `nil` arguments or values side by side, nil padding after a
-  `nil` value) compile to one `LOAD_NIL` when no jump enters between them,
-  and a loop whose body locals are captured no longer emits a `CLOSE` after
-  its exit, which every exit path had already done. Costs, results and
-  register contents at every collection point are unchanged; save bytes and
-  `--dump-bytecode` listings change.
-- **Replay-visible:** a `string.gmatch` iterator is a typed heap object
-  instead of a Lua closure built by a wrapper chunk over a private state
-  table. It is still a function (`type`, `tostring`, equality and table keys
-  as before) and calling it runs the step directly, so creating one
-  allocates one object and makes no call from Rust, and each step makes no
-  Lua call, interns no field key and touches no table (its results are
-  interned as before). Costs and results are unchanged. Collection timing,
-  and with it `%p` ids and object counts, moves; saves store the iterator as
-  its own record, which load checks, so save bytes change. Creating an
-  iterator, and calling it from Lua or a generic `for`, no longer takes a
-  native call level, so these succeed at `MAX_NATIVE_CALL_DEPTH` where
-  creation was refused; a host call of an iterator still takes one.
-  The iterator ids `string.gmatch.iter` (now the step a host can call with
-  an iterator) and `string.gmatch.empty_iter` (gone) change meaning.
-  `LibraryError::InvalidGmatchState` and `error::GmatchStateFault` are
-  removed; the step called without an iterator raises
-  `LibraryError::NotAGmatchIterator`, and load rejects an impossible saved
-  iterator with `CorruptionReason::InvalidGmatchIterator`.
-- A `string.format` literal run that crosses the string size cap reports the
-  size the whole run would reach.
-- `string.gsub` with a string or number replacement runs its whole scan in
-  one borrow of its arguments and reads the replacement in place instead of
-  compiling a template, so `InternalFault::GsubReplacementTemplateMissing` is
-  removed. Results, costs, error order and collection points are unchanged.
-- **Replay-visible:** `table.sort` on a table with `__len`, `__index` or
-  `__newindex` sorts its values in a VM-owned rooted buffer instead of a
-  scratch Lua table: one fewer table allocation per sort, so collection
-  timing, `%p` ids and object counts can move. While a handler runs, the
-  sort now holds no scratch table and no spare key on the stack, so a
-  handler or comparator near the stack cap can succeed where it was refused.
-  A range whose reads return nil takes memory for every position (see
-  docs/compatibility.md). Handler and comparator call order, results and
-  costs are unchanged. A comparator sort on a plain table copies its values
-  once instead of three times.
-- `RawField` takes the lifetime of the State borrow (`RawField<'s>`), and
-  `State::raw_field` reads into `&str`, `&[u8]` and their `Option`s,
-  borrowing the string instead of copying it. `&str` keeps the invalid-UTF-8
-  field error. A bound written `T: RawField` becomes `T: RawField<'s>`.
-- `State::raw_field` takes its name as `impl FieldKey`: a `&str` as before,
-  or a `&FieldName`, a descriptor (usually a `static`) whose slot hint skips
-  the name hash, string-pool probe and table probe while the field stays
-  where it was last found. Values and errors are the same either way. Code
-  passing a `&String` writes `.as_str()`.
-
+  costs"): a string library call costs 1, `string.format` 1 per directive,
+  and pattern matching 1 per matcher step. Bytes read or produced are free,
+  as for `..`. `table.concat` costs a flat 1. Every per-byte charge of
+  `find`, `match`, `gmatch`, `gsub`, `format`, `sub`, `upper`, `lower` and
+  `reverse` is gone.
+- **Replay-visible:** automatic garbage collection paces by a score that
+  counts resident table backing and string bytes, not just object and string
+  counts, and also runs at backward jumps, Lua calls and inside `table.move`
+  (docs/limits.md, "Garbage collection policy"). Table backing is weighed at
+  fixed per-slot sizes, so pacing does not vary across targets. Automatic
+  thresholds are in the new `State::gc_score` units. Collection timing, `%p`
+  ids, `object_count` and snapshot contents move.
+- **Replay-visible:** the compiler emits fewer instructions (conditions
+  branch on operands and literals in place, `t["k"]` uses the field cache,
+  generic `for` has one fewer instruction per step, adjacent nil loads
+  merge). Costs and results are unchanged; frame sizes, collection timing
+  and save bytes change, and old binaries reject the new opcodes.
+- **Replay-visible:** `string.gmatch` iterators are their own heap object
+  instead of a Lua closure. They no longer take a native call level from
+  Lua, and an iterator that found no match stays exhausted instead of
+  rescanning. Collection timing and save bytes change.
+  `LibraryError::InvalidGmatchState`, `error::GmatchStateFault`,
+  `snapshot::GmatchCorruption` and `CorruptionReason::Gmatch` are removed.
+- **Replay-visible:** `string.gsub`, `upper`, `lower` and `tostring` return
+  an unchanged string as the same value, and `table.sort` through
+  metamethods sorts in a VM-owned buffer instead of a scratch table. Both
+  remove allocations, so collection timing can move.
 - `State` is unsized and owned as `Box<State>`: `State::new`, `State::raw`,
   `StateBuilder::build` and `State::load_state` return `Box<State>`, and
-  `Default for State` is gone. Code that calls methods or passes
-  `&mut state` is unchanged; a field or return type naming `State` by value
-  becomes `Box<State>`. `RustFunc` keeps its signature.
-
-- `State::load_state` is documented as a trusted-input operation. Decoding and
-  verification hash no save-controlled key, but materialization builds
-  fixed-seed hash indexes a crafted save can make slow, so no latency bound
-  covers rejecting a forged save; authenticate saves from untrusted parties
-  before loading, even to read data only. Documentation only; not
-  replay-visible.
+  `Default for State` is gone.
+- `State::push_string` takes `&str` and `State::push_bytes` takes `&[u8]`
+  instead of `impl AsRef`.
+- `RawField` is `RawField<'s>`, and `State::raw_field` can read borrowed
+  `&str` and `&[u8]`. Its name argument is `impl FieldKey`: a `&str`, or a
+  `&FieldName` whose slot hint skips the lookup.
+- Stack methods that only move values no longer read the floating-point
+  control register (a host call built from them is about 27% faster); the
+  environment is still checked before any Lua runs.
+- `State::load_state` is documented as trusted-input only: authenticate saves
+  from untrusted parties before loading.
 
 ### Added
 
-- `State::raw_fields(arg, keys)` reads a tuple of up to eight fields of one
-  table argument, each as `raw_field` reads it, checking the State and
-  resolving the table once instead of per field; the first failing field in
-  tuple order is the error. The `host_records` decode of eight fields went
-  from 6.5 s to 4.5 s on bygg.
-- `dellingr-bench` runs Rust-driven scenarios: a file carrying
-  `-- Harness scenario: <kind>` selects a driver (State construction,
-  repeated compilation, collections over many loaded chunks, `State::invoke`
-  against the stack call sequence, snapshot save and load) instead of the
-  `_bench` workload path, registered as the `host`, `host_kernel`, `snapshot`
-  and `snapshot_kernel` brokkr benches.
+- `State::raw_fields(arg, keys)` reads up to eight fields of one table
+  argument in one call.
+- `dellingr-bench` runs Rust-driven host and snapshot scenarios.
 
 ### Fixed
 
-- **Replay-visible:** a generic `for` over `next` (or `pairs`) whose cached
-  cursor named the dead hash slot of an integer key that had since joined
-  the array part (by migration, or by removal then a direct append) resumed
-  in the hash part, skipping the array keys after it. It now resumes in the
-  array, as `next(t, k)` always did, so the result no longer depends on what
-  the loop site saw before.
-- Soundness: a `RustFunc`, restricted-environment closure or snapshot setup
-  closure could move the State out of its `&mut State` (`mem::take`,
-  `mem::swap`) while Lua frames of that State were suspended under it, send
-  the original to another thread and return. Both threads could then reach
-  the same unsynchronized inline-cache cells: a data race from safe code.
-  The move no longer compiles, since `mem::take`, `mem::swap` and
-  `mem::replace` need a sized type.
-- **Replay-visible to hosts:** a NaN reaches the host as one canonical quiet
-  NaN (`0x7ff8_0000_0000_0000`) through `State::to_number`,
-  `State::raw_field` as `f64` or `Option<f64>`, and the numeric
-  `ErrorValue` of `error(x)`. Before, its sign and payload were whatever the
-  hardware produced (sign set on x86-64, clear on aarch64) or the host
-  pushed. Scripts and snapshots are unchanged.
-- An integer `math.random` polls the host interrupt after each rejected
-  draw, so the rejection loop is no longer an unpolled native loop. An
-  interrupted call leaves the random stream unmoved; uninterrupted streams
-  are unchanged.
-- **Replay-visible:** the `ipairs` iterator, called directly or as a generic
-  `for` iterator, requires an exact-integer control: `1.5`, NaN, infinities
-  and values beyond 64-bit raise `bad argument #2 to 'ipairs' (number has no
-  integer representation)` instead of visiting fractional keys. A control
-  outside -2^53..2^53 (upper bound excluded), whose `+ 1` step would round,
-  raises `LibraryError::IntegerKeyRangeExceeded` with the new
-  `LibraryFunction::Ipairs`.
+- **Replay-visible:** a `pairs` loop whose cursor sat on an integer key that
+  had since moved into the array part skipped the array keys after it.
+- Soundness: a callback could `mem::swap` the State out from under suspended
+  Lua frames and send it to another thread, racing on inline caches. This no
+  longer compiles.
+- **Replay-visible to hosts:** NaNs reach the host as one canonical quiet
+  NaN.
+- **Replay-visible:** the `ipairs` iterator rejects a non-integer or
+  out-of-range control instead of visiting fractional keys.
 - **Replay-visible:** an exhausted `string.gmatch` iterator returns no values
-  instead of one nil, so `select("#", iter())` and `table.pack` see 0, as in
-  Lua 5.2 and 5.4. Generic `for` is unaffected.
-- A short string that reaches the end of the source after a malformed escape
-  (`"\q`, `"\256`, `"\xG`) reports that escape error at its backslash
-  (`InvalidEscapeSequence`, `DecimalEscapeTooLarge`,
-  `HexadecimalDigitExpected`) instead of `unfinished string`, so
-  `Error::is_recoverable` no longer tells a host REPL that more input could
-  complete it. An escape EOF cut short (`"\x4`) stays recoverable. The error
-  kind and message of those sources change.
-- Upvalue pool references are as wide as the pool itself. They were 32-bit,
-  so once a State had allocated 2^32 upvalue slots the next capture wrapped
-  to slot zero and aliased an existing variable, and sweep could free-list a
-  live low slot. Capturing stays infallible; save files are unchanged.
-- **Replay-visible:** a compile error a Rust callback returns through Lua
-  keeps the rejected source's location as its prefix. Before:
-  `outer.lua:3: <name> expected near '='`; now `child.lua:1:7: <name>
-  expected near '='`, with `outer.lua:3:` still in the traceback. An unnamed
-  rejected source no longer borrows the caller's chunk name, and a
-  locationless compile refusal no longer borrows the caller's line.
-- **Replay-visible:** a string literal of a nested function keeps its `%p`
-  id across save and load when only an enclosing closure is saved (a
-  function returned by a saved one, run before the save, with no closure of
-  it alive). Load used to rebuild the interned literals only of functions
-  with a saved closure, so the literal rendered a fresh id after load and a
-  resave dropped its id record. The save now lists every saved function
-  that has been instantiated, after the bytecode arena, and load rebuilds
-  exactly those.
-- Host `get_table` and `set_table` keep their key (and value) when a
-  pending interrupt refuses a Rust `__index` or `__newindex` function before
-  it runs, so the host can reset the interrupt and retry. The handler used
-  to be recorded as entered before the interrupt poll, and the operands were
-  consumed as if it had run.
-- A save holding an ordinary closure that captures the `string.gmatch` step
-  function (its handle is public through `registered_rust_fn`, and a raw
-  State may register that id for a host function) loads. Load used to take
-  any closure capturing a gmatch iterator id for an iterator and rejected it
-  for lacking a state table. `snapshot::GmatchCorruption` and
-  `CorruptionReason::Gmatch` are removed.
+  instead of one nil.
+- **Replay-visible:** a compile error returned through Lua by a Rust callback
+  reports the rejected source's location, not the caller's.
+- **Replay-visible:** a nested function's string literal keeps its `%p` id
+  across save and load.
+- A malformed escape at the end of the source reports the escape error
+  instead of a recoverable `unfinished string`.
+- Integer `math.random` polls the host interrupt in its rejection loop.
+- Upvalue pool references no longer wrap after 2^32 captures.
+- Host `get_table` and `set_table` keep their operands when an interrupt
+  refuses a Rust metamethod before it runs, so the call can be retried.
+- A save whose closure captures the `string.gmatch` step function loads.
+- Load refuses a save that stores the same string twice.
 
 ### Performance
 
-- Snapshot save and load spend far less time checking for duplicates. Save
-  dropped a reachability set that repeated what its id maps already recorded.
-  Load compares keys as ids instead of copied bytes, so it no longer
-  allocates per string key. On a 2000-unit world, 2000 saves went from 3.3
-  to 1.6 s and 1500 loads from 3.3 to 2.3 s (bygg, three matched pairs each). Save bytes are
-  unchanged. Load now refuses a save whose string arena stores the same
-  string twice (`DuplicateEntry::String`); no engine save does that, and a
-  forged one used to be admitted.
-- Runtime Lua values occupy eight bytes, halving value storage in the stack
-  and table backing. NaNs are canonical when stored in the VM. Table backing
-  retains its fixed weights in the garbage collection score.
-
-- `string.gsub` with a Lua pattern and a function or table replacement no
-  longer keeps its matcher state on the native stack while the replacement
-  runs: each nested level through such a replacement takes about 1.4 KB
-  less native stack in release and 3 KB less in dev (bygg).
-  `MAX_NATIVE_CALL_DEPTH`, costs and
-  results are unchanged. Not replay-visible.
-- A table constructor with more than four named fields whose values are
-  locals, upvalues or literals (`{x = x, y = y, hp = 100, ...}`) now stores
-  its fields in one step after the allocation instead of one instruction
-  each: `bench/static_records` went from about 1.6 to 1.47 s on bygg. Each
-  field still charges at its own line, so costs, budget failures, errors and
-  snapshots are unchanged. Not replay-visible.
-- A field read (`r.x`, `obj:method()`) over many tables built in the same
-  key order no longer takes the full lookup for each new table: the site
-  checks the position its key held in the last table it resolved. A sweep
-  reading four fields of 4096 eight-field records went from about 5.1 to
-  2.75 s, `bench/record_tables` from about 2.2 to 1.6 s on bygg. Results,
-  charges and snapshots are unchanged. Not replay-visible.
-- Garbage-collection marking no longer calls the per-value mark out of line
-  from table scans and the other marking loops: a collection over 1,000
-  loaded chunks retires about 24% fewer instructions (about 1.95 to 1.45 s
-  for 70,000 collections on bygg). Not replay-visible.
-- A generic `for` over `ipairs` whose body is number arithmetic (the value
-  read as a number, or not read) runs as a typed loop region, as numeric
-  `for` loops already did: summing a 10,000-element array went from about
-  19 to about 6 ns an element. Iteration order, results, charges, poll
-  points and collection points are unchanged; a value that is not a number,
-  a hole under `__index` or an invalid control hands the rest of the loop
-  back to the ordinary step. A body using the value as a record
-  (`for _, u in ipairs(units) do u.x = u.x + u.vx end`, method calls on `u`
-  included) runs as a region too; a value that is not a table hands the
-  rest of the loop back at the start of its pass. Not replay-visible.
-- A loop over records that branches on a field's truthiness
-  (`if u.alive then u.x = u.x + u.speed end`) now runs as a typed loop
-  region instead of declining it: `bench/alive_update` went from about 1.48
-  to 1.38 s on bygg. A field the record lacks or inherits hands the rest of
-  the loop back at its lookup. Results, charges, error locations, poll points,
-  collection points and rooted values are unchanged. Not replay-visible.
-- Added `memchr` as a direct dependency for byte searches in string
-  formatting, plain pattern searches, replacement strings, and numeral
-  diagnostics. String results and charges are unchanged.
-- `string.gmatch` steps are about a third faster on short matches and well
-  over half faster on repeated failed scans (`patterns`, `failed_scan`), from
-  the typed iterator above.
-- A field or method read through more than one `__index` table (a class
-  inheriting from a class) is cached per site behind a heap-wide epoch that
-  a write able to change the route moves, so a warm read no longer walks
-  the chain: about 17% off a two-level method call and 30% off one through
-  map-storage classes. Writing the class that holds the answer, or
-  overwriting an existing key of a class on the route (a static counter)
-  by any store, `rawset` and host stores included, leaves the cache
-  standing. Answers, depth limits and costs are unchanged.
-- The deterministic math port moves to a newer CORE-MATH commit: `math.cos`
-  uses upstream's new cosine, built on the sine's tables with a cheaper fast
-  phase (about a fifth faster on a cosine-only probe), and `math.log` gains
-  upstream's fast path for arguments within 2^-9 of 1. Results stay
-  correctly rounded: no input in the previous golden fixture changes its
-  result, and the port matches the oracle on every CORE-MATH worst case at
-  the new commit.
-- The pattern matcher scans greedy class runs, runs of single atoms, start
-  positions that must fail, `%b` and backreferences in one pass each and
-  charges their steps in one batch, stopping at the same step a budget
-  allows. Matches, captures, errors and costs are unchanged; a host interrupt
-  is observed once per such pass rather than once per byte.
-- Lua calls of the standard library's leaf functions (every `math` function,
-  `type`, `rawequal`, `rawlen`, one-argument `tonumber`, `rawget`, `rawset`,
-  `select`, `table.pack`, and `table.insert` and `table.remove` on tables
-  without sequence metamethods) run in the dispatch loop without entering a Rust callback, recognised by the
-  called value's function-table entry, so aliases such as
-  `local floor = math.floor` are covered. Results, costs, errors, interrupt
-  safepoints, stack-cap refusals and the random stream are unchanged.
-- `table.sort` through `__len`, `__index` and `__newindex` heap-sorts a
-  plain value buffer instead of a scratch table: the new `sort_proxy`
-  workload (2000 elements, Lua handlers, default comparison) went from 9.7 s
-  to 4.8 s on bygg.
-- A numeric `for` whose body is only arithmetic, negation, local moves and
-  number literals runs as one typed loop once its reads are numbers at
-  entry, without dispatching each instruction: `bench/arithmetic` went from
-  2.9 s to 2.0 s on bygg. Results, costs and the charged prefix at a budget
-  refusal, error locations, interrupt safepoints and collection timing are
-  unchanged; bytecode and saves are untouched.
-- That typed loop also takes field reads of an upvalue table or of a local
-  table the loop never assigns, read once on entry (`bench/same_obj_read`
-  went from 2.4 s to 0.47 s on bygg), and a Lua function whose body up to its
-  return is the same arithmetic over its parameters, returning one value,
-  runs inside the call without an activation when its arguments are numbers
-  (`bench/global` went from 6.0 s to 2.1 s). Results, costs, the charged
-  prefix at a budget refusal, error locations, interrupt safepoints and
-  collection timing are unchanged.
-- The typed loop also runs calls to such functions, named by a global or an
-  upvalue, without leaving the loop: `sum = add_one(sum)` in
-  `bench/global` went from 2.1 s to 0.9 s on bygg. Results, costs, the
-  charged prefix at a budget refusal, error locations and tracebacks,
-  interrupt safepoints and collection timing are unchanged.
-- Such a function may also read and store string-keyed fields of a table
-  parameter or an upvalue table, and may return nothing: a method like
-  `function C:inc(n) self.count = self.count + n return self.count end`
-  runs inside the call without an activation whenever every field it
-  touches is already present in its table. On bygg `bench/method` went from
-  3.1 s to 1.7 s, `method_chain_counter` 3.0 to 1.6 s,
-  `method_polymorphic` 3.5 to 2.1 s and `object_fields` 3.6 to 3.4 s.
-  Results, costs, the charged prefix at a budget refusal, error locations,
-  interrupt safepoints and collection timing are unchanged; a missing field,
-  a metamethod or a non-number read runs the call as before.
-- A typed loop without calls may also branch on number comparisons
-  (`if a < b or c == 7 then ... else ... end`) and read elements of a table
-  the loop never assigns (`xs[i]`): `bench/cull` went from 1.28 s to 0.77 s
-  on bygg. An element that is not a number hands the rest of the loop back
-  to ordinary dispatch at that read, so `__index` and errors behave as
-  before. Results, costs, the charged prefix at a budget refusal, error
-  locations, interrupt safepoints and collection timing are unchanged.
-- Such a loop may also take a table element per iteration and read and
-  update its number fields (`local u = us[i] u.x = u.x + u.speed`), with
-  no call in the body: `bench/store_loop` went from 4.2 s to 1.7 s on
-  bygg. An element that is not a table, a field that is missing or not a
-  number, or a store to a key the element lacks hands the rest of the loop
-  back to ordinary dispatch at that instruction, so `__index`,
-  `__newindex` and errors behave as before. Results, costs, the charged
-  prefix at a budget refusal, error locations, interrupt safepoints and
-  collection timing are unchanged.
-- A typed loop may now also call a method of the element it read
-  (`total = total + shapes[i]:area()`, `u:damage(n)`), when the method is
-  such a function; the method is looked up on every iteration, so the
-  elements may be of different classes. It may call functions beside its
-  branches, and loops nested in it run inside it. On bygg
-  `bench/method_polymorphic` went from 2.1 s to 1.4 s,
-  `bench/object_fields` from 3.4 s to 3.0 s and `bench/store_loop` from
-  1.7 s to 1.5 s. A method found through a function `__index`, held by the
-  element itself, or not such a function hands the rest of the loop back to
-  ordinary dispatch at the method lookup. Results, costs, the charged prefix
-  at a budget refusal, error locations, interrupt safepoints and collection
-  timing are unchanged.
-- A typed loop now also takes an expression whose operands are two captured
-  numbers loaded one after the other, such as `floor + (floor - y)`, where
-  it used to fall back to ordinary dispatch. On bygg `bench/upvalue_bounce`
-  went from 5.1 s to 2.6 s. Results, costs and collection timing are
-  unchanged.
-- A typed loop without calls may now also assign captured numbers
-  (`count = count + 1` on a closure's upvalue), where any upvalue write used
-  to fall back to ordinary dispatch. The captured value is kept in the loop
-  and written back when it leaves. On bygg `bench/closed_tally` went from
-  6.8 s to 3.8 s. A captured value that is not a number at the loop's start
-  declines the loop. Results, costs, the charged prefix at a budget refusal,
-  error locations, interrupt safepoints and collection timing are unchanged.
-- A typed loop may also read a number field of the element it read by a
-  string key held in a local the loop never assigns
-  (`sum = sum + us[i][key]`). On bygg `bench/column_key` went from 4.9 s to
-  2.8 s; a first reading of `bench/object_fields` 3 percent slower did not
-  reproduce in a matched re-measure. A key that is not a string declines the loop; a missing or
-  non-number field hands the rest of the loop back to ordinary dispatch at
-  that read, so `__index` and errors behave as before. Results, costs, the
-  charged prefix at a budget refusal, error locations, interrupt safepoints
-  and collection timing are unchanged.
+- Typed loop regions: numeric `for` and `ipairs` loops whose bodies do number
+  arithmetic, field reads and updates on records, comparisons, truth tests of
+  fields, calls to simple numeric functions and methods, and captured-number
+  reads and writes run without per-instruction dispatch. Anything the region
+  cannot handle hands back to ordinary dispatch at that instruction.
+- Lua values are eight bytes, halving stack and table storage.
+- Field reads check the key's last-known position before a full lookup, and
+  multi-level `__index` routes are cached.
+- Standard library leaf functions (`math.*`, `type`, `rawget`, `select`,
+  `table.insert`, ...) run in the dispatch loop without a Rust callback.
+- Table constructors with many named fields store them in one step.
+- Faster `string.gmatch`, pattern matching runs, `table.sort` through
+  metamethods, GC marking, and snapshot save and load.
+- `string.gsub` with a function or table replacement takes less native
+  stack per nesting level.
+- Newer CORE-MATH port: faster `math.cos` and `math.log`, still correctly
+  rounded.
+- `memchr` is a new dependency for byte searches.
 
 ## [0.7.1] - 2026-11-06
 

@@ -40,7 +40,7 @@ brokkr run --release -- --dump-bytecode script.lua # bytecode listing (Program::
 
 The CLI prints `Cost used: N` to stderr after each run; `--quiet` suppresses it.
 
-`scripts/` holds the manual tools and the `brokkr check` script checks; each script's header says what it does. Shell scripts share `scripts/lib.sh`, which builds through `brokkr build`, so no script runs cargo or hard-codes a dellingr `target/` path. The ones worth knowing by name: `diff_test.sh` (manual diff against lua5.2/lua5.4), `bench.sh` (the README comparison table, run on request), `frame_sizes.py`/`asm_diff.py` (native frame sizes from disassembly), `perf_hot_lines.py` (filters `perf annotate` output).
+`scripts/` holds the manual tools and the `brokkr check` script checks; each script's header says what it does. Shell scripts share `scripts/lib.sh`, which builds through `brokkr build`, so no script runs cargo or hard-codes a dellingr `target/` path. The ones worth knowing by name: `diff_test.sh` (manual diff against lua5.2/lua5.4), `frame_sizes.py`/`asm_diff.py` (native frame sizes from disassembly), `perf_hot_lines.py` (filters `perf annotate` output).
 
 ## Architecture
 
@@ -89,7 +89,7 @@ brokkr bench snapshot --scenario snapshot_save       # snapshot scenarios (snaps
 
 Host-side work a script cannot drive (State construction, compilation, collections over many loaded chunks, `State::invoke` against the stack call sequence, snapshot save and load) is a **scenario**: a pinned `bench/host/<S>.lua` (and `bench/host/small/<S>.lua`) carrying `-- Harness scenario: <kind>` and a `count`, registered under `data.scenarios` or `data.snapshot_scenarios` and run through `brokkr.d/host.lua`. A changed driver is a new kind name, never an edit under the old one (the `bench.toml` comment above the registrations says why).
 
-- **Every measurement of dellingr's own performance goes through `brokkr bench`**: never hyperfine, `time` or a hand-rolled loop. Register a workload first. The one exception is `scripts/bench.sh`, which only regenerates the README comparison table.
+- **Every measurement of dellingr's own performance goes through `brokkr bench`**: never hyperfine, `time` or a hand-rolled loop. Register a workload first. The README comparison table against other Lua implementations is `brokkr bench versus` (run on request; the command is in its `brokkr.d/bench.toml` comment).
 - **Never run benchmark or profiling commands in parallel.**
 - **A matched A/B builds both arms with `--commit`** (`brokkr bench --rounds N --commit A --commit B`; commit a variant locally first). A live-tree build is unmatched against a `--commit` build even when the tree is clean: one such pair showed a 3% slowdown that reversed once both arms were commits.
 - **Interleave matched A/B cells** and compare medians with sign consistency across pairs; `--iterations N` is best-of-N within one cell and cannot cancel drift. With `--rounds`, the default is one iteration per cell; pass `--iterations 3` for best-of-three cells. A same-day matched pair beats any historical number.

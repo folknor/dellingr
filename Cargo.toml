@@ -124,7 +124,7 @@ libc = "0.2.191"
 # test oracle (directed-rounding enclosures). 0.1.2 is the floor: earlier
 # releases get pi, power-of-two-base pow, huge-argument sin and subnormal
 # to_f64 wrong, which the oracle now relies on.
-libbeef = "0.1.2"
+libbeef = "0.2.0"
 # Reads the linked CLI's ELF symbol tables for the libm symbol test
 # (tests/common/libm_symbols.rs). Dev-only: it must never become a normal
 # dependency.

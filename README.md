@@ -18,7 +18,8 @@ obviously in its own league. dellingr is fast enough for continuous bounded
 execution of a few kilobytes of Lua code to let a game run at several thousand
 FPS.
 
-Run `./scripts/bench.sh` to reproduce on your own host. Each ratio is
+Run `brokkr bench versus` to reproduce on your own host (the full command
+is beside `[bench.versus]` in `brokkr.d/bench.toml`). Each ratio is
 dellingr's time divided by the other implementation's, so below 1 means
 dellingr is faster. [omniLua](https://github.com/ianm199/omnilua) is a
 pure-Rust Lua, run in its default 5.4 mode. Sample run on AMD Ryzen 9 5900X /

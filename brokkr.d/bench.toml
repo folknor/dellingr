@@ -126,6 +126,43 @@ features = ["bench-harness", "snapshot"]
 hotpath_features = ["hotpath"]
 params.scenario = { from = "data.snapshot_scenarios.hotpath", required = true, help = "ms-scale snapshot scenario from bench/host/small/" }
 
+# The README comparison table (brokkr.d/versus.lua): the plain release CLI
+# against other Lua implementations, each a fresh process on an ms-scale
+# workload file. Regenerate it with
+#
+#   brokkr bench --rounds 10 --versus comparator versus --comparator dellingr,omnilua,lua5.5,lua5.4,lua5.2,luajit
+#
+# then read the medians with `brokkr results --invocation ID`. The command
+# exits nonzero when an implementation cannot run a workload; that cell is
+# n/a. A row shows a ratio only where both dellingr and the comparator have a
+# result in every round. `workload` defaults to the README's rows, in its
+# order. omniLua is built from a clone in the gitignored research/lua-rs:
+#
+#   cargo build --release -p omnilua-cli --manifest-path research/lua-rs/Cargo.toml
+[bench.versus]
+script_file = "versus.lua"
+target = "dellingr"
+profile = "release"
+params.workload = { from = "data.workloads.hotpath", default = "benchmark,arithmetic,math,pairs,fill,queue,sort,mixed,patterns,literal_find,closure,record_tables,rust_boundary,constants,same_obj_read,method,method_chain,method_polymorphic,write,global,many_literals,loop_beside_closure,list_literals,gc_churn,large_source", help = "ms-scale workload from examples/" }
+params.comparator = { from = "data.comparators", required = true, help = "Lua implementation to run" }
+
+[data.comparators.dellingr]
+
+[data.comparators.omnilua]
+program = "research/lua-rs/target/release/omnilua"
+
+[data.comparators."lua5.5"]
+program = "lua5.5"
+
+[data.comparators."lua5.4"]
+program = "lua5.4"
+
+[data.comparators."lua5.2"]
+program = "lua5.2"
+
+[data.comparators.luajit]
+program = "luajit"
+
 [data.workloads.bench.benchmark]
 file = "bench/benchmark.lua"
 xxhash = "14bf617d8736c9c3fa6f93242cd231f5"

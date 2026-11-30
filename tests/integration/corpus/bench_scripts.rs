@@ -538,8 +538,8 @@ fn bench_scripts_parse_and_follow_the_standalone_footer_contract() {
     // wall is the whole harness process, SETUP included). Under
     // `brokkr bench --hotpath` the examples/ footer (calibrated per file, 20 to
     // 2500 calls, not 30) supplies most of the profiled events, against only
-    // a few warm iterations. The standalone run is also what
-    // scripts/bench.sh times under hyperfine.
+    // a few warm iterations. The examples/ standalone run is also what
+    // `brokkr bench versus` times against other Lua implementations.
     // Shrinking the footer for the tests would change those measurements.
     let bench_function = hotpath_bench_function();
     let expected_loop = format!("for i = 1, 30 do {bench_function}() end");

@@ -372,13 +372,10 @@ paths = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs"]
 region = "code"
 message = "suppress a lint with #[expect(lint, reason = \"...\")], never allow"
 
-# bench.sh's header documents how to build the external omniLua comparator,
-# which is not a dellingr build.
 [[textlint]]
 name = "no-raw-cargo-in-scripts"
 pattern = '\bcargo\s+'
 paths = ["scripts/**"]
-exclude = ["scripts/bench.sh"]
 message = "build and test through brokkr instead of invoking cargo directly"
 
 [[textlint]]
