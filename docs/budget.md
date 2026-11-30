@@ -144,13 +144,8 @@ Why this rule:
   conversions (rounding, base conversion) that would otherwise each be
   separate charged operations.
 
-What the rule leaves open, by decision:
+What the rule leaves open:
 
-- Free code can inspect and rebuild string content. Comparing a string with
-  `<` against a known prefix identifies its next byte, so comparison,
-  branching and `..` can read and rewrite any string at no cost, and a `"-"`
-  prefix through `tostring` and `tonumber` negates a number for free. This is
-  the structural-code-is-free rule at work, not a gap in the string charges.
 - A library call can stand in for several priced operations at its flat
   price, as `table.insert` shifting many elements does. Charges are
   deliberate prices, not an equivalence with the code a call replaces, under
