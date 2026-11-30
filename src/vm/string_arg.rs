@@ -25,7 +25,7 @@ use super::{Fuel, LentPattern, Result, State, Val};
 use crate::cost_model::Charge;
 use crate::error::InternalFault;
 use crate::number_text::NumberText;
-use crate::patterns::CompiledPattern;
+use crate::patterns::{AnchorMode, CompiledPattern, SharedPattern};
 
 /// A string-library argument accepted as a string or a number.
 pub(crate) enum StringArg {
@@ -127,23 +127,35 @@ impl State {
         Ok(operation(bytes, &mut cost.fuel, w, heap.interrupt().flag()))
     }
 
-    /// `with_string_arg_slices` with the lent program `pattern` borrowed in
-    /// place beside the arguments: a cached program by its index into the
-    /// pattern cache, which nothing between the lookup and this borrow
-    /// touches, so a scan that never runs Lua takes no reference on it.
+    /// `with_string_arg_slices` with the compiled program of `pattern`
+    /// borrowed in place beside the arguments. The pattern is looked up
+    /// (and on a miss compiled and cached) first, then the arguments are
+    /// validated, so a non-string pattern reports before them. A cache hit
+    /// is borrowed by its index into the pattern cache, so a scan that never
+    /// runs Lua takes no reference on it; the index never leaves this body,
+    /// and after the lookup the body holds `self` shared until the split
+    /// borrow, so nothing can touch the FIFO while the index is live.
     pub(crate) fn with_lent_pattern<const N: usize, T>(
         &mut self,
-        pattern: &LentPattern,
+        pattern: &StringArg,
         args: [&StringArg; N],
         charge: Charge,
         operation: impl FnOnce([&[u8]; N], &CompiledPattern, &mut Fuel, u64, &AtomicBool) -> T,
     ) -> Result<T> {
+        let pattern = match pattern {
+            StringArg::Slot(idx) => self.lend_cached_pattern(*idx)?,
+            StringArg::Rendered(text) => {
+                LentPattern::Owned(SharedPattern::compile(text.as_bytes(), AnchorMode::Honour))
+            }
+        };
+        let pattern = &pattern;
+        let shared: &State = self;
         let mut slots = [None; N];
         // bounded: one step per argument, at most three.
         for (slot, arg) in slots.iter_mut().zip(args) {
             *slot = arg
                 .slot()
-                .map(|idx| self.expect_string_at(idx))
+                .map(|idx| shared.expect_string_at(idx))
                 .transpose()?;
         }
         let State {

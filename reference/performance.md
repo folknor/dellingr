@@ -54,6 +54,24 @@ local commit, three interleaved single-iteration cells each: `tail_call`
 unchanged; dev rows move 16 bytes, up on the index, newindex, length and
 generic-for rows and down on the rest.
 
+## Long result-buffer misses copy out, 2026-11-30
+
+A long `gsub`, `string.format` or `table.concat` result that missed the
+pool used to become the string's storage, leaving the spare empty, so the
+next producer started a fresh buffer (`string.format` reserving its
+literal hint again). `State::push_result_buffer` now interns any result
+whose buffer the spare would keep (spare out, capacity at most 4096) by
+slice, as a short one is: a miss copies into exact storage and the buffer
+stays warm. A buffer too large to keep is still adopted. Both pushes run
+the same usability, stack and size checks, the same allocation-policy
+collection point and the same probe, so it is not replay-visible. Release
+wall, five interleaved matched `--commit` rounds on bygg, 605e10a against
+the change (an unreferenced variant that also moved the pattern-cache
+lookup inside `State::with_lent_pattern`), count meter, medians:
+`format_literals` 501 to 408 ms (5 of 5 faster), `short_results` 814 to
+796 (5 of 5), `gsub_replace` 340 to 335, `patterns` 610 to 611
+(invocation 404c788c).
+
 ## Long result-buffer hits recycle their buffer, 2026-11-25
 
 A `gsub`, `string.format` or `table.concat` result longer than 22 bytes
@@ -457,9 +475,10 @@ ce82ae6, three rounds, on bygg (ms, `wall`):
 `native_bytes_per_level`: dev `gsub_pattern_*` rows 64 bytes smaller (10048
 to 9984, 10016 to 9952), every other dev row and every gsub release row
 unchanged. Release `move_read` read 1248 against 1104 at ce82ae6 with no
-change to its path (`table.move`, `move_element`); marking `move_element`
-out of line did not move it, so it is the release build's partitioning, not
-this change's frames.
+change to its source path (`table.move`, `move_element`); marking
+`move_element` out of line did not move it. The cause was not located (no
+disassembly of the path was taken), so it is recorded as a row that moved
+with unrelated code, not attributed.
 
 ## Native kernels charge the live balance directly, 2026-11-30
 
@@ -1631,6 +1650,14 @@ forced inline only without debug assertions. Measured on bygg against
 every release and release-snapshot row unchanged. The growth was the
 per-arm expansion, as presumed when it was filed.
 
+The typed gmatch iterator's dev growth on re-entry through `begin_call`
+and `instr_tfor_call` (96 to 256 bytes a level when it landed, 16 to 32
+of it recovered by `classify_callee`) is left as it is: outlining
+`State::gmatch_step_of` or adding a second `invoke_rust_fn` site made
+release worse, and at `MAX_NATIVE_CALL_DEPTH` the remainder is at most
+about 38 KiB of dev recurring stack against about 1.7 MiB used under the
+4 MiB dev envelope.
+
 ### 2026-11-30: one live cost balance
 
 The dispatch loop's pending cost batch (an escaped `&mut u64` of
@@ -1651,14 +1678,6 @@ bytes per level: every dev row about 240 smaller (`callable_rust` 10800 to
 10560); release rows 32 to 80 larger (most 48, `tfor_lua` 64, the gsub
 pattern rows 80); release-snapshot rows within 16 either way except the gsub
 pattern rows, 96 larger.
-
-The typed gmatch iterator's dev growth on re-entry through `begin_call`
-and `instr_tfor_call` (96 to 256 bytes a level when it landed, 16 to 32
-of it recovered by `classify_callee`) is left as it is: outlining
-`State::gmatch_step_of` or adding a second `invoke_rust_fn` site made
-release worse, and at `MAX_NATIVE_CALL_DEPTH` the remainder is at most
-about 38 KiB of dev recurring stack against about 1.7 MiB used under the
-4 MiB dev envelope.
 
 ### 2026-11-18: unsized `State`
 

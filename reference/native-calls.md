@@ -240,6 +240,15 @@ checked against. Re-measure and replace the table (commit, host, `rustc -V`
 together) when a change moves a frame on these paths; the measurement history
 that led here is in [performance.md](performance.md).
 
+A row can move with code off its source path (a release row has grown 144
+bytes on a change confined to the string library), so a before/after delta
+in one row does not by itself say the change grew a frame on that path.
+Attributing one means disassembling the recurring path, shared callers
+included: `scripts/frame_sizes.py` (`--calls` for call targets, `--body` to diff
+two builds) reads static frame sizes on x86-64, but its prologue scan misses
+dynamic frames and looped stack probes, and a frame-size diff locates a
+change without explaining the compiler's choice.
+
 Cells are bytes per scenario cycle. `index_rust` and `newindex_rust` take two
 native levels per cycle; the others take one. The two `chain_` rows measure a
 single metamethod table step and cost no native stack. Transient

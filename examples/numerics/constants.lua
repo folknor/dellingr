@@ -1,10 +1,14 @@
 -- Historical probe: literal-only arithmetic in a hot loop. It tracked
 -- parse-time constant folding (commit 2685dd6) until the cost model's
 -- one-schedule rule (the same work costs the same however it is spelled)
--- removed folding: `60 * 1000` and `-5` now run, and are charged, on every
--- iteration, as their spellings over locals are. It measures the dispatch
--- of literal operand loads and arithmetic. Compare against
--- numerics/arithmetic.lua, where every operand involves a loop variable.
+-- removed folding: `60 * 1000` and `-5` are charged on every iteration, as
+-- their spellings over locals are. The loop is a typed region whose pass
+-- runs as a value program (`FastPass` in vm/numeric_loop.rs): literal-only
+-- values are computed once per region entry, on its first fully debited
+-- pass, and every later pass charges each operation and runs only the
+-- accumulations. It measures that value program, not canonical dispatch of
+-- literal operand loads. Compare against numerics/arithmetic.lua, where
+-- every operand involves a loop variable.
 
 function _bench()
     local sum = 0

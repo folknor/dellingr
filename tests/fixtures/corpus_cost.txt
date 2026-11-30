@@ -66,7 +66,7 @@ examples/negative_zero.lua|065acf801523f2bf1867eae2281ab404|14
 examples/numerics/arithmetic.lua|6377d75406074f15184e1f03a00f15b8|8767950
 examples/numerics/closed_mode.lua|8bf1296555e8bd35c29bc555cdf80db9|7012008
 examples/numerics/closed_tally.lua|95d98c801d1b4bca32146aac4db09b18|7012008
-examples/numerics/constants.lua|8b46bfc540888d49f350e242ede5cc77|8412704
+examples/numerics/constants.lua|8738262ed8e8c77be78d34310a272131|8412704
 examples/numerics/cos.lua|061e0ee13eb8db17b9da6ca0a41a0d65|4816304
 examples/numerics/cull.lua|7f6872ee5a301537ec57436c30278e9b|853116
 examples/numerics/math.lua|ae2f33864c810825e2b6ec753ece6b21|1806304

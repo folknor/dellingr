@@ -1171,12 +1171,18 @@ impl Generator<'_> {
         self.error_line = line;
         let left = self.operand_before(left, right.may_execute)?;
         let rhs = self.expr(right)?;
+        // The right operand as an instruction can take it: a pool literal or
+        // a register, so every pairing below is total.
+        enum Rhs {
+            Num(u16),
+            Reg(u16),
+        }
         let rhs = match self.discharge(rhs) {
-            Val::Num(idx) => Val::Num(idx),
-            other => Val::Reg(self.any_reg(other)?),
+            Val::Num(idx) => Rhs::Num(idx),
+            other => Rhs::Reg(self.any_reg(other)?),
         };
         let (operands, b, c, left) = match (left, rhs) {
-            (Val::Num(lhs), Val::Num(rhs_idx)) => {
+            (Val::Num(lhs), Rhs::Num(rhs_idx)) => {
                 // Two literal operands: the parser never folds, so the
                 // operation runs, and is charged, at runtime. A
                 // constant-constant opcode (or `-k`) was weighed and not
@@ -1196,16 +1202,13 @@ impl Generator<'_> {
                 let reg = self.next_reg(Val::Num(lhs))?;
                 (ArithOperands::RegConst, reg, rhs_idx, Val::Reg(reg))
             }
-            (Val::Num(lhs), Val::Reg(reg)) => (ArithOperands::ConstReg, lhs, reg, Val::Num(lhs)),
-            (left, Val::Num(rhs_idx)) => {
+            (Val::Num(lhs), Rhs::Reg(reg)) => (ArithOperands::ConstReg, lhs, reg, Val::Num(lhs)),
+            (left, Rhs::Num(rhs_idx)) => {
                 let (reg, left) = self.operand_reg(left)?;
                 (ArithOperands::RegConst, reg, rhs_idx, left)
             }
-            (left, rhs) => {
+            (left, Rhs::Reg(rhs_reg)) => {
                 let (lhs_reg, left) = self.operand_reg(left)?;
-                let Val::Reg(rhs_reg) = rhs else {
-                    return Err(Self::internal(ParserFault::FoldedLiteralOutOfRange));
-                };
                 (ArithOperands::RegReg, lhs_reg, rhs_reg, left)
             }
         };

@@ -12,7 +12,7 @@ use crate::patterns::{
     SharedPattern,
 };
 use crate::saturate::saturating_cast;
-use crate::vm::{GmatchIter, LentPattern, StringArg};
+use crate::vm::{GmatchIter, StringArg};
 use crate::{LuaType, Result, State};
 
 // Library charges are registered in `crate::cost_model`: the code here
@@ -815,9 +815,8 @@ fn gsub_with_string(
             },
         )?
     } else {
-        let lent = lend_pattern(state, pattern)?;
         state.with_lent_pattern(
-            &lent,
+            pattern,
             [s, &repl],
             Charge::MatchStep,
             |[subject, repl], program, fuel, step, interrupt| {
@@ -1568,10 +1567,6 @@ fn gsub_plain_pattern(
     finish_gsub(state, s, result, pos, count)
 }
 
-/// Push `gsub`'s two results: the output (`result` plus the subject from
-/// `copied` on), and the replacement count. With no replacement the output
-/// is the subject itself, returned as the value it already is (a number's
-/// rendering interned), so the call copies, interns and collects nothing.
 /// Admit the join a `gsub` piece just built pays, if any (`GsubPieces`).
 fn charge_gsub_piece(state: &mut State, pieces: &mut GsubPieces) -> Result<()> {
     if pieces.joined() {
@@ -1580,6 +1575,11 @@ fn charge_gsub_piece(state: &mut State, pieces: &mut GsubPieces) -> Result<()> {
     Ok(())
 }
 
+/// Push `gsub`'s two results: the output (`result` plus the subject from
+/// `copied` on), and the replacement count. With no replacement the output
+/// is the subject itself: a string subject is returned as the value it
+/// already is, so the call copies, interns and collects nothing; a number
+/// subject's rendering is interned as any pushed string is.
 fn finish_gsub(
     state: &mut State,
     s: &StringArg,
@@ -1710,30 +1710,18 @@ fn pattern_program(state: &mut State, pattern: &StringArg) -> Result<SharedPatte
     }
 }
 
-/// The program for argument 2 of `find`, `match` or a string-replacement
-/// `gsub`, from the same sources as `pattern_program`, lent for one scan
-/// that runs no Lua (`State::with_lent_pattern`).
-fn lend_pattern(state: &mut State, pattern: &StringArg) -> Result<LentPattern> {
-    match pattern {
-        StringArg::Slot(idx) => state.lend_cached_pattern(*idx),
-        StringArg::Rendered(text) => Ok(LentPattern::Owned(SharedPattern::compile(
-            text.as_bytes(),
-            AnchorMode::Honour,
-        ))),
-    }
-}
-
-/// One search of `subject` from `init` with a lent program: the accepted
-/// match, copied out of the scan so its captures outlive the borrow.
+/// One search of `subject` from `init` with the program of `pattern` lent
+/// from the same sources as `pattern_program` (`State::with_lent_pattern`):
+/// the accepted match, copied out of the scan so its captures outlive the
+/// borrow.
 fn search_once(
     state: &mut State,
     pattern: &StringArg,
     subject: &StringArg,
     init: usize,
 ) -> Result<std::result::Result<Option<Matched>, MatchError>> {
-    let lent = lend_pattern(state, pattern)?;
     state.with_lent_pattern(
-        &lent,
+        pattern,
         [subject],
         Charge::MatchStep,
         |[subject], program, fuel, step, interrupt| {

@@ -487,7 +487,7 @@ xxhash = "7f6872ee5a301537ec57436c30278e9b"
 
 [data.workloads.hotpath.constants]
 file = "examples/numerics/constants.lua"
-xxhash = "8b46bfc540888d49f350e242ede5cc77"
+xxhash = "8738262ed8e8c77be78d34310a272131"
 
 [data.workloads.hotpath.math]
 file = "examples/numerics/math.lua"

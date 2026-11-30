@@ -99,12 +99,13 @@ const STDLIB_NON_BUILTIN_GLOBALS: usize = crate::lua_std::STDLIB_NON_BUILTIN_GLO
 const STDLIB_HEAP_TABLES: usize = crate::lua_std::STDLIB_HEAP_TABLES;
 const STDLIB_INTERNED_TABLE_KEYS: usize = crate::lua_std::STDLIB_INTERNED_TABLE_KEYS;
 
-/// Where a lent compiled program sits (`State::lend_cached_pattern`): a
-/// pattern-cache entry, borrowed by index inside the one split borrow of the
-/// scan that uses it (nothing touches the FIFO in between), or an owned
-/// handle for a program outside the FIFO (held by another owner, a bypass,
-/// or a rendered number compiled fresh).
-pub(crate) enum LentPattern {
+/// Where a lent compiled program sits (`State::lend_pattern`): a
+/// pattern-cache entry's index, or an owned handle for a program outside
+/// the FIFO (held by another owner, a bypass, or a rendered number compiled
+/// fresh). The index is valid only until the FIFO next changes, so it never
+/// leaves the `State` method that looked it up (`State::with_lent_pattern`,
+/// `State::cached_pattern`).
+enum LentPattern {
     Cached(usize),
     Owned(SharedPattern),
 }
@@ -969,9 +970,9 @@ impl State {
 
     /// The program for the string pattern at 1-based stack index `idx`,
     /// from cache, with a leading `^` anchoring the match, lent for one scan
-    /// that never runs Lua (`State::with_lent_pattern`): the lookup takes no
-    /// reference on a cache hit.
-    pub(crate) fn lend_cached_pattern(&mut self, idx: isize) -> Result<LentPattern> {
+    /// that never runs Lua (`State::with_lent_pattern`, its only caller): the
+    /// lookup takes no reference on a cache hit.
+    fn lend_cached_pattern(&mut self, idx: isize) -> Result<LentPattern> {
         let idx = self.expect_string_at(idx)?;
         let ptr = self.stack[idx]
             .as_string_ptr()

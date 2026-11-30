@@ -1615,13 +1615,21 @@ fn gmatch_string_checks_preserve_relative_indexes_in_nested_frames() {
     state
         .push_new_rust_fn(|state| {
             state.push_new_rust_fn(|state| {
+                // The pattern is validated before the other arguments: slot
+                // 2 is no string either, and slot 1's error wins.
+                state.push_nil()?;
                 assert_argument(
                     &state
-                        .lend_cached_pattern(1)
-                        .err()
-                        .expect("non-string pattern fails"),
+                        .with_lent_pattern(
+                            &crate::vm::StringArg::Slot(1),
+                            [&crate::vm::StringArg::Slot(2)],
+                            crate::cost_model::Charge::MatchStep,
+                            |_, _, _, _, _| (),
+                        )
+                        .expect_err("non-string pattern fails"),
                     1,
                 );
+                state.pop(1)?;
                 assert_argument(&state.to_bytes(1).unwrap_err(), 1);
                 assert_argument(&state.to_bytes(-1).unwrap_err(), -1);
                 assert_argument(&state.push_bytes_from_stack_range(1, 0..0).unwrap_err(), 1);

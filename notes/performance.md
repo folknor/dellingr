@@ -255,39 +255,15 @@ What the local changes left open:
   template must not extend its life. Build if formatting throughput
   warrants it (`format_literals`).
 
-## PERF-014 - Lateral findings of this hunt
-
-- `ParserFault::FoldedLiteralOutOfRange` in `Generator::arith` is named for
-  folding, which no longer exists; that arm is a "rhs was not a register"
-  invariant (Opus literal).
-- `examples/numerics/constants.lua` calls itself a probe of "dispatch of
-  literal operand loads and arithmetic", but its whole loop is a typed region,
-  so it measures the region's inner `eval` loop; a `while` twin would measure
-  what the header says (Opus literal).
-- The seconds-scale `constants` wrapper calls `kernel()` per outer
-  iteration, and numeric leaf recognition declines bodies containing a
-  numeric `for`, so each call takes a full activation before the typed inner
-  loop; a whole-function numeric plan could remove that handoff (codex
-  literal).
-- Long `gsub`/`format` results are adopted as string storage, so the next
-  `take_result_buffer` is empty and long subjects reallocate every call
-  (Opus strings).
-- Release `native_bytes_per_level` `move_read` moved 1104 to 1248 with a
-  change confined to the string library and matcher (its path untouched;
-  `#[inline(never)]` on `move_element` did not move it): at least one row
-  flips with unrelated code, so a before/after bytes comparison cannot tell
-  a real frame change from partitioning without disassembly
-  (`scripts/frame_sizes.py`) (found by the scanner rewrite).
-- The compiled-pattern cache's `with_lent_pattern` borrows a hit by
-  `IndexMap` index; a later change that touches the FIFO between
-  `lend_cached_pattern` and that borrow would read the wrong program, and no
-  type ties the index to the borrow (found by the scanner rewrite).
-
-- A doc paragraph sits on the wrong item near `finish_gsub` in
-  `src/lua_std/string.rs`, and a paragraph in `reference/performance.md` sits
-  in the wrong section (found by the native-kernel charging scout).
-
 ## PERF-015 - Residue of the one-live-balance meter
+
+- The local-changes batch 605e10a (one-pass `CONCAT` pricing, commit-first
+  leaves, one closure read in `call_from_lua`, the leaf mirror seed,
+  `NumberText` arguments, budget-bounded plain search, decoded-size pattern
+  cache) landed without a matched A/B or a before/after
+  `native_bytes_per_level` comparison, though `call_from_lua` is live across
+  native re-entry; owed on `closure`, `constants`, `library_leaves` and
+  `short_results`, with `--meter finite` as well.
 
 Left by the commit that replaced the pending batch with `Fuel`
 (53eb604):

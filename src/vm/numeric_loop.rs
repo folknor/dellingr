@@ -1766,7 +1766,19 @@ impl Layout {
                             pc,
                         )?
                     }
-                    // A nested numeric loop.
+                    // A nested numeric loop. A leaf (`Mode::Leaf`) declines
+                    // one, so a short function wrapping a numeric `for` takes
+                    // a full activation per call before its loop runs as a
+                    // region. Admitting the loop here is not enough: a leaf
+                    // runner's debit and execution are bounded on its
+                    // current paths, and a back edge would break both. The
+                    // shape, if a workload ever spends real time on that
+                    // handoff, is to compose call admission with the
+                    // existing region runner and keep a canonical
+                    // continuation at the loop's pc, where it polls and
+                    // publishes registers. `bench/constants.lua` takes the
+                    // handoff once per thousand passes of five statements,
+                    // too rare to justify it.
                     Instr::OP_FOR_PREP if fields && end.is_some() => self.prep(code, pc, end)?,
                     // `SELF r s k` on a register the body never writes.
                     Instr::OP_SELF if fields => {

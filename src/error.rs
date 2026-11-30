@@ -140,8 +140,6 @@ pub(crate) enum ParserFault {
     ReturnCountOutOfRange,
     AssignmentPlaceRegistersMissing,
     EmptyComparisonChain,
-    /// A folded operand names a number literal that is not in the pool.
-    FoldedLiteralOutOfRange,
     /// A resolved local has no declaration in its function.
     LocalWithoutDeclaration,
     /// An assignment target's occurrence reference names no recorded global.
@@ -243,7 +241,6 @@ impl ParserFault {
             Self::ReturnCountOutOfRange => "return count exceeds the parsed expression limit",
             Self::AssignmentPlaceRegistersMissing => "assignment place operands have no registers",
             Self::EmptyComparisonChain => "comparison chain requires an operator",
-            Self::FoldedLiteralOutOfRange => "folded operand names a literal outside the pool",
             Self::LocalWithoutDeclaration => "resolved local has no declaration",
             Self::GlobalOccurrenceMissing => "assignment target names no recorded global",
             Self::TokenTextNotUtf8 => "lexer produced a non-UTF-8 identifier token",

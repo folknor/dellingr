@@ -182,8 +182,9 @@ impl State {
 
     /// The spare result buffer for a growing producer (`gsub`,
     /// `string.format`, `table.concat`), empty, or a new one when it is
-    /// out (a nested producer, or one whose last result was a new long
-    /// string, which took the buffer as its storage). The
+    /// out (a nested producer, or one whose last result was a new string
+    /// in a buffer too large to keep, which took the buffer as its
+    /// storage). The
     /// producer appends to it as a plain `Vec`, with no storage test per
     /// append, and hands it to `push_result_buffer`. An error drops it.
     pub(crate) fn take_result_buffer(&mut self) -> Vec<u8> {
@@ -198,8 +199,16 @@ impl State {
     /// pushes share the refusal order, the collection point and the root
     /// set, so nothing replay-visible depends on which one ran, and the
     /// buffer is bytes outside the heap accounting either way.
+    ///
+    /// A long result whose buffer the spare would keep (spare out, capacity
+    /// at most `RESULT_BUFFER_CAPACITY`) is interned by slice too, so a miss
+    /// copies it into exact storage and the buffer stays warm for the next
+    /// producer; adopting it would leave the spare empty and the next
+    /// producer growing a fresh one.
     pub(crate) fn push_result_buffer(&mut self, buffer: Vec<u8>) -> Result<()> {
-        if buffer.len() <= super::object::INLINE_STRING_BYTES {
+        if buffer.len() <= super::object::INLINE_STRING_BYTES
+            || (self.result_buffer.capacity() == 0 && buffer.capacity() <= RESULT_BUFFER_CAPACITY)
+        {
             self.push_bytes(&buffer)?;
             self.return_result_buffer(buffer);
         } else if let Some(unused) = self.push_owned_bytes_returning(buffer)? {
@@ -676,18 +685,29 @@ mod tests {
         buffer
     }
 
-    /// A long result's buffer becomes the string on a miss and returns to
-    /// the spare on a hit, within the capacity cap; a nested producer's
-    /// buffer already in place wins.
+    /// A long result's buffer returns to the spare on a miss (the string is
+    /// copied out) and on a hit, within the capacity cap; an oversized
+    /// buffer becomes the string on a miss; a nested producer's buffer
+    /// already in place wins.
     #[test]
-    fn long_hit_returns_its_buffer_to_the_spare() {
+    fn long_results_return_their_buffer_to_the_spare() {
         let mut state = State::new();
         let first = long_result(&mut state, 64);
+        let first_capacity = first.capacity();
         state.push_result_buffer(first).expect("push");
         assert_eq!(
             state.result_buffer.capacity(),
+            first_capacity,
+            "a miss copies out and keeps the buffer"
+        );
+
+        let mut oversized = long_result(&mut state, RESULT_BUFFER_CAPACITY + 1);
+        oversized.push(b'o');
+        state.push_result_buffer(oversized).expect("push");
+        assert_eq!(
+            state.result_buffer.capacity(),
             0,
-            "a miss adopts the buffer"
+            "an oversized miss adopts the buffer"
         );
 
         let again = long_result(&mut state, 64);
