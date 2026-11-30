@@ -196,14 +196,27 @@ impl Frame {
     /// no call, callback, metamethod handler or error path has anything to
     /// publish or settle.
     ///
-    /// Region accounting (pricing straight-line runs once at entry) was
-    /// weighed against this per-charge rule and not built: outside the typed
-    /// loop regions, which already fold an iteration's summed weights into
-    /// one debit, the dispatched hot runs of `arithmetic`'s `fib` hold one
-    /// charge each between calls, so there is nothing to fold. The template
-    /// runner's pinned writes are the one straight-line multi-charge run
-    /// found; [`Frame::template_init_run`] says why it keeps this rule per
-    /// write.
+    /// Block accounting (a leader debiting a straight-line run's summed
+    /// weight once when it fits, per-op charges otherwise) was weighed
+    /// against this per-charge rule and refused. Counted over the hotpath
+    /// examples at dc42991, the charges a leader could absorb (a charged op
+    /// following another in a run with no transfer, call, compare or
+    /// handler-capable access) are none in `arithmetic`, `local`, `ipairs`,
+    /// `pairs` and the method workloads, about a tenth of dispatched ops in
+    /// `closed_mode` and `closure` (its `ADD; CLOSE; FOR_LOOP`), and about
+    /// half only in constructor-heavy workloads (`list_literals`,
+    /// `record_tables`, `short_tables`). Each absorbed charge saves a weight
+    /// load, fuel load, compare, branch, subtract and store, a few of the
+    /// loop's roughly 55 instructions per op, while every shape that elides
+    /// it costs more: a bytecode leader opcode with uncharged twins is a
+    /// charge bundle (refused at `Generator::arith`), and a paid-through
+    /// cursor in this loop is one more value live across every arm and
+    /// native re-entry (the register batch below spilled `State` field
+    /// addresses) plus a suffix settlement on every error exit, since an
+    /// arithmetic op or an `INIT_INDEX` can fail mid-block. The constructor
+    /// share is reachable by extending [`Frame::template_init_run`] past
+    /// charged values, where the win is dispatch elision and a fold is a
+    /// local option, not a dispatch-wide rule.
     ///
     /// The balance lives in `State` memory behind the `&mut State` the loop
     /// already holds. An earlier design kept a separate pending batch as an
@@ -331,8 +344,12 @@ impl Frame {
     /// Admitting the whole run once instead of per write was weighed and
     /// refused: it skips one compare and one predicted branch per write, and
     /// knowing the write count costs a second decode pass over the run or
-    /// constructor metadata in the bytecode. Reopen only if generated code
-    /// shows the per-write accounting limiting template throughput.
+    /// constructor metadata in the bytecode. That understates it if the
+    /// write count is resolved per site ahead of time: one strict fit check
+    /// then replaces a fuel load, compare, branch, subtract and store per
+    /// write and the loop-carried dependency through the balance. Reopen with
+    /// a per-site constructor plan, measuring whether the table writes
+    /// already hide that dependency.
     #[inline(never)]
     pub(super) fn template_init_run(
         frame: &Frame,
