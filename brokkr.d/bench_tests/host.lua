@@ -20,15 +20,15 @@ local function expect_failure(stdout, stderr, reason, meter)
 end
 
 local verdict = "host/state_new: 42: true"
-local kvs = "measured_us=125\ncount=42\n"
+local kvs = "measured_us=125\ncount=42\nscenario=state_new\n"
 
 test("host records the harness report and returns the scenario verdict", function()
     local r = scenario("setup output\n" .. verdict .. "\n",
-        "harness diagnostic\n" .. kvs .. "kind=state_new\n")
+        "harness diagnostic\n" .. kvs)
     if r.outcome ~= "completed" then error(r.reason or r.outcome) end
     if r.verdict ~= verdict then error("wrong scenario verdict") end
     if r.record.measured_us ~= 125 or r.record.count ~= 42
-        or r.record.kind ~= "state_new" then
+        or r.record.scenario ~= "state_new" then
         error("wrong scenario record")
     end
     if r.calls[1].argv[1] ~= project_root .. "/bench/host/state_new.lua"

@@ -115,11 +115,6 @@ stored history).
 
 ## Known laterals and cosmetics
 
-- `percent_scan_matches_a_bytewise_scan` (`src/lua_std/string_format.rs`)
-  now only tests `memchr::memchr` against a bytewise scan: the word scan it
-  guarded is gone, and its comment still speaks of "an inexact zero-byte
-  test" and "two words". Delete it or reword it (2026-12-01).
-
 From the `_G`-as-real-table change (2026-10-23):
 
 - Strict-mode globals (`setmetatable(_G, {__index = ..., __newindex = ...})`)
@@ -155,12 +150,6 @@ Cosmetic:
   `setup_object_count`/`final_object_count`. No key reports arena slot
   capacity, which a memory signal for the arena entries would need.
   (2026-12-01)
-- The bench-driver contract tests feed the fake harness KVs it never
-  writes: `brokkr.d/bench_tests/host.lua` asserts on `kind=state_new` (the
-  harness writes `scenario=<kind>`) and `workload.lua` on `clock=wall`.
-  They test that the driver records any KV, which holds, but read as if
-  they checked the real report shape. Use the harness's own key names
-  (2026-12-01).
 
 ## Performance
 

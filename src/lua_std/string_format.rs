@@ -1066,37 +1066,6 @@ mod tests {
     use crate::number_text::Sink;
     use crate::numeral::parse_lua_numeral;
 
-    #[test]
-    fn percent_scan_matches_a_bytewise_scan() {
-        // Every length across two words plus a tail, with `%` at each
-        // position, alone and after a byte just above and below it, and next
-        // to high bytes that an inexact zero-byte test misreads.
-        let fillers = [b'a', b'$', b'&', 0x00, 0x80, 0xa5, 0xff];
-        for len in 0..=20 {
-            for filler in fillers {
-                let mut bytes = vec![filler; len];
-                if bytes.iter().position(|byte| *byte == b'%') != memchr::memchr(b'%', &bytes) {
-                    panic!("no-match scan differs for len {len}, filler {filler:#x}");
-                }
-                for at in 0..len {
-                    bytes[at] = b'%';
-                    for later in at + 1..len {
-                        bytes[later] = b'%';
-                        let expected = bytes.iter().position(|byte| *byte == b'%');
-                        if expected != memchr::memchr(b'%', &bytes) {
-                            panic!("scan differs for len {len}, filler {filler:#x}, at {at}");
-                        }
-                        bytes[later] = filler;
-                    }
-                    if Some(at) != memchr::memchr(b'%', &bytes) {
-                        panic!("scan misses len {len}, filler {filler:#x}, at {at}");
-                    }
-                    bytes[at] = filler;
-                }
-            }
-        }
-    }
-
     fn rounded_hex_bits(number: f64, precision: u8) -> u64 {
         let bits = number.to_bits();
         let sign = bits & (1 << 63);

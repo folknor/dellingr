@@ -21,16 +21,17 @@ end
 
 local verdict = "bench/sort: true"
 local kvs = "warm_avg_cost=123\n"
+local target = project_root .. "/bench/sort.lua"
 
 test("wall records the harness report and returns the workload verdict", function()
     local r = workload("setup output\n" .. verdict .. "\n",
-        "harness diagnostic\n" .. kvs .. "clock=wall\n")
+        "harness diagnostic\n" .. kvs .. "target=" .. target .. "\n")
     if r.outcome ~= "completed" then error(r.reason or r.outcome) end
     if r.verdict ~= verdict then error("wrong workload verdict") end
-    if r.record.warm_avg_cost ~= 123 or r.record.clock ~= "wall" then
+    if r.record.warm_avg_cost ~= 123 or r.record.target ~= target then
         error("wrong workload record")
     end
-    if r.calls[1].argv[1] ~= project_root .. "/bench/sort.lua"
+    if r.calls[1].argv[1] ~= target
         or r.calls[1].hotpath ~= "harness" then
         error("wrong workload harness call")
     end
