@@ -36,6 +36,28 @@ test("wall records the harness report and returns the workload verdict", functio
     end
 end)
 
+test("a workload with a since floor is refused before it on a preflight", function()
+    local r = run {
+        bench = "wall",
+        params = { "--workload", "host_records" },
+        since = { ["221a609"] = false },
+    }
+    if r.stage ~= "preflight" or r.outcome ~= "refused"
+        or not string.find(r.reason or "", "needs a harness from 221a609", 1, true) then
+        error(r.reason or r.outcome)
+    end
+end)
+
+test("a workload with a since floor runs from it on", function()
+    local r = run {
+        bench = "wall",
+        params = { "--workload", "host_records" },
+        since = { ["221a609"] = true },
+        calls = { { stdout = "bench/host_records: true\n", stderr = kvs } },
+    }
+    if r.outcome ~= "completed" then error(r.reason or r.outcome) end
+end)
+
 test("wall refuses a report without warm_avg_cost", function()
     expect_failure(verdict .. "\n", "harness diagnostic\n",
         "the harness wrote no warm_avg_cost KV to stderr")

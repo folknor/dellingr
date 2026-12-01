@@ -20,6 +20,17 @@
 -- KV back. An unbound run keeps the historical pairing key, so it accepts
 -- an older binary's missing KV or `count` and refuses anything else.
 
+-- A workload whose registration carries `since = "<sha>"` needs a harness
+-- from that commit on: an older one runs the file's fallback path and
+-- reports a valid-looking result. The preflight refuses such an arm before
+-- anything builds, so it never stores a run that could pair.
+function preflight(params)
+    local floor = params.workload.since
+    if floor ~= nil and not since(floor) then
+        fail("workload needs a harness from " .. floor .. " on; this commit predates it")
+    end
+end
+
 function bench(params, keys)
     local r
     if params.meter ~= nil then

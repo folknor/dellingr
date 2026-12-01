@@ -155,6 +155,12 @@ Cosmetic:
   `setup_object_count`/`final_object_count`. No key reports arena slot
   capacity, which a memory signal for the arena entries would need.
   (2026-12-01)
+- The bench-driver contract tests feed the fake harness KVs it never
+  writes: `brokkr.d/bench_tests/host.lua` asserts on `kind=state_new` (the
+  harness writes `scenario=<kind>`) and `workload.lua` on `clock=wall`.
+  They test that the driver records any KV, which holds, but read as if
+  they checked the real report shape. Use the harness's own key names
+  (2026-12-01).
 
 ## Performance
 

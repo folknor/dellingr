@@ -80,7 +80,7 @@ Benchmarks are script benches in `brokkr.d/bench.toml` (included from `brokkr.to
 brokkr bench wall --workload <W>                     # best of 3, stored
 brokkr bench --hotpath kernel --workload <W>         # function-level timing
 brokkr bench --hotpath alloc --workload <W>          # allocation tracking
-brokkr bench --commit <ref> wall --workload <W>      # old VM, current workload file
+brokkr bench --commit <ref> wall --workload <W>      # old VM, current workload file (floors: bench.toml header)
 brokkr bench --iterations 5 wall --workload a,b      # one stored run per workload
 brokkr bench host --scenario <S>                     # Rust-driven scenario, seconds scale
 brokkr bench --hotpath host_kernel --scenario <S>    # the same scenario, ms scale

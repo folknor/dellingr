@@ -50,6 +50,20 @@
 # `State::new()`). `--meter finite` runs the budgeted meter the game runs;
 # `--meter count,finite` with `--versus meter` interleaves the two. A bound
 # meter fails on a binary that predates `--meter` instead of mis-measuring.
+#
+# `--commit` floors. brokkr builds every arm with the target and features
+# named here, so the harness-backed tables (every one but `versus`, which
+# builds the CLI) build no commit before b585548, where the harness became
+# this bin behind `bench-harness`. Before that it was the `hotpath` example,
+# path-taking from e8799c8, but turning the harness back into an example
+# would only swap windows: the commits from b585548 on have no such example.
+# Lifting the floor needs brokkr to pick a target and feature list per arm.
+# Within the window, what an older binary cannot measure refuses rather
+# than mis-measures: scenarios before 0cc99ec exit without the scenario KVs,
+# a bound meter before 183b8ea exits 2, and a workload whose `since` names a
+# later commit is refused by bench.lua's preflight. Markers before 2ddf06b
+# are stamped from the first emit, not process start: durations between
+# them hold, their positions against brokkr's process samples do not.
 
 [bench.wall]
 script_file = "bench.lua"
@@ -217,9 +231,6 @@ xxhash = "8c7380470ca1573bdbc1a3697410fbf9"
 file = "bench/object_fields.lua"
 xxhash = "ff951de3da9361cdfab187fe94de8d7d"
 
-# Never bench --commit a ref older than 2bcc71e: before that commit the VM
-# walks the queue's whole push history on every pairs start, and this file
-# runs for hours. Use the hotpath scale across it.
 [data.workloads.bench.queue]
 file = "bench/queue.lua"
 xxhash = "b02dfb55c808e62f08a1311046988351"
@@ -372,9 +383,13 @@ xxhash = "82f0aa5ae49f9c10f7d8eeb7756a4c95"
 file = "bench/handler_plain.lua"
 xxhash = "5d3f336106673b2d1e9790acc9dfefd1"
 
+# `since`: the first commit whose harness installs `_host_decode`. Before
+# it the file runs its Lua fallback and reports a valid-looking wall, so
+# bench.lua's preflight refuses an older arm instead of letting it pair.
 [data.workloads.bench.host_records]
 file = "bench/host_records.lua"
 xxhash = "7a1d35f5ba905be00f80aaca3e1bad90"
+since = "221a609"
 
 [data.workloads.bench.method_step]
 file = "bench/method_step.lua"
@@ -672,6 +687,7 @@ xxhash = "2f066e17b0ad05d27cfd931e03233d2b"
 [data.workloads.hotpath.host_records]
 file = "examples/calls/host_records.lua"
 xxhash = "6d707a7823d6642d3cc7b270ceec4322"
+since = "221a609"
 
 [data.workloads.hotpath.method_step]
 file = "examples/calls/method_step.lua"
