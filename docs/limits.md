@@ -210,7 +210,12 @@ host callback can grow backing repeatedly before it returns.
 Beyond the limits above, these per-State structures have no per-State
 configurable quota, and no charge tracks their size. Their slot and map storage
 keeps its high-water capacity; what a collection frees is the payloads and
-entries it removes.
+entries it removes. One exception: the slots holding Lua closures and
+`string.gmatch` iterators give back storage past the highest survivor at a
+collection, once that vacant tail is at least 4096 slots and half of the
+slots held, so a dead peak of either does not keep its storage unless a
+survivor sits high in it. Table and string slots keep their high-water
+capacity.
 
 - Reclaimed only by a collection, so with automatic collection disabled they
   grow until an explicit `gc_collect`:

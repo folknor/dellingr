@@ -1226,7 +1226,8 @@ impl State {
     // Memory tracking
     // ========================================================================
 
-    /// Returns the number of GC-managed objects (tables and closures).
+    /// Returns the number of GC-managed objects (tables, closures and
+    /// `string.gmatch` iterators).
     pub fn object_count(&self) -> usize {
         self.heap.object_count()
     }

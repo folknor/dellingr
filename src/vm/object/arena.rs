@@ -165,15 +165,9 @@ impl Occupancy {
     /// The outer loop runs to the summary's historical length even when the
     /// pool is empty. An empty-pool early-out was considered and left out:
     /// a million-slot peak costs 245 word loads per collection, and the
-    /// early-out would not help a pool with one survivor. Releasing an
-    /// emptied object arena's storage was also left out for want of a
-    /// workload that peaks and then stays low. If one appears, the closure
-    /// and gmatch arenas can restart once a sweep leaves them empty: runtime
-    /// caches hold only table handles, and `format_pointer_ids` is pruned
-    /// every collection. The reset needs a byte threshold so routine
-    /// iterator churn does not reallocate. The table arena never empties
-    /// (the global table lives in it), so reclaiming its storage would need
-    /// releasable slot pages that keep their indices' generations.
+    /// early-out would not help a pool with one survivor. Storage past the
+    /// highest survivor is given back by [`Arena::trim_vacant_tail`] where
+    /// the pool's kind allows it, which shortens this loop too.
     pub(crate) fn sweep(&mut self, mut free: impl FnMut(usize)) {
         for summary_idx in 0..self.summary.len() {
             let mut summary_bits = self.summary[summary_idx];
@@ -197,7 +191,42 @@ impl Occupancy {
             }
         }
     }
+
+    /// One past the highest occupied index, 0 when nothing is occupied.
+    /// Reads summary words from the top down, at most one per 4096 slots.
+    fn occupied_end(&self) -> usize {
+        for summary_idx in (0..self.summary.len()).rev() {
+            // bounded: one pass over the summary, as a sweep reads it.
+            let summary_bits = self.summary[summary_idx];
+            if summary_bits != 0 {
+                let word = summary_idx * 64 + 63 - summary_bits.leading_zeros() as usize;
+                let bits = self.occupied[word];
+                return word * 64 + 64 - bits.leading_zeros() as usize;
+            }
+        }
+        0
+    }
+
+    /// Drop the bitmap words at and past `words`, all of them empty and
+    /// unmarked (the caller has just swept), and give back their storage.
+    fn truncate(&mut self, words: usize) {
+        debug_assert!(
+            self.occupied
+                .get(words..)
+                .is_none_or(|w| w.iter().all(|&b| b == 0))
+        );
+        self.occupied.truncate(words);
+        self.occupied.shrink_to_fit();
+        self.reachable.truncate(words);
+        self.reachable.shrink_to_fit();
+        self.summary.truncate(words.div_ceil(64));
+        self.summary.shrink_to_fit();
+    }
 }
+
+/// The smallest vacant tail [`Arena::trim_vacant_tail`] gives back. Together
+/// with its half-the-slots rule it keeps routine churn from reallocating.
+const TRIM_MIN_TAIL: usize = 4096;
 
 /// Ascending iterator over the occupied indices of an [`Occupancy`]. Only
 /// debug checks and tests enumerate a pool; the collector sweeps instead.
@@ -391,6 +420,39 @@ impl<K: ArenaKey, V> Arena<K, V> {
             dead(key, &value);
         });
     }
+
+    /// Give back the vacant slots past the highest survivor, when they are
+    /// at least [`TRIM_MIN_TAIL`] and at least half of the slots, so a peak
+    /// that died does not keep its storage. Call it straight after
+    /// [`Self::sweep`]. Survivors keep their keys, and the free stack keeps
+    /// its order minus the dropped indices.
+    ///
+    /// A dropped slot's generation is forgotten: the index is appended
+    /// again at version 1, so a stale key for it can resolve on its first
+    /// reuse instead of after 2^15. Only call it for a kind whose weak
+    /// handle holders are all pruned before the next insert (closures and
+    /// gmatch iterators: runtime caches hold only table handles, and `%p`
+    /// ids are pruned every collection). Returns whether it trimmed.
+    pub(crate) fn trim_vacant_tail(&mut self) -> bool {
+        let slots = self.slots.len();
+        // Slot 0 is the sentinel, so at least one slot stays.
+        let keep = self.bits.occupied_end().max(1);
+        if slots - keep < TRIM_MIN_TAIL || keep > slots / 2 {
+            return false;
+        }
+        self.slots.truncate(keep);
+        self.slots.shrink_to_fit();
+        self.free.retain(|&idx| (idx as usize) < keep);
+        self.free.shrink_to_fit();
+        self.bits.truncate(keep.div_ceil(64));
+        true
+    }
+
+    /// Slots ever appended and still held, the sentinel included.
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
 }
 
 #[cfg(test)]
@@ -524,5 +586,75 @@ mod tests {
         assert_eq!(bits.indices().count(), 0);
         bits.occupy(64);
         assert_eq!(bits.indices().collect::<Vec<_>>(), vec![64]);
+    }
+
+    /// Mark every live value except those `drop` names, then sweep.
+    fn sweep_keeping(
+        arena: &mut Arena<TestKey, u32>,
+        keys: &[TestKey],
+        drop: impl Fn(u32) -> bool,
+    ) {
+        for key in keys {
+            if let Some(&value) = arena.get(*key)
+                && !drop(value)
+            {
+                arena.mark(*key);
+            }
+        }
+        arena.sweep(|_, _| {});
+    }
+
+    #[test]
+    fn trim_gives_back_the_tail_past_the_highest_survivor() {
+        let mut arena: Arena<TestKey, u32> = Arena::new();
+        let keys: Vec<TestKey> = (0..20_000).map(|v| arena.insert(v)).collect();
+        // Survivors at slots 11 and 100; slots 1..=10 and 12..=99 vacant.
+        sweep_keeping(&mut arena, &keys, |v| v != 10 && v != 99);
+        let free_before: Vec<u32> = arena.free.clone();
+        assert!(arena.trim_vacant_tail());
+        assert_eq!(arena.slot_count(), 101);
+        assert_eq!(arena.len(), 2);
+        assert_eq!(arena.get(keys[10]), Some(&10));
+        assert_eq!(arena.get(keys[99]), Some(&99));
+        // The free stack keeps its order minus the dropped indices.
+        let expected: Vec<u32> = free_before.into_iter().filter(|&i| i < 101).collect();
+        assert_eq!(arena.free, expected);
+        // A trimmed key stops resolving, and stale keys mark nothing.
+        assert!(!arena.contains(keys[150]));
+        assert_eq!(arena.mark(keys[150]), None);
+        // Reuse drains the free stack before appending past the cut.
+        for v in 0..expected.len() as u32 {
+            arena.insert(v);
+        }
+        let appended = arena.insert(7);
+        assert_eq!(appended.0.parts(), (101, 1));
+        // The documented cost: a forgotten generation aliases on reappend.
+        assert!(arena.contains(keys[100]));
+        // Everything dies: the arena returns to the sentinel alone.
+        sweep_keeping(&mut arena, &[], |_| true);
+        assert_eq!(arena.len(), 0);
+        assert!(!arena.trim_vacant_tail(), "a small arena keeps its slots");
+    }
+
+    #[test]
+    fn trim_leaves_small_or_mostly_live_arenas_alone() {
+        let mut arena: Arena<TestKey, u32> = Arena::new();
+        let keys: Vec<TestKey> = (0..3000).map(|v| arena.insert(v)).collect();
+        sweep_keeping(&mut arena, &keys, |_| true);
+        assert!(!arena.trim_vacant_tail(), "tail below the minimum");
+        assert_eq!(arena.slot_count(), 3001);
+        let mut arena: Arena<TestKey, u32> = Arena::new();
+        let keys: Vec<TestKey> = (0..10_000).map(|v| arena.insert(v)).collect();
+        sweep_keeping(&mut arena, &keys, |v| v != 5_500);
+        assert!(!arena.trim_vacant_tail(), "survivor past the halfway cut");
+        assert_eq!(arena.slot_count(), 10_001);
+        let keys: Vec<TestKey> = (0..20_000).map(|v| arena.insert(v)).collect();
+        sweep_keeping(&mut arena, &keys, |_| true);
+        assert!(
+            arena.trim_vacant_tail(),
+            "emptied arena trims to the sentinel"
+        );
+        assert_eq!(arena.slot_count(), 1);
+        assert_eq!(arena.insert(1).0.parts(), (1, 1));
     }
 }

@@ -200,19 +200,18 @@ profile. Since the envelope split it is 4 MiB in dev and 2 MiB in release
 demand, not stack: raising it is replay-visible, so it waits for a script
 that legitimately nests calls made from Rust past 150.
 
-### Per-kind arenas keep their high-water storage (2026-11-26)
+### Arena storage pinned by a high survivor, and in the table and string arenas
 
-A State that peaks in one object arena keeps that arena's slot vectors
-after the peak dies. The closure arena can empty in a State that runs
-chunks on demand and keeps no Lua function alive between jobs. When a
-sweep leaves the closure or gmatch arena empty, that arena could be reset
-to its fresh state behind a byte threshold. That reset is sound with
-today's cleanup, as `Occupancy::sweep`'s doc records. It would change the
-high-water promise in `docs/limits.md` "State-local growth". Restarted
-generations would also let a stale handle alias at once rather than after
-2^15 reuses. Promote on a host workload with a large closure batch
-followed by a long quiet phase. The empty-arena sweep early-out was
-refused, and the reasons are at the same doc.
+The closure and gmatch arenas give back a vacant tail past their highest
+survivor (`Arena::trim_vacant_tail`), but one survivor high in a dead peak
+pins it all, and the LIFO free stack hands out the highest freed slots
+first, so closures made after a peak dies and before the next collection
+land there. Serving scattered survivors needs a dense payload vector behind
+stable slot metadata (a hop on every closure fetch) or survivor-low reuse
+order. The table and string arenas keep their high-water slots: table
+handles sit in runtime caches across collections, so their slots need
+generation history kept (releasable payload pages), and the weak string
+holders were not audited. Promote on a memory profile showing either.
 
 ### The table slot's array state: overlap only the cold window metadata
 

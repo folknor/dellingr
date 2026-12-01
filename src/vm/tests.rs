@@ -1485,6 +1485,53 @@ fn gc_drops_format_pointer_ids_for_dead_values() {
     );
 }
 
+/// A dead closure peak gives its slots back at a collection; the survivor
+/// keeps its identity and a closure reusing a dropped slot gets a fresh one.
+#[test]
+fn closure_peak_storage_is_trimmed_and_identities_hold() {
+    let mut state = State::new();
+    state.gc_disable_auto();
+    let input = compile_unnamed(
+        r#"
+        keep = function() return 1 end
+        keep_id = string.format("%p", keep)
+        local batch = {}
+        for i = 1, 20000 do
+            batch[i] = function() return i end
+        end
+        dead_id = string.format("%p", batch[20000])
+        "#,
+    )
+    .expect("peak script parses");
+    state.eval_chunk(input, 0).expect("peak script runs");
+    let peak = state.heap.closure_slot_count();
+    assert!(peak > 20_000);
+    state.gc_collect();
+    let trimmed = state.heap.closure_slot_count();
+    assert!(
+        trimmed < 64,
+        "the dead peak's slots are given back, {trimmed} held"
+    );
+    let input = compile_unnamed(
+        r#"
+        local fresh = {}
+        for i = 1, 200 do
+            fresh[i] = function() return i end
+            if string.format("%p", fresh[i]) == dead_id then
+                error("a reused slot repeated a dead identity")
+            end
+        end
+        if string.format("%p", keep) ~= keep_id then
+            error("the survivor changed identity")
+        end
+        "#,
+    )
+    .expect("reuse script parses");
+    state
+        .eval_chunk(input, 0)
+        .expect("identities hold after the trim");
+}
+
 fn internal_failure(_state: &mut State) -> crate::Result<u8> {
     Err(crate::error::Error::internal_fault(
         crate::error::InternalFault::Test,

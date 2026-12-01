@@ -402,7 +402,9 @@ impl ArenaKey for StringKey {
 // Generations wrap after 2^15 reuses of one slot, so an old key is not an
 // identity proof forever: anything holding handles weakly must drop them
 // before their slot can come round again (see `val_is_live` and
-// `CACHE_PRUNE_INTERVAL`).
+// `CACHE_PRUNE_INTERVAL`). The closure and gmatch arenas also forget the
+// generations of a vacant tail they give back (`GcHeap::collect`), so a
+// weak holder of those kinds must drop them before the next insert.
 
 /// How many collections may pass between two runs of the runtime-cache
 /// prune (`State::drop_dead_cache_entries`).
@@ -1212,7 +1214,7 @@ impl GcHeap {
         let resident = &mut self.resident;
         // Sweep phase: free unmarked objects of each arena in ascending slot
         // order. Each sweep reads one summary word per 4096 slots of the
-        // arena's historical length (an emptied arena included), visits only
+        // arena's held length (an emptied arena included), visits only
         // occupied bitmap words and touches only the payloads it frees.
         // Nothing observable follows the order of the arenas.
         self.tables.sweep(|_, table| {
@@ -1220,6 +1222,18 @@ impl GcHeap {
         });
         self.closures.sweep(|_, _| {});
         self.gmatches.sweep(|_, _| {});
+        // A dead closure or iterator peak gives its slot storage back. Its
+        // generations are forgotten, which is sound because no weak holder
+        // of these kinds outlives this collection: runtime caches name only
+        // tables, `%p` ids are pruned before the next insert, and a load's
+        // detached setup ids are merged before it. Tables keep their
+        // storage: their handles sit in runtime caches across collections,
+        // which needs each slot's generation history (`CACHE_PRUNE_INTERVAL`),
+        // and the global table pins the arena low. Strings stay too, for
+        // want of the same audit of every weak string holder. Slot capacity
+        // is outside GC pacing, so nothing replay-visible moves.
+        self.closures.trim_vacant_tail();
+        self.gmatches.trim_vacant_tail();
 
         // String collection
         self.strings.collect(resident);
@@ -1277,8 +1291,10 @@ impl GcHeap {
     /// since generations wrap; that is why weak side tables are pruned with
     /// this: `format_pointer_ids` and the pattern cache at every collection,
     /// runtime caches within [`CACHE_PRUNE_INTERVAL`] collections. Asked
-    /// later than right after a sweep it is still exact for a freed handle
-    /// whose slot has not been reused 2^15 times since. The value's tag picks
+    /// later than right after a sweep it is still exact for a freed table or
+    /// string handle whose slot has not been reused 2^15 times since; a
+    /// closure or iterator slot in a trimmed tail can alias on its first
+    /// reuse. The value's tag picks
     /// the arena, so a live object of another kind at the same slot index
     /// never answers for it.
     pub(super) fn val_is_live(&self, val: &Val) -> bool {
@@ -1332,6 +1348,12 @@ impl GcHeap {
     }
 
     /// Number of GC-managed objects (tables, closures and gmatch iterators).
+    /// Slots the closure arena holds, the sentinel included.
+    #[cfg(test)]
+    pub(super) fn closure_slot_count(&self) -> usize {
+        self.closures.slot_count()
+    }
+
     pub(super) fn object_count(&self) -> usize {
         self.tables.len() + self.closures.len() + self.gmatches.len()
     }

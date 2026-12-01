@@ -148,6 +148,9 @@ replays.
 - Newer CORE-MATH port: faster `math.cos` and `math.log`, still correctly
   rounded.
 - `memchr` is a new dependency for byte searches.
+- A collection gives back the slot storage of a dead peak of Lua closures or
+  `string.gmatch` iterators (docs/limits.md, "State-local growth"). Not
+  replay-visible: collection timing, identities and saves are unchanged.
 
 ## [0.7.1] - 2026-11-06
 
