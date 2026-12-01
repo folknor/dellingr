@@ -73,8 +73,14 @@ fn find_subslice(
 /// A needle sharing a long prefix with many candidates still recompares
 /// that prefix per candidate. A linear-time kernel (an extended Z-function
 /// yields every candidate's prefix length) could keep this bill, in
-/// candidate order, and cut that host work; it is not built, since the
-/// common case already skips to first-byte candidates.
+/// candidate order, and cut that host work; it was considered and not
+/// taken. With a positive weight every recompared byte is a billed
+/// comparison, so the host work is in proportion to the charge, and both
+/// the skip and the prefix read only what the balance admits. With a zero
+/// weight the search is unpriced by the model's choice and still polls per
+/// candidate, each candidate one pass of at most the needle. A needle table
+/// built per call would tax the common short or early-matching needle to
+/// serve a shape no workload has; build it when one does.
 fn scan_subslice(
     fuel: &mut Fuel,
     compare: u64,
@@ -104,9 +110,26 @@ fn scan_subslice(
     let mut start = 0usize;
     // safepoint: polls the interrupt flag once per candidate, below.
     while start <= last_start {
-        let Some(offset) = memchr::memchr(first, &haystack[start..=last_start]) else {
-            charge(fuel, last_start - start + 1)?;
-            return Ok(None);
+        // The skip reads only the starts the budget can bill: `admissible`
+        // misses complete (the crossing one included), so a hit at offset
+        // `admissible` still polls before its candidate charge is refused,
+        // and a miss across the whole window is refused at the same event,
+        // with the same balance, as a farther hit or a full miss would be.
+        // A nearly spent budget therefore never pays a subject-length
+        // memchr. The quotient is taken only when the span does not fit.
+        let span = last_start - start;
+        let window_end = if fuel.fits(((span as u64) + 1).saturating_mul(compare)) {
+            last_start
+        } else {
+            start + saturating_cast::<usize, u64>(fuel.admissible(compare)).min(span)
+        };
+        let Some(offset) = memchr::memchr(first, &haystack[start..=window_end]) else {
+            charge(fuel, window_end - start + 1)?;
+            // A clipped window's miss is refused above; resuming past it
+            // stays correct should the balance ever admit it.
+            debug_assert_eq!(window_end, last_start, "a clipped miss is refused");
+            start = window_end + 1;
+            continue;
         };
         charge(fuel, offset)?;
         // A safepoint per candidate: each prefix comparison is one bounded
@@ -2033,11 +2056,38 @@ mod tests {
             (b"aaaaab", b"aaab"),
             (b"ab", b"ab"),
             (b"ba", b"ab"),
+            // Long shared prefixes: late mismatches, a late match, and a
+            // long first-byte skip, so clipped windows land mid-prefix.
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                b"aaaaaaaaaaaab",
+            ),
+            (b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", b"aaaaaaaaaaab"),
+            (b"abcabcabcabcabcabcabcabcabcabd", b"abcabcabd"),
+            (b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxab", b"ab"),
+            (b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"ab"),
         ];
+        // A weight past 1 puts the balance between whole comparisons, where
+        // `admissible` rounds up.
+        let models = [
+            crate::cost_model::CostModel::default(),
+            crate::cost_model::CostModel::default().with(Charge::ScanCompare, 3),
+        ];
+        for model in &models {
+            sweep_find_cases(model, cases);
+        }
+    }
+
+    fn sweep_find_cases(model: &crate::cost_model::CostModel, cases: &[(&[u8], &[u8])]) {
+        let new_state = || {
+            State::builder()
+                .costing(crate::cost_model::Costing::Metered(model.clone()))
+                .build()
+        };
         for (haystack, needle) in cases {
             // Unbudgeted runs must agree on result and total charge.
-            let mut fast_state = State::new();
-            let mut slow_state = State::new();
+            let mut fast_state = new_state();
+            let mut slow_state = new_state();
             let fast = fast_find(&mut fast_state, haystack, needle).unwrap();
             let slow = naive_find(&mut slow_state, haystack, needle).unwrap();
             assert_eq!(fast, slow, "result for {haystack:?}/{needle:?}");
@@ -2051,11 +2101,11 @@ mod tests {
             // Every budget up to just past the total must succeed or fail at
             // the same point with identical counters.
             for budget in 0..=total + 1 {
-                let mut fast_state = State::new();
+                let mut fast_state = new_state();
                 fast_state
                     .set_cost_budget(i64::try_from(budget).expect("test scan budgets fit in i64"))
                     .expect("the State is metered");
-                let mut slow_state = State::new();
+                let mut slow_state = new_state();
                 slow_state
                     .set_cost_budget(i64::try_from(budget).expect("test scan budgets fit in i64"))
                     .expect("the State is metered");
@@ -2089,6 +2139,34 @@ mod tests {
                     "cost_remaining for {haystack:?}/{needle:?} @{budget}"
                 );
             }
+        }
+    }
+
+    /// The clipped skip window reaches one start past the misses the budget
+    /// bills: a first-byte hit there is a candidate whose interrupt poll
+    /// precedes its refused charge, while a hit one start later is refused
+    /// inside the skip, before any poll. Both leave the same balance.
+    #[test]
+    fn clipped_skip_window_keeps_the_poll_before_the_refusal() {
+        let interrupt = AtomicBool::new(true);
+        let cases: [(&[u8], bool); 2] = [(b"xxxabxxxxxxx", true), (b"xxxxabxxxxxx", false)];
+        for (haystack, interrupted) in cases {
+            let mut fuel = Fuel::finite(3);
+            let outcome = scan_subslice(&mut fuel, 1, &interrupt, haystack, b"ab");
+            let expected = if interrupted {
+                MatchError::Interrupted
+            } else {
+                MatchError::BudgetExceeded
+            };
+            assert!(
+                matches!(
+                    (&outcome, &expected),
+                    (Err(MatchError::Interrupted), MatchError::Interrupted)
+                        | (Err(MatchError::BudgetExceeded), MatchError::BudgetExceeded)
+                ),
+                "{haystack:?}: {outcome:?}"
+            );
+            assert_eq!(fuel.used(), 3, "{haystack:?}");
         }
     }
 }

@@ -81,7 +81,9 @@ stored history).
   and record_tables among them; check each partner's first line).
 - `examples/strings/patterns.lua`: the comment above
   `string.gsub(log, "%d+", "<NUM>")` calls it a function replacement; it is
-  a string replacement.
+  a string replacement. Its header also calls `replace` "pattern escaping
+  + plain gsub", but the escaped needle carries `%`, so every call runs the
+  matcher, never the plain substring scan.
 - `examples/fields/polymorphic.lua` (which `bench/polymorphic.lua` defers
   to) says it iterates "a fresh table at each step, so per-callsite IC never
   hits". The items are built once outside `_bench`, the kernel runs in a
@@ -125,6 +127,16 @@ decision):
   native-call inventory entry; add it only if an embedder needs it.
 - Argument errors from a plain Rust helper called directly by a callback
   (not dispatched through the VM) are attributed to that callback.
+
+From the plain substring scan work (2026-12-01), a test gap:
+
+- The string-replacement plain `gsub` (`gsub_plain_with_string`) has no
+  every-budget sweep against a per-event twin of its own; `find`'s sweep
+  covers the shared scan kernel only. A sweep through `string.gsub` (so the
+  tail join in `finish_gsub` is in) with distinct `ScanCompare` and `Join`
+  weights, two matches with a gap and a template mixing a literal and `%0`
+  would pin the order of search, replacement, next search and tail; an
+  invalid template at the first match would catch a scan billed ahead.
 
 Cosmetic:
 

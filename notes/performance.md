@@ -36,13 +36,3 @@ evaluate literal chains every pass, and `NumericLeaf` bodies every call.
 These passes have mid-pass exits, so a value program there needs every
 register materialized at each exit point (a segment rule), not only at the
 pass end. Build it when a registered workload spends time on such a body.
-
-## PERF-013 - Residue of the hunt's local changes
-
-What the local changes left open:
-
-- Plain substring search still recompares a long shared prefix at every
-  candidate. An extended Z scan could compute candidate prefix lengths in
-  linear host work while billing the same comparisons in candidate order,
-  stopping logically at each `gsub` replacement boundary. Build when a
-  workload searches with such needles.
