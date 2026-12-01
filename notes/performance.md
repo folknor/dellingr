@@ -18,9 +18,8 @@ Findings of the 2026-11-17 performance hunt: ten codex hunters
 representation, lookup paths, heap/GC, strings and patterns, table/math/basic
 libraries, codegen output, host boundary). Every account is source-only: no
 hunter built, ran or measured anything, and every payoff below is a
-hypothesis. Where a mechanism already had an entry in `optimizations.md` or
-`todo.md`, this hunt's account was added there instead of here; those entries
-are listed at the end.
+hypothesis. Where a mechanism already had an entry in `todo.md`, this hunt's
+account was added there instead of here.
 
 "Rewrite" and "local" are the hunters' own classifications.
 
@@ -80,7 +79,12 @@ and at `State::try_numeric_leaf`; numbers in `reference/performance.md`):
   `call_from_lua` without an activation when its arguments are numbers.
   Every admission check is made first and declines rather than fails. This
   was the argument-guarded specialization the call-site hunt asked for; the
-  tag test it named was never the cost, the activation was.
+  tag test it named was never the cost, the activation was. Leaves may also
+  read number captures (value captures read once at entry, through
+  `State::capture_seed` when a loop region calls them) and branch forward
+  on number compares and field truthiness when every edge reaches the first
+  `RETURN`; a pure leaf whose whole weight does not fit is admitted by the
+  weight of the path it ran.
 - Loop regions calling numeric leaves through a global or upvalue
   (`GET_GLOBAL`/`GET_UPVAL r`, then `CALL r` with fixed arguments and one
   result). The callee is read once at entry: the per-iteration identity
@@ -147,12 +151,13 @@ more than eight classes at one site still run canonically. A string read
 into a register used as a key (column_key's `cs[c]`) stops a region that
 holds it at that read; the loop inside it, which reads `us[i][key]`, is a
 region. A number key on a record (`m[i][j]`) still declines: the record
-read by a key register takes only an entry-checked string. Straight-line chains in functions that
-are not leaves (fib's `n - 1`, `n - 2`, `+` around its calls) still
+read by a key register takes only an entry-checked string. Straight-line
+chains in functions that are not leaves (fib's `n - 1`, `n - 2`, `+` around its calls) still
 dispatch per instruction. object_fields' remaining time is its
 construction pass (`{}`, `new_unit` calls, `SET_TABLE`), which no region
 takes.
-One stable shape for a two-op fusion: after a handler, test the actual next
+
+**Design note:** one stable shape for a two-op fusion: after a handler, test the actual next
 opcode and enter its body directly inside the dispatch loop. That is a
 subset of what threaded dispatch was after (a predecessor-specific path for
 one chosen successor), without its native-stack hazard (threading itself is
@@ -211,49 +216,3 @@ What the local changes left open:
   linear host work while billing the same comparisons in candidate order,
   stopping logically at each `gsub` replacement boundary. Build when a
   workload searches with such needles.
-- `string.format` could execute a predecoded template in segments (literal
-  spans and directives, ordinary conversions through split State access)
-  rather than parse every call; a parse-only cache is refused (reasoning at
-  `format`). Constraints: `%s` may run `__tostring`, `%p` assigns an
-  identity, some numeric conversions read and charge numerals, a bad spec
-  is reported only after the preceding literal append, poll and
-  argument-presence check (`string.format("%z")` reports the missing
-  argument), joins follow construction, and a cache keyed by the interned
-  template must not extend its life. Build if formatting throughput
-  warrants it (`format_literals`).
-
-## Accounts added to existing entries
-
-This hunt's account of these mechanisms went into the entry already filed for
-them:
-
-- `optimizations.md` "Register access bounds checks": dispatch hunter's
-  verified register window with explicit slow exits.
-- `optimizations.md` "Call path after the frame-stack flattening": calls
-  hunter's single activation record and VM-owned continuations, with the heap,
-  host and codegen hunters' overlapping points.
-- The heap hunter's compact value and typed arenas both landed; the table
-  hunter's `TableStorage` footprint point was measured and declined (the
-  inline pairs cost the slot one word; reasoning at `TableStorage`), its
-  residue is `optimizations.md` "The table slot's array window is always
-  resident", and
-  `optimizations.md` "Per-kind arenas keep their high-water storage" is
-  the arenas' follow-up.
-- `optimizations.md` "Field-site position hints: residue": the lookup
-  hunter's shared layouts (landed as GET_FIELD's key-checked position hint;
-  the shape-id IC refused); the table hunter's shared layouts sit under
-  "Shared record layouts: the storage side".
-- `optimizations.md` "Shared record layouts: the storage side": codegen
-  hunter's constructor plans (the leading static run landed as an
-  execution-side fusion; the storage-side layouts remain).
-- `optimizations.md` "`string.format` cached plan": strings hunter's
-  cached format plan, deferred after the scan and capacity changes and
-  refused again once the output buffer became reusable.
-- `todo.md` "Sparse storage for the array part's stragglers": table hunter's
-  numeric storage separated from the logical array boundary.
-- `optimizations.md` "Call path after the frame-stack flattening": the
-  2026-11-30 closure hunters' single activation record, State-owned runtime
-  ids and one closure read per call.
-- `optimizations.md` "Rust-to-Lua call forms": host hunter's note that the
-  harness warm path exercises no Rust-to-Lua argument or result traffic; the
-  `invoke_typed` and `invoke_stack` scenarios now carry it.

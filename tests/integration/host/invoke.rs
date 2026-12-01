@@ -100,6 +100,36 @@ fn a_conversion_failure_names_the_result_keeps_the_effects_and_does_not_notify()
 }
 
 #[test]
+fn a_conversion_failure_reports_each_object_result_type() {
+    for (source, received_type) in [
+        ("function f() return {} end", LuaType::Table),
+        ("function f() return function() end end", LuaType::Function),
+        (
+            "function f() return string.gmatch('abc', '.') end",
+            LuaType::Function,
+        ),
+    ] {
+        let mut state = State::new();
+        let f = define(&mut state, source, "f");
+        let err = state
+            .invoke::<_, (f64,)>(&f, ())
+            .expect_err("an object result cannot convert to a number");
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::ResultConversion {
+                    index: 1,
+                    detail: ArgDetail::TypeMismatch,
+                    expected: LuaType::Number,
+                    received,
+                } if *received == received_type
+            ),
+            "{source}: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn a_call_error_restores_the_stack_and_notifies_once() {
     let (mut state, recorder) = Recorder::state();
     let f = define(&mut state, "function f(x) error('boom') end", "f");
