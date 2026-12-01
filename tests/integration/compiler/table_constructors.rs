@@ -80,6 +80,64 @@ fn fused_template_writes_charge_and_fail_at_their_own_fields() {
     }
 }
 
+/// A template constructor with computed values: each value op and pinned
+/// write charges at its own cursor and fails at its own line, the
+/// arithmetic's charge before its operand check, and the values land.
+#[test]
+fn computed_constructor_ops_charge_and_fail_at_their_own_lines() {
+    use dellingr::error::ErrorKind;
+    use dellingr::{ArgCount, RetCount, State};
+
+    let source = |x: &str| {
+        format!(
+            "local x, y = {x}, 2\n\
+             local t = {{\n\
+             a = x + 1,\n\
+             b = 2 * x,\n\
+             c = x - 1,\n\
+             d = y,\n\
+             e = y,\n\
+             }}\n\
+             return t.a + t.b + t.c + t.d + t.e"
+        )
+    };
+    let run = |code: &str, budget: Option<i64>| {
+        let mut state = State::new();
+        dellingr::Program::compile(code, Some(b"computed".as_slice()))
+            .and_then(|program| state.load(&program))
+            .unwrap();
+        if let Some(budget) = budget {
+            state.set_cost_budget(budget).unwrap();
+        }
+        let result = state.call(ArgCount::Fixed(0), RetCount::Fixed(1));
+        (result, state.cost_used())
+    };
+    // One unit each: NewTable (line 2), then a value op and its write on
+    // lines 3 to 5, then a write each on lines 6 and 7.
+    let lines = [2, 3, 3, 4, 4, 5, 5, 6, 7];
+    for (budget, line) in lines.into_iter().enumerate() {
+        let (result, used) = run(&source("1"), Some(budget as i64));
+        let error = result.expect_err("the budget ends inside the constructor");
+        assert!(
+            matches!(error.kind(), ErrorKind::BudgetExceeded { used, .. } if *used == budget as u64),
+            "budget {budget}: {error:?}"
+        );
+        assert_eq!(used, budget as u64, "budget {budget}");
+        assert_eq!(error.stack_trace()[0].line, line, "budget {budget}");
+    }
+
+    assert_eq!(
+        support::eval_number(source("1")),
+        2.0 + 2.0 + 0.0 + 2.0 + 2.0,
+        "the computed values land in their fields"
+    );
+
+    let (result, used) = run(&source("true"), None);
+    let error = result.expect_err("a boolean operand fails the add");
+    assert_eq!(error.stack_trace()[0].line, 3);
+    assert_eq!(used, 2, "the add's charge precedes its operand check");
+}
+
 #[test]
 fn duplicate_named_constructor_fields_keep_last_value() {
     let result = support::eval_number(

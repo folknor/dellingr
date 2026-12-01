@@ -112,6 +112,14 @@ table, Lua function or gmatch iterator result, the cases whose type is read
 through the heap. Found while landing the error-path-only type
 classification in `decode_with`.
 
+### Region leaf-call differential gaps (2026-12-01)
+
+Left by the commit that let typed loop regions call captured-number leaves
+(0137c6b): the per-class `Callee::Dynamic` seed path is not exercised by
+`region_calling_captured_number_leaves_matches_canonical_dispatch_at_every_budget`,
+and `region_outcome` collapses errors to `false`, so a wrong error message
+or location from a region would not show in the region differentials.
+
 ### Patterns example replacement label (2026-11-25)
 
 At the next re-pin of `examples/strings/patterns.lua`, label

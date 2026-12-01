@@ -205,9 +205,8 @@ beside a dense value block would drop the key copies, but the key-checked
 field hit (`Table::string_value_at`) would then read key and value from two
 allocations instead of one slot; it reopens only with a measured win on a
 field-read workload as well as on `record_tables`. Fusing pinned writes after
-a dynamic value (`ADD_RK` then `INIT_FIELD_PINNED` in `record_tables`) is a
-separate execution-side fusion that needs a witness that the register still
-holds the constructed table.
+a dynamic value was built and measured inconclusive (reasoning at
+`Frame::template_init_run`).
 
 ---
 

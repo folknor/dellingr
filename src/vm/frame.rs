@@ -214,9 +214,9 @@ impl Frame {
     /// native re-entry (the register batch below spilled `State` field
     /// addresses) plus a suffix settlement on every error exit, since an
     /// arithmetic op or an `INIT_INDEX` can fail mid-block. The constructor
-    /// share is reachable by extending [`Frame::template_init_run`] past
-    /// charged values, where the win is dispatch elision and a fold is a
-    /// local option, not a dispatch-wide rule.
+    /// share was tried by extending [`Frame::template_init_run`] past
+    /// charged values and to plain constructors, and measured
+    /// inconclusive or slower (numbers there).
     ///
     /// The balance lives in `State` memory behind the `&mut State` the loop
     /// already holds. An earlier design kept a separate pending batch as an
@@ -284,10 +284,20 @@ impl Frame {
     /// handlers, which check as before; the key and entry checks of
     /// `Table::init_at_index` and its fallback insert stay.
     ///
-    /// Only the leading run is taken. A pinned write after a charged or
-    /// fallible value (`ADD_RK` in `examples/alloc/record_tables.lua`) is
-    /// left to dispatch: fusing across it needs a witness that the register
-    /// still holds this table.
+    /// Only the leading run is taken. Running on through `MOVE` and `+ - *`
+    /// values (each charged at its own cursor before its operand check,
+    /// ending at any write to the table's register, which is the witness)
+    /// was built and measured on bygg in matched `--commit` pairs against
+    /// 0137c6b: `record_tables` 1150 to 1124 ms count-only and 1177 to 1160
+    /// ms finite, faster in 3 of 5 pairs each and 2 of 3 in a second set,
+    /// `static_records` 2 of 3, list and short tables flat. Not sign
+    /// consistent, so the second arithmetic path was not kept. Entering the
+    /// same runner from `NEW_TABLE` and `NEW_TABLE_PRESIZED` (unpinned
+    /// `INIT_FIELD`, fixed-count `SET_LIST`) made `list_literals` 1979 to
+    /// 2156 ms and `short_tables` 2390 to 2475 ms (medians, slower in 3 of 3
+    /// pairs each) and grew the release `Frame::run` frame by 32 bytes per
+    /// native level. Reopen either only with a shape that wins sign
+    /// consistently on those workloads.
     ///
     /// Declined in its favour: a `DUPTABLE`-style opcode that evaluates every
     /// value first and fills the table at the end, and a bytecode plan that
@@ -307,9 +317,12 @@ impl Frame {
     /// constructor metadata in the bytecode. That understates it if the
     /// write count is resolved per site ahead of time: one strict fit check
     /// then replaces a fuel load, compare, branch, subtract and store per
-    /// write and the loop-carried dependency through the balance. Reopen with
-    /// a per-site constructor plan, measuring whether the table writes
-    /// already hide that dependency.
+    /// write and the loop-carried dependency through the balance. Not built:
+    /// eliding dispatch over the computed writes (fuel chain kept) measured
+    /// inconclusive, above, which bounds what remains around these writes
+    /// but does not measure the fold itself. Reopen with a per-site
+    /// constructor plan, measuring whether the table writes already hide
+    /// that dependency.
     #[inline(never)]
     pub(super) fn template_init_run(
         frame: &Frame,

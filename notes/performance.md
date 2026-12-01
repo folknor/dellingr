@@ -202,39 +202,6 @@ These passes have mid-pass exits, so a value program there needs every
 register materialized at each exit point (a segment rule), not only at the
 pass end. Build it when a registered workload spends time on such a body.
 
-## PERF-017 - Computed-field constructor runner
-
-Raised while refusing generic block charge batching (reasoning at
-`Frame::charge_at`). `Frame::template_init_run` stops at the first charged or
-fallible value, so `record_tables`' alternating `ADD_RK; INIT_FIELD_PINNED`
-pairs and list constructors' value loads plus their fixed-count `SET_LIST`
-stay in canonical dispatch: about half of `record_tables`,
-`list_literals` and `short_tables` dispatched ops are charged ops that follow
-another charge in the same handler-free run (2026-11-30 count, dc42991).
-
-**Redesign:** a per-site constructor plan entered from the `NEW_TABLE*` arm
-after the allocation is charged, executing loads, charged arithmetic, pinned
-writes and a terminal fixed-count `SET_LIST` in one native loop. The payoff
-is dispatch elision; its baseline charges per op at each op's own cursor
-(`charge_fixed`), which is exact without a fold. Specialize recurring shapes
-(an add then a pinned write), or a generic inner interpreter pays most of the
-dispatch back. Constraints: a receiver-register witness, every scratch write
-kept, the pin check and insert fallback kept unless the plan proves the pin,
-`SET_LIST` one atomic event at its own cursor, the fault cursor of the
-failing op published.
-
-**Optional fold:** with the write count resolved per site, one strict
-`cost_fits` and debit replaces a fuel load, compare, branch, subtract and
-store per charge and removes the loop-carried fuel dependency; on an error
-settle the precomputed prefix through the faulting op before returning;
-cost-fold-cap cap 1 takes the per-event path. This also applies to the
-pinned-write run `template_init_run` already executes, whose refusal priced
-only one compare and branch per write. Whether it pays in cycles depends on
-how much of the fuel chain the table writes hide; measure on
-`static_records` and `record_tables` with `--meter finite` too.
-
-**Classification:** local to constructors, medium.
-
 ## PERF-013 - Residue of the hunt's local changes
 
 What the local changes left open:
