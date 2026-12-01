@@ -348,13 +348,10 @@ pub struct State<Tail: ?Sized = [()]> {
     /// arm pays about as many branches as the per-access checks it replaces,
     /// and the second dispatch body costs code size. For scale: every
     /// value-stack index unchecked (unsafe, not adoptable) measured
-    /// closed_mode -13 percent, composite -4. Shapes not yet tried, each
-    /// needing its own matched A/B against this `Vec`: one checked
-    /// maximum-index guard on a multi-operand fast path with safe indexing
-    /// of the same slice (adopt only if the release asm drops the
-    /// subordinate checks), and a register borrow held across heap-only fast
-    /// paths (a raw `GET_TABLE` hit writing its result through the borrow
-    /// that read its inputs).
+    /// closed_mode -13 percent, composite -4 (4495fca). The remaining safe
+    /// shapes (a maximum-index guard per arm, a cached pointer and length, a
+    /// borrow across a `GET_TABLE` hit, a window held over a dispatch
+    /// stretch) are refused with their reasons at `Frame::run_frame`.
     pub(super) stack: Vec<Val>,
     /// Execution-lifetime state: frame bases, activation records, varargs,
     /// open upvalues, transient roots and depths (see `inventory`).

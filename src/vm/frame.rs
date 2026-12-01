@@ -464,11 +464,24 @@ impl Frame {
     /// every value-stack index unchecked took `closed_mode` 13% and the
     /// composite 4% faster, and an unchecked fetch alone 1 to 3%. Unchecked
     /// access would turn a verifier gap into memory unsafety reachable from
-    /// a snapshot file, so neither is done with `unsafe`. The safe route for
-    /// registers is a padded value stack with a logical end, borrowed per arm
-    /// as a fixed-size array indexed by narrowed operands; a safe fetch would
-    /// need a paged executable stream, refused as costing transitions and
-    /// live cursor state for at most the fetch check's 1 to 3%.
+    /// a snapshot file, so neither is done with `unsafe`. Those figures are
+    /// history: `closed_mode` has since become a typed loop region, and the
+    /// canonical-dispatch probes are now `wide_sweep` and `key_sweep`. No
+    /// safe register shape is left open (the padded stack that was built and
+    /// lost is at `State.stack`). A checked maximum-index guard per arm
+    /// trades fused compare-and-branch pairs for compare and cmov work plus a
+    /// dependency on the address, with nothing showing branch issue is the
+    /// bottleneck. Caching the stack pointer and length across the
+    /// activation measured 0 to 2% on Zen 3. A `GET_TABLE` hit writing
+    /// through a borrow taken before the lookup saves one compare and one
+    /// spill reload on a path of about 60 instructions (release asm of
+    /// `reg_get_table` at 1eb2322 keeps the length in a register already).
+    /// A fixed-size window held over a stretch of dispatch needs a frame that
+    /// already fits it, a second dispatch body, and a re-borrow at every
+    /// backward-edge GC poll: that amortization belongs to typed loop
+    /// regions, which already run registers from a native mirror. A safe fetch
+    /// would need a paged executable stream, refused as costing transitions
+    /// and live cursor state for at most the fetch check's 1 to 3%.
     ///
     /// One `match` is the dispatch on purpose. Threaded dispatch, where each
     /// handler transfers straight to the next (which can give each handler

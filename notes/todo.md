@@ -143,48 +143,30 @@ Cosmetic:
 - dellingr#7's close comment and commit 5b324b1 say `raw_field` takes "any
   fixed-width integer"; the trait doc now lists the actual set (8- to 64-bit,
   signed and unsigned).
+- `Frame::run_frame` in `src/vm/frame.rs`: above the table-read arms a bare
+  `// Table reads` line sits directly over the comment that opens
+  `// Table reads. These and the table writes ...`; drop the bare one.
 
 ## Performance
 
 Measured numbers carry commit and host. Entries tagged B-O1 came in through
 the 2026-07-24 corner audits.
 
-### Per-instruction weight of the register dispatch loop (re-measured 2026-11-25)
+### Code slice spills at the dispatch head
 
-Measured on bygg (Zen 5, 9950X3D2) at 4495fca with the 8-byte `Val`.
-`bench/closed_mode` (canonical dispatch of upvalue, arithmetic and branch
-ops): about 55 machine instructions and 9 cycles per VM op at an IPC near 6,
-branch misses negligible. The loop is issue-bound, so retired instructions
-translate into cycles.
-
-Residue: the code slice's pointer and length are still reloaded from spill
-slots at the dispatch head; nothing shown recovers them. The other weight
-sources: register bounds checks have their own entry below; the pending
-cost batch is gone (every charge debits one live balance in `State`,
-`Frame::charge_at`); `GET_UPVAL` indirection is settled (capture slice
-selected once per activation in `run_frame`, closed-cell fast path refused
-at `State::upvalue_value`; region captured-leaf calls on captured numbers
-and bodies that write an upvalue and call are refused at `Layout::load` and
-`Layout::finish`).
-
-### Register access bounds checks
-
-Measured 2026-11-25 on bygg, 4495fca, matched interleaved `--commit` pairs,
-3 rounds: making every value-stack index unchecked (throwaway newtype over
-`State.stack`) took closed_mode 4364 to 3782 ms (-13%), the composite
-`benchmark` -4%, wide_sweep -6%, key_sweep -5%, each 3 of 3; arithmetic flat
-(its hot loop is a typed region). Instructions on closed_mode 86.1e9 to
-72.6e9. This overturns the 2026-10 Zen 3 refusal.
-
-`unsafe` unchecked access is refused: the verifier would become a
-memory-safety boundary for snapshot files. A padded stack with fixed register
-windows was tried and lost. Untried safe shapes, each judged only by a
-matched A/B against the plain `Vec`: a single checked maximum-index guard on
-a multi-operand fast path (`SET_TABLE`, `GET_TABLE`) with safe indexing of
-the same slice, adopted only if release asm drops the subordinate checks;
-and a register borrow kept across heap-only fast paths (a raw `GET_TABLE`
-hit writing its result through the borrow that read its inputs). Medium
-each; check the asm first.
+Release asm of `Frame::run` at 1eb2322 (bygg): every dispatch reloads the code
+slice length (`0x30(%rsp)`) for the fetch check and its pointer
+(`0xe0(%rsp)`) for the load. Unpriced. It is a register-allocation problem:
+moving the code metadata into `Frame` or walking `frame.runtime` per fetch
+trades the stack loads for other loads and frees no register. The mechanism
+worth trying is shortening live ranges that compete at the head (outline a
+path that keeps unrelated values live), checked first in asm for no new
+reloads, then by matched A/B on `wide_sweep` and `key_sweep` (canonical
+`while`/`repeat`). `closed_mode` runs as a typed region since 1eb2322 and no
+longer measures this; its 4495fca figures (about 55 instructions and 9
+cycles per VM op, -13% with every stack index unchecked) are history.
+Register bounds checks are closed: `unsafe` and every safe shape are refused
+at `Frame::run_frame`.
 
 ### Call path after the frame-stack flattening (B-O1 remainder)
 
