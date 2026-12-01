@@ -429,7 +429,7 @@ pub enum LuaType {
     String,
     /// Mutable Lua table (array + hash, with optional metatable)
     Table,
-    /// Lua closure or host-provided [`RustFunc`]
+    /// Lua closure, host-provided [`RustFunc`], or `string.gmatch` iterator
     Function,
 }
 

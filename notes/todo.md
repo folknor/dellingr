@@ -69,18 +69,6 @@ a codex spar, for the user to confirm or overturn:
   part of each call's specified operation and charges no arithmetic event
   (`docs/budget.md`, "The event schedule").
 
-### `decode_with` describes a heap read that object type classification no longer needs
-
-The comment in `src/vm/invoke.rs` says classifying an object result reads
-the heap. `ObjectPtr::typ` now classifies objects from their tags. Update
-the comment to describe the current error path.
-
-### `LuaType::Function` documentation omits `string.gmatch` iterators
-
-The variant documentation in `src/vm/lua_val.rs` lists Lua closures and
-host-provided Rust functions. `ObjectPtr::typ` also exposes `string.gmatch`
-iterator objects as functions. Include them in the variant documentation.
-
 ## Fix at the next re-pin of a workload file
 
 Every file here is pinned in `brokkr.d/bench.toml`, so fix the wording when
