@@ -63,7 +63,17 @@ enum FloatKind {
 /// compares beside its argument's State round trip, type check and
 /// rendering, which such a cache keeps, and it would add a per-call lookup
 /// keyed by the interned template (held weakly, so it does not extend the
-/// template's life through the result's interning).
+/// template's life through the result's interning). Measured on
+/// directive-dense templates with cheap arguments (reference/performance.md,
+/// "`string.format` directive parse, 2026-12-01"), removing the parse of a
+/// bare directive saves about 3 percent of cycles, and a bare-directive fast
+/// path ahead of `parse_directive` cost as much on modified directives. A
+/// cached plan of literal spans and directives would add little beyond that
+/// and needs a second encoding of the deferred-error order (a bad spec
+/// reported only after the preceding literal append, poll and
+/// missing-argument check), weak-key invalidation on collection and a byte
+/// bound on construction. Reopen only with a warm workload whose template
+/// shape (long modifier runs, long stable templates) profiles otherwise.
 pub(crate) fn format(state: &mut State) -> Result<u8> {
     if state.get_top() == 0 {
         return Err(format_arg_type_error(state, 1, LuaType::String, None));

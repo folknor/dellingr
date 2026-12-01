@@ -115,6 +115,11 @@ stored history).
 
 ## Known laterals and cosmetics
 
+- `percent_scan_matches_a_bytewise_scan` (`src/lua_std/string_format.rs`)
+  now only tests `memchr::memchr` against a bytewise scan: the word scan it
+  guarded is gone, and its comment still speaks of "an inexact zero-byte
+  test" and "two words". Delete it or reword it (2026-12-01).
+
 From the `_G`-as-real-table change (2026-10-23):
 
 - Strict-mode globals (`setmetatable(_G, {__index = ..., __newindex = ...})`)
@@ -143,6 +148,13 @@ Cosmetic:
 - dellingr#7's close comment and commit 5b324b1 say `raw_field` takes "any
   fixed-width integer"; the trait doc now lists the actual set (8- to 64-bit,
   signed and unsigned).
+- `dellingr-bench` reports `setup_heap_bytes` and `final_heap_bytes`, but
+  both come from `State::heap_size`, which counts allocations (objects plus
+  strings), not bytes. Rename the keys to say counts (stored runs keep the
+  old names, so a rename splits that history), or drop them beside
+  `setup_object_count`/`final_object_count`. No key reports arena slot
+  capacity, which a memory signal for the arena entries would need.
+  (2026-12-01)
 
 ## Performance
 
@@ -392,42 +404,6 @@ temporary decoded-pair `Vec` built per table after verification; it can be
 cut without touching either check or the verify-before-materialize
 admission.
 
-
-### `string.format` cached plan (deferred, 2026-11-24)
-
-`perf record` of release `bench/format_literals.lua` (bygg, b85864e) put
-about half of `format`'s own samples (about 10% of the run) on the bytewise
-scan for the next `%`, directive parsing a few percent of `format`, and
-about 15% of the run in allocator growth of the output. The original
-word-at-a-time scan and a bounded capacity hint on the first literal run cut
-about 25% of the cycles in the same profile, and `format`'s own time had no
-hot spot left (wall, bygg, two matched `--commit` pairs in both orders
-against b85864e: 646, 643 to 524, 520 ms; measured with the word scan,
-before `memchr` replaced it unmeasured). Re-argued and refused again on
-2026-11-25: a plan cannot size `%s` output before its `__tostring` runs, so
-it cannot remove the output buffer, and that buffer is now the State's
-reusable result buffer anyway. A plan cache keyed by template identity would
-now save only the parse and the per-run scans. Reopen only if a warm,
-directive-dense workload with cheap arguments profiles the parse as
-meaningful; `--hotpath kernel` cannot answer it (`format` and
-`format_argument` are native-call inventory entries and carry no
-measurement site), so use `perf`.
-
-Constraints on a plan: a byte bound on construction (a 16 MiB `%%` template
-is about eight million escape events, and a malformed suffix must not change
-the error a call raises); invalidation on collection (a `StringPtr` is
-reused; the pattern cache is the precedent) without extending the interned
-template's life; survival of nested `__tostring` calls that can evict it;
-and today's event order (missing argument before parse, parse and
-validation before the charge, charge before rendering, a poll per `%`, a
-bad spec reported only after the preceding literal append, so
-`string.format("%z")` reports the missing argument). `%s` may run
-`__tostring`, `%p` assigns an identity, some numeric conversions read and
-charge numerals, and joins follow construction. The 2026-11-17 hunt's
-variant executes a predecoded template in segments (literal spans and
-directives, ordinary conversions through split State access) rather than
-parsing every call. Residual allocation: `%s` of a non-string without a
-string-returning handler (`TostringRendering::Bytes`).
 
 ## Deferred forward-looking ideas
 

@@ -80,6 +80,27 @@ local commit, three interleaved single-iteration cells each (invocation
 of 3), `closure` 1345 to 1265 ms (2 of 3), `method` 606 to 564 ms (2 of 3).
 The variant left `native_bytes_per_level` rows unchanged in dev and release.
 
+## `string.format` directive parse, declined, 2026-12-01
+
+Neither a cached template plan nor a bare-directive fast path was taken
+(reasoning at `format`). `perf stat -r 5` on bygg, release, b74738c
+against an uncommitted variant that built a default `Directive` and
+skipped `validate_directive` when the byte after `%` is a conversion
+letter. Two unregistered probes, 3M iterations each with integer and
+plain-string arguments: bare directives (`%d,%d,%d,%d`, `%s=%d`,
+`%s:%s:%s`, one `%5d|%-3s|%x`) 46.41e9 to 44.41e9 instructions, 8.39e9
+to 8.23e9 cycles; every directive modified (`%5d`, `%-8s`, `%.3s`, ...)
+37.01e9 to 37.77e9 instructions, 6.55e9 to 6.87e9 cycles.
+`bench/format_literals.lua`: 6.571e9 to 6.348e9 instructions, 1.348e9 to
+1.310e9 cycles. These are counter readings of single binaries, not
+layout-controlled `brokkr bench` verdicts. A cached plan would remove the
+parse, the per-`%` `memchr` (about 2 percent of cycles on the bare probe)
+and loop bookkeeping, against a per-call keyed lookup; its incremental
+benefit over the fast path is unmeasured, and the strongest untested
+shapes are long modifier runs and long stable templates. `format_literals`
+has no steady-state output growth to recover: its results are under the
+reused result buffer's 4096-byte cap.
+
 ## Handler and iterator continuations, declined, 2026-12-01
 
 The handler probes were corrected: `handler_plain`'s handler
