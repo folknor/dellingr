@@ -574,6 +574,82 @@ fn captured_number_leaf_matches_canonical_call_at_every_budget() {
     }
 }
 
+/// A typed loop calling leaves that read number captures: a value capture
+/// (`scale`), a closed cell shared by two closures (`make`'s `x`, written
+/// after both are created), a cell open on an enclosing frame below the
+/// region's (`bias`, `run`'s local, read by the loops of `loops`), a method
+/// mixing a field receiver with a captured number, and a leaf storing
+/// into a captured table beside a captured number, whose stored value the
+/// outcome reads (`last`). Two loops, as a region takes at most four call
+/// sites. `{twin}` is spliced into each loop body: a free boolean load
+/// keeps the loop canonical without changing any charge.
+fn captured_region_program(twin: &str) -> String {
+    format!(
+        r#"
+        local scale = 2.5
+        local acc = {{ c = 0 }}
+        local Point = {{}}
+        Point.__index = Point
+        function Point:dot(y) return self.x * scale + y end
+        local function make(x)
+            local function a(y) return x * y end
+            local function b(y) return x - y end
+            x = x + 0.5
+            return a, b
+        end
+        local fa, fb = make(3)
+        local p = setmetatable({{ x = 4 }}, Point)
+        local function stash(y) acc.c = scale * y end
+        function run()
+            local bias = 0
+            bias = 0.25
+            local function shifted(y) return y + bias end
+            local function loops()
+                local sum, last, k = 0.5, 0, 0
+                peek = function() return sum, last, k end
+                for i = 1, 30 do
+                    sum = sum + fa(i)
+                    last = fb(i) + shifted(i)
+                    {twin}
+                end
+                for i = 1, 20 do
+                    k = p:dot(i)
+                    stash(i)
+                    {twin}
+                end
+                last = last + acc.c
+                return sum
+            end
+            -- Not a tail call, which would close `bias` first.
+            local result = loops()
+            return result
+        end
+        "#
+    )
+}
+
+#[test]
+fn region_calling_captured_number_leaves_matches_canonical_dispatch_at_every_budget() {
+    let region = support::compile(captured_region_program(""));
+    let canonical = support::compile(captured_region_program("local _u = false"));
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Add, 3)
+            .with(Charge::Mul, 0),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for budget in -1..=600 {
+            assert_eq!(
+                region_outcome(model, &region, budget),
+                region_outcome(model, &canonical, budget),
+                "budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
 /// A captured non-number fails in the callee, at its own line, as
 /// canonical dispatch does.
 #[test]

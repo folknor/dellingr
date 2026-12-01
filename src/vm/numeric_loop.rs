@@ -938,9 +938,20 @@ struct Layout {
     /// Upvalues a loop body writes (`SET_UPVAL`), each held in its
     /// `Constant::Upvalue` slot.
     capture_writes: Vec<u16>,
-    /// A leaf scan reads every upvalue load as a number
-    /// (`NumericLeaf::recognize`).
+    /// A leaf scan reads an upvalue load as a number unless its pc is in
+    /// `receiver_loads` (`NumericLeaf::recognize`).
     number_upvalues: bool,
+    /// In a `number_upvalues` scan, the pcs of the upvalue loads a field
+    /// receiver use asked for on an earlier attempt, bound as table
+    /// receivers instead.
+    receiver_loads: Vec<usize>,
+    /// In a `number_upvalues` scan, each register whose reaching definition
+    /// in scan order is a numeric upvalue load, with the load's pc. Any later
+    /// write forgets it (`Layout::note_write`).
+    upvalue_defs: Vec<(u16, usize)>,
+    /// The pc of the numeric upvalue load a field receiver use refused on:
+    /// the next attempt binds it as a receiver.
+    wanted: Option<usize>,
 }
 
 impl Layout {
@@ -998,6 +1009,7 @@ impl Layout {
     }
 
     fn note_write(&mut self, register: u16) {
+        self.upvalue_defs.retain(|&(r, _)| r != register);
         if !self.wrote.contains(&register) {
             self.wrote.push(register);
         }
@@ -1222,6 +1234,11 @@ impl Layout {
             return Some(source);
         }
         if self.registers.contains(&register) {
+            // A numeric upvalue load the use wants as a receiver: the next
+            // attempt binds it (`NumericLeaf::recognize`).
+            if let Some(&(_, pc)) = self.upvalue_defs.iter().find(|&&(r, _)| r == register) {
+                self.wanted = Some(pc);
+            }
             return None;
         }
         let source = TableSource::Param(register);
@@ -1983,28 +2000,44 @@ impl Layout {
                     // after the first branch, which may not dominate a use
                     // past a join, refuses.
                     // In a leaf's second recognition (`NumericLeaf::recognize`)
-                    // every upvalue load is a number read: a copy at the
-                    // load's own operation from the upvalue's constant
-                    // slot, which the call's entry fills from the closure.
-                    // It is a real register definition, so the facts meet
-                    // on it at joins wherever it falls.
-                    Instr::OP_GET_UPVAL if leaf && self.number_upvalues => {
+                    // an upvalue load is a number read unless a field
+                    // receiver use asked for it on an earlier attempt: a
+                    // copy at the load's own operation from the upvalue's
+                    // constant slot, which the call's entry fills from the
+                    // closure. It is a real register definition, so the
+                    // facts meet on it at joins wherever it falls.
+                    Instr::OP_GET_UPVAL
+                        if leaf && self.number_upvalues && !self.receiver_loads.contains(&pc) =>
+                    {
                         const {
                             assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
                         }
                         let b = self.constant(Constant::Upvalue(inst.b()), None)?;
+                        let a = self.write(inst.a())?;
+                        self.upvalue_defs.push((inst.a(), pc));
                         LoopOp {
                             kind: OpKind::Copy,
-                            a: self.write(inst.a())?,
+                            a,
                             b,
                             c: 0,
                         }
                     }
+                    // The register then holds a table the mirror does not
+                    // represent: its slot is reserved and its `must` and
+                    // `safe` facts are cleared, as `Layout::truth_test`
+                    // does, so a path skipping a later number write cannot
+                    // carry the entry's implicit `safe` bit to a numeric
+                    // read past a join.
                     Instr::OP_GET_UPVAL if leaf && self.jumps.is_empty() => {
                         const {
                             assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
                         }
                         let register = inst.a();
+                        self.register(register)?;
+                        let bit = 1u64 << self.fact(register)?;
+                        self.cur.must &= !bit;
+                        self.cur.safe &= !bit;
+                        self.note_write(register);
                         self.tables.retain(|&(r, _)| r != register);
                         self.tables.push((register, TableSource::Upvalue(inst.b())));
                         pc += 1;
@@ -2185,16 +2218,12 @@ impl Layout {
         // and a table for the receiver, but the plan should not depend on
         // it.)
         //
-        // The calls half is coverage, not a known hazard. The entry already
-        // implies a leaf's captures are disjoint from the written cells: a
-        // written cell must hold a number, while a leaf's capture, a
-        // captured callee and an invariant receiver must hold a table or a
-        // closure, so no `UpvalueRef` proof is missing. Every exit at a
-        // `CALL` publishes dirty captures before canonical dispatch resumes,
-        // and a completed call clears register bits only. Lifting it was
-        // refused for want of any program that writes a capture beside a
-        // leaf call (no registered workload has the shape); one that does
-        // reopens it, with a differential test against the canonical twin.
+        // The calls half is load-bearing: a called leaf's number captures
+        // are read once at the region's entry (`State::capture_seed`), and
+        // a number capture may share its cell with a written one, which the
+        // mirror would hold dirty. Lifting it would need those reads to see
+        // the mirror's value of a shared cell (an `UpvalueRef` proof per
+        // pair) and a differential test against the canonical twin.
         if !self.capture_writes.is_empty() {
             let receiver_written = |receiver: &Receiver| matches!(receiver, Receiver::Upvalue(index) if self.capture_writes.contains(index));
             if !self.calls.is_empty()
@@ -2660,20 +2689,21 @@ pub(super) struct NumericLeaf {
     /// The field sites the body reads and stores, in first-use order. A leaf
     /// with none and one result is pure: a typed loop region may call it.
     sites: Box<[FieldSite]>,
-    /// The body reads number upvalues, from `Constant::Upvalue` slots the
-    /// call's entry fills from the called closure. Only a direct call runs
-    /// such a leaf (`State::try_numeric_leaf`); a loop region's call
-    /// declines it, as its leaf evaluators fill only literal constants.
+    /// The body reads number upvalues, from `Constant::Upvalue` slots filled
+    /// from the called closure: by a direct call's entry
+    /// (`State::try_numeric_leaf`), or once per loop region entry or method
+    /// admission into a seed of the binding's own (`State::capture_seed`).
     pub(super) captures: bool,
     /// The callee's frame size, which admission would reserve.
     max_stack: usize,
     /// The constant slots' entry values, from the first constant slot
     /// (`Body::registers.len()`) on: each literal's value, and 0 for an
-    /// upvalue or field slot, which a direct call's entry fills. A region's
-    /// leaf calls (`NumericLeaf::eval`, `run_leaf_fields`) start their
-    /// mirror from this (`NumericLeaf::mirror`) rather than walking the
-    /// constants; a direct call (`State::try_numeric_leaf`) walks them for
-    /// its captures and writes the literals there.
+    /// upvalue or field slot. A region's leaf calls (`NumericLeaf::eval`,
+    /// `run_leaf_fields`) start their mirror from this, or from the
+    /// binding's copy with the captures filled (`State::capture_seed`),
+    /// rather than walking the constants; a direct call
+    /// (`State::try_numeric_leaf`) walks them for its captures and writes
+    /// the literals there.
     seed: Box<[f64]>,
 }
 
@@ -2685,25 +2715,52 @@ impl NumericLeaf {
     /// model.
     ///
     /// An upvalue load is first read as a field receiver. A body that does
-    /// not qualify that way is scanned again reading every upvalue load as
-    /// a number and admitting no field site: `x + y` over a captured `x`.
-    /// Such a leaf reads its captures at the call's entry, so only a direct
-    /// call runs it (`State::try_numeric_leaf`); a loop region's call does
-    /// not (`NumericLeaf::captures`).
+    /// not qualify that way is scanned again reading each upvalue load as a
+    /// number (`x + y` over a captured `x`) unless a field receiver use
+    /// refused on it, in which case the scan is retried with that load bound
+    /// as a receiver (`s.c = k * y`, a captured table `s` beside a captured
+    /// number `k`). Such a leaf reads its number captures once at the call's
+    /// entry (`NumericLeaf::captures`).
     pub(super) fn recognize(bytecode: &Bytecode, cost: &CostState) -> Option<Self> {
         if bytecode.is_vararg {
             return None;
         }
-        Self::recognize_as(bytecode, cost, false).or_else(|| {
-            if bytecode.upvalues.is_empty() {
-                return None;
+        if let Ok(leaf) = Self::recognize_as(bytecode, cost, None) {
+            return Some(leaf);
+        }
+        if bytecode.upvalues.is_empty() {
+            return None;
+        }
+        let mut receiver_loads = Vec::new();
+        // bounded: each retry adds a distinct upvalue load's pc
+        loop {
+            match Self::recognize_as(bytecode, cost, Some(receiver_loads.clone())) {
+                Ok(leaf) => return Some(leaf).filter(|leaf| leaf.captures),
+                Err(Some(pc)) if !receiver_loads.contains(&pc) => receiver_loads.push(pc),
+                Err(_) => return None,
             }
-            Self::recognize_as(bytecode, cost, true)
-                .filter(|leaf| leaf.sites.is_empty() && leaf.captures)
-        })
+        }
     }
 
-    fn recognize_as(bytecode: &Bytecode, cost: &CostState, number_upvalues: bool) -> Option<Self> {
+    /// One recognition attempt. `receiver_loads` is `None` for the scan
+    /// reading every upvalue load as a receiver, else the number scan's
+    /// receiver loads. `Err` carries the load a receiver use asked for.
+    fn recognize_as(
+        bytecode: &Bytecode,
+        cost: &CostState,
+        receiver_loads: Option<Vec<usize>>,
+    ) -> std::result::Result<Self, Option<usize>> {
+        let mut wanted = None;
+        let leaf = Self::recognize_with(bytecode, cost, receiver_loads, &mut wanted);
+        leaf.ok_or(wanted)
+    }
+
+    fn recognize_with(
+        bytecode: &Bytecode,
+        cost: &CostState,
+        receiver_loads: Option<Vec<usize>>,
+        wanted: &mut Option<usize>,
+    ) -> Option<Self> {
         // The body runs to the first `RETURN`, which every forward edge of
         // the body must reach: one past it would run code the plan does not
         // model. An earlier `RETURN 0` (a void guard clause) could be taken
@@ -2719,10 +2776,15 @@ impl NumericLeaf {
             .iter()
             .position(|inst| inst.opcode() == Instr::OP_RETURN)?;
         let mut layout = Layout {
-            number_upvalues,
+            number_upvalues: receiver_loads.is_some(),
+            receiver_loads: receiver_loads.unwrap_or_default(),
             ..Layout::default()
         };
-        let ret_pc = layout.scan(bytecode, cost, 0, Some(end), Mode::Leaf)?;
+        // Only the scan asks for receivers (`Layout::receiver`).
+        let Some(ret_pc) = layout.scan(bytecode, cost, 0, Some(end), Mode::Leaf) else {
+            *wanted = layout.wanted;
+            return None;
+        };
         let ret = *bytecode.code.get(ret_pc)?;
         if ret_pc != end || (!layout.jumps.is_empty() && layout.ops.len() > MAX_CONTROL_LEAF_OPS) {
             return None;
@@ -2778,13 +2840,14 @@ impl NumericLeaf {
         })
     }
 
-    /// A fresh mirror holding the literal constants (`seed`), zero
-    /// elsewhere.
+    /// A fresh mirror holding the constants' entry values (`seed`, the
+    /// leaf's own or a binding's with its captures filled), zero elsewhere.
     #[inline(always)]
-    fn mirror(&self) -> [f64; MIRROR_SLOTS] {
+    fn mirror(&self, seed: &[f64]) -> [f64; MIRROR_SLOTS] {
+        debug_assert_eq!(seed.len(), self.seed.len());
         let mut y = [0.0f64; MIRROR_SLOTS];
         let first = self.body.registers.len();
-        y[first..first + self.seed.len()].copy_from_slice(&self.seed);
+        y[first..first + seed.len()].copy_from_slice(seed);
         y
     }
 }
@@ -2800,6 +2863,11 @@ struct Resolved {
     /// region calling only leaves without fields keeps its resolved callees
     /// small.
     fields: Option<Box<FieldSlots>>,
+    /// The leaf's seed with this callee's number captures filled
+    /// (`State::capture_seed`); `None` for a leaf without captures, which
+    /// starts from its own seed. Per binding, as two closures of one
+    /// runtime may capture different numbers.
+    captured: Option<Box<[f64]>>,
 }
 
 impl Resolved {
@@ -2808,6 +2876,11 @@ impl Resolved {
             .numeric_leaf
             .as_ref()
             .expect("resolve_callees found a leaf plan for every call site")
+    }
+
+    /// The constants' entry values of this binding's calls.
+    fn seed(&self) -> &[f64] {
+        self.captured.as_deref().unwrap_or(&self.leaf().seed)
     }
 }
 
@@ -2825,6 +2898,8 @@ struct RegionMethod {
     /// Each receiver site's last slot, a position hint as a record site's.
     hints: FieldSlots,
     has_fields: bool,
+    /// As `Resolved::captured`, filled at admission.
+    captured: Option<Box<[f64]>>,
 }
 
 impl RegionMethod {
@@ -2833,6 +2908,11 @@ impl RegionMethod {
             .numeric_leaf
             .as_ref()
             .expect("admit_method found a leaf plan")
+    }
+
+    /// The constants' entry values of this method's calls.
+    fn seed(&self) -> &[f64] {
+        self.captured.as_deref().unwrap_or(&self.leaf().seed)
     }
 }
 
@@ -3141,9 +3221,15 @@ impl State {
                             } else {
                                 None
                             };
+                            let seed = callees[usize::from(op.b)]
+                                .as_ref()
+                                .expect("resolve_callees resolved every call site")
+                                .seed();
                             let (result, _) = match fields {
-                                None => callee.eval::<false>(argument),
-                                Some(fields) => self.run_leaf_fields(callee, fields, argument),
+                                None => callee.eval::<false>(seed, argument),
+                                Some(fields) => {
+                                    self.run_leaf_fields(callee, seed, fields, argument)
+                                }
                             };
                             if !fast {
                                 // bounded: one leaf body's charge sites plus its tail charge
@@ -3666,8 +3752,10 @@ impl State {
                         OpKind::Call if CALLS => {
                             let index = usize::from(op.b);
                             let site = &body.calls[index];
-                            let (leaf, fields) = match &callees[index] {
-                                Some(resolved) => (resolved.leaf(), resolved.fields.as_deref()),
+                            let (leaf, seed, fields) = match &callees[index] {
+                                Some(resolved) => {
+                                    (resolved.leaf(), resolved.seed(), resolved.fields.as_deref())
+                                }
                                 None => {
                                     let (_, receiver, entry) = current[index];
                                     let receiver =
@@ -3681,7 +3769,11 @@ impl State {
                                         break 'pass Ok(());
                                     }
                                     let entry = &methods[index][entry];
-                                    (entry.leaf(), entry.has_fields.then_some(&method_slots))
+                                    (
+                                        entry.leaf(),
+                                        entry.seed(),
+                                        entry.has_fields.then_some(&method_slots),
+                                    )
                                 }
                             };
                             let leaf_weight = leaf.body.weight;
@@ -3712,9 +3804,9 @@ impl State {
                             // number passed.
                             let argument = |register: u16| x[at(site.args[usize::from(register)])];
                             let (result, path) = match fields {
-                                None if leaf.body.control => leaf.eval::<true>(argument),
-                                None => leaf.eval::<false>(argument),
-                                Some(fields) => self.run_leaf_fields(leaf, fields, argument),
+                                None if leaf.body.control => leaf.eval::<true>(seed, argument),
+                                None => leaf.eval::<false>(seed, argument),
+                                Some(fields) => self.run_leaf_fields(leaf, seed, fields, argument),
                             };
                             // The leaf's whole weight bounded the segment or
                             // was admitted; the charges made are the path's.
@@ -4048,9 +4140,12 @@ impl State {
             let Some(leaf) = closure.runtime.numeric_leaf.as_ref() else {
                 return false;
             };
-            if leaf.captures || (site.results == 1 && leaf.result.is_none()) {
+            if site.results == 1 && leaf.result.is_none() {
                 return false;
             }
+            let Some(captured) = self.capture_seed(closure, leaf, base) else {
+                return false;
+            };
             // Parameter 0 of a method call is the receiver, a table.
             let skip = usize::from(site.callee.method());
             let arguments = site.args.len();
@@ -4095,9 +4190,46 @@ impl State {
                 runtime: Arc::clone(&closure.runtime),
                 receiver,
                 fields,
+                captured,
             });
         }
         self.region_keys_disjoint(body, frame, callees)
+    }
+
+    /// `leaf`'s seed with each number capture of `closure` filled in, read
+    /// once for a loop region's calls of it: `Some(None)` for a leaf without
+    /// captures, `None` (decline) when a capture is not a number or is open
+    /// on a stack slot at or above `open_below`, the region frame's base.
+    ///
+    /// Why one read serves every call of the run: a body with calls writes
+    /// no upvalue (`Layout::finish`), a leaf writes only table slots, and the
+    /// region writes only its own frame's registers, at or above the base.
+    /// So no cell, closed or open below the base, changes while the region
+    /// runs, even one shared with other closures or capture indices, and
+    /// the callee itself is fixed for the run.
+    fn capture_seed(
+        &self,
+        closure: &super::object::Closure,
+        leaf: &NumericLeaf,
+        open_below: usize,
+    ) -> Option<Option<Box<[f64]>>> {
+        if !leaf.captures {
+            return Some(None);
+        }
+        let mut seed = leaf.seed.clone();
+        // bounded: at most MIRROR_SLOTS constants
+        for (value, &(_, constant)) in seed.iter_mut().zip(leaf.body.constants.iter()) {
+            if let Constant::Upvalue(index) = constant {
+                let &uv_ref = closure.upvalues.as_slice().get(usize::from(index))?;
+                let cell = match self.upvalue_pool.get(uv_ref) {
+                    Upvalue::Open(stack_idx) if *stack_idx < open_below => self.stack[*stack_idx],
+                    Upvalue::Open(_) => return None,
+                    Upvalue::Closed(value) => *value,
+                };
+                *value = cell.as_num()?;
+            }
+        }
+        Some(Some(seed))
     }
 
     /// The keys some resolution of the region relies on: every method key
@@ -4212,9 +4344,10 @@ impl State {
         let closure = self.heap.closure_of(method)?;
         let runtime = &closure.runtime;
         let leaf = runtime.numeric_leaf.as_ref()?;
-        if leaf.captures || (site.results == 1 && leaf.result.is_none()) {
+        if site.results == 1 && leaf.result.is_none() {
             return None;
         }
+        let captured = self.capture_seed(closure, leaf, base)?;
         let arguments = site.args.len();
         let parameters_are_arguments =
             leaf.body
@@ -4268,6 +4401,7 @@ impl State {
             keys,
             hints: [None; MAX_FIELD_SITES],
             has_fields: !leaf.sites.is_empty(),
+            captured,
         })
     }
 
@@ -4744,11 +4878,12 @@ impl State {
     fn run_leaf_fields(
         &mut self,
         leaf: &NumericLeaf,
+        seed: &[f64],
         fields: &[Option<(TablePtr, SlotRef)>; MAX_FIELD_SITES],
         argument: impl Fn(u16) -> f64,
     ) -> (f64, LeafPath) {
         let body = &leaf.body;
-        let mut y = leaf.mirror();
+        let mut y = leaf.mirror(seed);
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
@@ -4925,10 +5060,14 @@ impl NumericLeaf {
     #[inline(always)]
     /// `CONTROL` must be the body's `control`: compiled apart, so a
     /// straight-line body keeps its loop free of the branch arms.
-    fn eval<const CONTROL: bool>(&self, argument: impl Fn(u16) -> f64) -> (f64, LeafPath) {
+    fn eval<const CONTROL: bool>(
+        &self,
+        seed: &[f64],
+        argument: impl Fn(u16) -> f64,
+    ) -> (f64, LeafPath) {
         debug_assert_eq!(CONTROL, self.body.control);
         let body = &self.body;
-        let mut y = self.mirror();
+        let mut y = self.mirror(seed);
         // bounded: at most MIRROR_SLOTS registers
         for (slot, &register) in body.registers.iter().enumerate() {
             if body.guards & (1 << slot) != 0 {
@@ -5346,12 +5485,29 @@ mod tests {
         assert!(leaf(
             "local x, z = 1, 2 local function f(y) local a = y if y < 0 then a = x end return a + z end"
         ));
-        // A capture used as a number and one used as a receiver together,
-        // or one stored through, are no leaf.
-        assert!(!leaf(
+        // A capture used as a number beside a receiver, captured or a
+        // parameter, is a leaf: the receiver load is bound on a retry.
+        assert!(leaf(
             "local x, s = 1, {} local function f(y) s.c = x + y end"
         ));
+        assert!(leaf("local k = 2 local function f(t) return t.x * k end"));
+        assert!(leaf(
+            "local k, s = 2, {} local function f(y) s.c = k * y return s.c end"
+        ));
+        // Each load is classified apart: a second load of a receiver read
+        // as a number plans a number capture, which the call's entry
+        // declines on a table. A capture stored through is no leaf.
+        assert!(leaf("local s = {} local function f(y) return s.c + s end"));
         assert!(!leaf("local x = 1 local function f(y) x = y return y end"));
+        // A receiver load's register reaching a numeric read past a join
+        // on a path that skips the number write.
+        // (Both scans: a captured number, then a literal.)
+        assert!(!leaf(
+            "local s, k = {}, 2 local function f(a, b) a = s a.c = k if b > 0 then a = 7 end return a end"
+        ));
+        assert!(!leaf(
+            "local s = {} local function f(a, b) a = s a.c = 2 if b > 0 then a = 7 end return a end"
+        ));
         for source in [
             // A receiver used as a number, stored, or returned.
             "local function f(t) t.x = t.x + t end",

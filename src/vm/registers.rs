@@ -560,6 +560,17 @@ impl State {
     /// numbers and number captures runs as a numeric leaf
     /// (`State::try_numeric_leaf`), and a never-written local is captured
     /// by value, so creating its closure opens and closes no shared cell.
+    ///
+    /// A value capture still takes a pool cell. Storing the value inline in
+    /// the capture list was weighed on 2026-12-01 and refused unmeasured: a
+    /// `Value` descriptor carries no immutability invariant (the verifier
+    /// admits a `SET_UPVAL` on one from a snapshot), and a nested closure
+    /// capturing it through `UpvalueDesc::Upvalue` shares the cell, so the
+    /// inline form needs a read-only proof over the whole forwarding chain
+    /// or promotion to a cell, plus a new `Captures` and save encoding. The
+    /// instrumented `closure` probe put `UpvaluePool::alloc` at 2.6 percent,
+    /// which bounds neither the saving nor a wall-clock gain; reopen with a
+    /// workload whose closures capture by value in churn.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
     pub(super) fn reg_closure(&mut self, frame: &Frame, dst: usize, nested: u16) -> Result<()> {

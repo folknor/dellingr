@@ -130,6 +130,8 @@ replays.
 - A direct call to a small numeric function that reads captured numbers
   (`function(y) return x + y end`) runs without an activation, and creating
   a closure over never-written locals opens and closes no shared cell.
+  Typed loop regions call such functions too, including ones that also read
+  or update fields (`return t.x * k`, `s.c = k * y`).
 - Lua values are eight bytes, halving stack and table storage.
 - Field reads check the key's last-known position before a full lookup, and
   multi-level `__index` routes are cached.

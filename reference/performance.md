@@ -938,6 +938,30 @@ cfdc47594a8346a69bb3a66d38917c2a):
 | `factory_closure` | 4.3-4.4 s | 4.2 s |
 | `closed_mode` | 4.2 s | 4.2 s |
 
+## Captured-number leaves called from typed loop regions, 2026-12-01
+
+A loop region now calls a leaf that reads number captures: each binding
+(a resolved call site, a method cache entry) reads the callee's captures
+once, at the region's entry or the method's admission, into a seed of
+its own (`State::capture_seed`), declining on a non-number or on a cell
+open on the region's frame. A body with calls writes no upvalue, so no
+cell can change during the run. A leaf may also mix number captures with
+field receivers (`return t.x * k`, `s.c = k * y`): the number scan of
+`NumericLeaf::recognize` retries with each upvalue load that a receiver
+use asked for bound as a receiver. No registered workload has either
+shape, so neither is measured.
+
+A value capture still takes a pool cell. Storing it inline in the
+capture list was refused unmeasured: a `Value` descriptor carries no
+immutability invariant (the verifier admits a `SET_UPVAL` on one from a
+snapshot), and a nested closure capturing it through
+`UpvalueDesc::Upvalue` shares the cell, so an inline value would need a
+read-only proof over the whole forwarding chain or promotion to a cell,
+plus a new `Captures` and save encoding. The instrumented `closure`
+probe at fc3d0bb put `UpvaluePool::alloc` at 2.6 percent of its time,
+which bounds neither the saving (marking and the read's dependent load
+are not in it) nor a wall-clock gain.
+
 ## The `FOR_LOOP` charge on `closure`, 2026-11-30
 
 Cost model 9 (cde2246) made `FOR_LOOP` charge `Add`. A three-round matched

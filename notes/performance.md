@@ -276,25 +276,6 @@ Admitting a sequence whose last positive event crosses (refused at
 actually taken (a per-arm weight, or the compare length the scan reaches).
 Worth building only if an edge-of-budget workload shows it.
 
-## PERF-016 - Residue of value captures and captured-number leaves
-
-Left by the commit that captured never-written locals by value and made
-captured-number functions numeric leaves (`closure` 1.9-2.0 s to 1.2-1.3 s):
-
-- A typed loop region does not call a leaf that reads number captures
-  (`NumericLeaf::captures`): its leaf evaluators fill only literal
-  constants. Filling `Constant::Upvalue` slots at region entry needs the
-  callee closure's cells and the region's own written cells kept disjoint.
-  Build when a registered workload calls such a closure from a typed loop.
-- A leaf mixing a number capture with a field receiver is not recognized
-  (the number-capture scan admits no field site). A receiver load would
-  have to clear the register's numeric facts, as `Layout::truth_test` does.
-- A value capture still takes a pool cell: storing the value inline in the
-  closure's capture list would drop the pool slot, its sweep and the
-  indirection, at the cost of a capture-kind test on every upvalue read
-  and a new `Captures` and save encoding. Measure pool traffic on
-  `factory_closure`-like churn first.
-
 ## Accounts added to existing entries
 
 This hunt's account of these mechanisms went into the entry already filed for
