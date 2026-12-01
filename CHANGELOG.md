@@ -124,8 +124,9 @@ replays.
 
 - Typed loop regions: numeric `for` and `ipairs` loops whose bodies do number
   arithmetic, field reads and updates on records, comparisons, truth tests of
-  fields, calls to simple numeric functions and methods, and captured-number
-  reads and writes run without per-instruction dispatch. Anything the region
+  fields, calls to simple numeric functions and methods, captured-number
+  reads and writes, and string, nil and truth tests of values the loop never
+  changes (`if mode == "wrap" then`) run without per-instruction dispatch. Anything the region
   cannot handle hands back to ordinary dispatch at that instruction.
 - A direct call to a small numeric function that reads captured numbers
   (`function(y) return x + y end`) runs without an activation, and creating

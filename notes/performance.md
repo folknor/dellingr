@@ -13,26 +13,21 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-Findings of the 2026-11-30 performance hunt, which followed the cost model 9
-event schedule (commits d549c6e, 10dfaaa, cde2246). A matched A/B against
-f4ffa82 on bygg (invocation 58219568, three rounds) showed `constants` +40%,
-`gsub_replace` +15%, `closure` +10% and `patterns` +8%. Eight hunters, two per
-scope (Claude Opus 5.5 and codex `write-l3`), on four scopes: literal
-arithmetic without folding, string and pattern charging, the closure
-workload, and the cost machinery. Source-only: nothing was built or
-measured, and every payoff is a hypothesis. "Rewrite" and "local" are the
-hunters' own classifications. Where two hunters proposed different
-redesigns for one bottleneck, the entry records both.
+Findings filed by later work, after the 2026-11-30 hunt's entries closed.
 
-## PERF-005 - Literal arithmetic re-evaluated in control and call regions
+## PERF-019 - Canonical `repeat` twin faster than the keyed-record region
 
-Raised by both literal hunters; narrowed by the value program
-(`FastPass` in `src/vm/numeric_loop.rs`), which evaluates literal
-operations once per entry for straight-line loop regions without calls.
-
-**Residue:** bodies run by `run_control_region` (branches, indexed reads,
-records, nested loops) and straight-line bodies with leaf calls still
-evaluate literal chains every pass, and `NumericLeaf` bodies every call.
-These passes have mid-pass exits, so a value program there needs every
-register materialized at each exit point (a segment rule), not only at the
-pass end. Build it when a registered workload spends time on such a body.
+`column_key` (numeric `for`; its inner `sum = sum + us[i][key]` loop runs
+as a typed region) and `key_sweep` (the same kernel spelled with `repeat`,
+so canonical dispatch throughout) were run back to back on bdac62a, bygg,
+`brokkr bench wall`, best of 3 (runs 5b77ebc4 and ea4bb414): 50.8 us per
+kernel for `column_key` (50.80 ms warm per `_bench` at K = 1000) against
+48.4 us for `key_sweep` (53.26 ms at K = 1100), about 5% less time on the
+canonical spelling. The two differ in loop-control bytecode at all three
+levels, so this is a full-kernel comparison, not an isolated cost of the
+region runner. A candidate mechanism: the region's record read takes its
+own slot path (`State::record_slot`) instead of the canonical `GET_TABLE`
+key-position hint that `key_sweep` probes, plus a region entry (mirror
+load, key resolution) for each 64-iteration inner loop. Profile both at
+hotpath scale before choosing between a hint in the region's slot path and
+a minimum trip count for entering.

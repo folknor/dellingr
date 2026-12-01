@@ -8,7 +8,9 @@
 //!   tables, read a record (a table element) per iteration whose number
 //!   fields it reads (by name, or by a string key held in a register the
 //!   body never writes, `us[i][key]`) and stores, branch on the truthiness
-//!   of any of its fields (`if u.alive then`), call a method of that record, and hold
+//!   of any of its fields (`if u.alive then`), test a value it never changes
+//!   (`if mode == "wrap" then`, decided once per entry: `DecidedTest`), call a
+//!   method of that record, and hold
 //!   nested numeric loops (`State::run_control_region`). A generic `for`
 //!   over the `ipairs` iterator with one or two variables runs as such a
 //!   region too, its pass ending in the iterator's step instead of
@@ -39,11 +41,12 @@
 //!   give numbers out, and nothing else runs while the region does: no
 //!   other call, allocation or handler, and no store but a number into a
 //!   slot already live (a field leaf's, a record's, or a number upvalue's
-//!   cell; see the upvalue item below). A record field's truth test is
-//!   the one operation that leaves a register holding something other
-//!   than a number or a record: it writes the field's value to the stack
-//!   as canonical dispatch does, and that register leaves the mirror's
-//!   publication until a number write (`Layout::record_test`). The
+//!   cell; see the upvalue item below). A record field's truth test and a
+//!   decided test's fused upvalue load are the operations that leave a
+//!   register holding something other than a number or a record: each
+//!   writes the value to the stack as canonical dispatch does, and that
+//!   register leaves the mirror's publication until a number write
+//!   (`Layout::record_test`, `DecidedTest`). The
 //!   only foreign code is the back-edge checkpoint
 //!   (`State::poll_gc_checkpoint`), which polls the interrupt and may
 //!   collect, and runs no Lua or host code. A guard at entry on every
@@ -284,6 +287,8 @@ struct Body {
     /// register the test writes its value to, and that register's mirror
     /// slot when the body also writes it as a number. Empty for a leaf.
     tests: Box<[(u16, Option<u8>)]>,
+    /// A loop's decided tests, by `Decided` operand `b`. Empty for a leaf.
+    decided: Box<[DecidedTest]>,
     /// A loop's nested numeric loops, by `Prep` order. Empty for a leaf.
     inner: Box<[InnerLoop]>,
     /// A loop's written upvalues: each one's constant mirror slot and
@@ -335,6 +340,20 @@ struct Body {
 /// The charges are the body's own (`Body::weight`, `Body::record_charges`)
 /// and a pass that does not fit runs `Body::ops` with its per-operation
 /// charges, so no charge, cursor or refusal moves.
+///
+/// Control and call bodies (`State::run_control_region`, call passes) and
+/// numeric leaves have no value program, on purpose (weighed 2026-12-01):
+/// no registered workload spends material time on literal work in such a
+/// body (`constants` is the one workload with literal chains, and it is
+/// straight-line), and control regions run record bodies near the speed of
+/// canonical dispatch, so the literal ops are not where their time goes.
+/// Were one built, it owes less than "every register materialized at every
+/// segment boundary": a partial exit owes the completed prefix's registers
+/// and charges, a collection the canonical root set (published numbers may
+/// stay stale through a checkpoint, as they do now), and an admitted leaf
+/// has no mid-body handoff. A leaf value program would also need
+/// docs/budget.md's per-entry reuse sentence, which names loop regions only,
+/// to cover it.
 #[derive(Debug)]
 struct FastPass {
     prologue: Box<[LoopOp]>,
@@ -582,6 +601,79 @@ impl SiteKey {
     }
 }
 
+/// Decided tests one loop body may hold.
+const MAX_DECIDED: usize = 8;
+
+/// A free raw test of a value the region never changes, decided once per
+/// entry (`OpKind::Decided`): `BR_EQ_RS`, `BR_NE_RS`, `BR_EQ_NIL`,
+/// `BR_NE_NIL`, `TEST_FALSE` or `TEST_TRUE`, either on a register the body
+/// never writes or fused after `GET_UPVAL r u` of an upvalue the body never
+/// writes (the `closed_mode` shape, `if mode == "wrap" then`).
+///
+/// Exact because nothing a region runs can change the tested value: the
+/// register goes through the receiver check (`Layout::finish`: never
+/// written, cleared, a loop control or a method destination), and the
+/// upvalue is no written capture index and, checked at entry, shares its
+/// cell with none (`State::decide_tests`), since the mirror holds a written
+/// cell's value until the exit. Leaves never write an upvalue, and the
+/// back-edge checkpoint runs no Lua or host code. The tests are free and
+/// raw (no metamethod, no error), so canonical dispatch would take the
+/// same edge on every pass. The fused load's register is a definition: the
+/// runner writes the value there on every pass, as `GET_UPVAL` leaves it,
+/// and clears its mirror slot's written and published bits as a record
+/// truth test does, so every checkpoint and exit sees canonical roots.
+#[derive(Clone, Copy, Debug)]
+struct DecidedTest {
+    source: Receiver,
+    test: RawTest,
+    /// Form `GET_UPVAL r u; test r`: the register `r` and its mirror slot,
+    /// if a number write gave it one.
+    register: Option<(u16, Option<u8>)>,
+}
+
+/// The raw test a decided operation makes, as the dispatch loop makes it.
+#[derive(Clone, Copy, Debug)]
+enum RawTest {
+    /// `BR_EQ_RS`: jumps unless the value is the string literal.
+    EqStr(u16),
+    /// `BR_NE_RS`: jumps when the value is the string literal.
+    NeStr(u16),
+    /// `BR_EQ_NIL`: jumps unless the value is nil.
+    EqNil,
+    /// `BR_NE_NIL`: jumps when the value is nil.
+    NeNil,
+    /// `TEST_FALSE`: jumps when the value is falsy.
+    False,
+    /// `TEST_TRUE`: jumps when the value is truthy.
+    True,
+}
+
+impl RawTest {
+    fn decode(inst: Instr) -> Option<Self> {
+        Some(match inst.opcode() {
+            Instr::OP_BR_EQ_RS => RawTest::EqStr(inst.b()),
+            Instr::OP_BR_NE_RS => RawTest::NeStr(inst.b()),
+            Instr::OP_BR_EQ_NIL => RawTest::EqNil,
+            Instr::OP_BR_NE_NIL => RawTest::NeNil,
+            Instr::OP_TEST_FALSE => RawTest::False,
+            Instr::OP_TEST_TRUE => RawTest::True,
+            _ => return None,
+        })
+    }
+
+    /// Whether the test's branch is taken for `value`.
+    fn taken(self, value: Val, frame: &Frame) -> bool {
+        match self {
+            RawTest::EqStr(k) => value != frame.literal(k),
+            RawTest::NeStr(k) => value == frame.literal(k),
+            RawTest::EqNil => !value.is_nil(),
+            RawTest::NeNil => value.is_nil(),
+            RawTest::False => !value.truthy(),
+            RawTest::True => value.truthy(),
+        }
+    }
+}
+
 /// Calls one loop body may make to numeric leaves.
 const MAX_CALLS: usize = 4;
 
@@ -783,6 +875,11 @@ enum OpKind {
     /// answers the miss. Writes no mirror slot: `d`'s, if it has one, stops
     /// being the value to publish (`Layout::record_test`).
     RecordTest(bool),
+    /// A loop's decided test `b` (`Body::decided`): writes the fused load's
+    /// value to its register on the stack, if it has one, and continues at
+    /// operation index `a` when the entry found the branch taken. Writes no
+    /// mirror slot.
+    Decided,
     /// A loop's store of slot `c` into the live slot of record site `b`,
     /// exiting to canonical dispatch before its charge when the key is not
     /// live there. Writes no mirror slot.
@@ -908,6 +1005,9 @@ struct Layout {
     record_sites: Vec<RecordSite>,
     /// The destination register of each record truth test, by test index.
     tests: Vec<u16>,
+    /// Decided tests: the tested source, the test, and a fused load's
+    /// register.
+    decided: Vec<(Receiver, RawTest, Option<u16>)>,
     /// The operation index each scanned instruction starts, by pc.
     op_at: Vec<(usize, usize)>,
     /// Branch and jump operations with their target pcs, resolved to
@@ -1372,6 +1472,51 @@ impl Layout {
         })
     }
 
+    /// A decided raw test (`DecidedTest`) at `pc` of `source`, in a loop
+    /// body ending at `end`; with `register`, the fused `GET_UPVAL` before
+    /// it defines that register. Its facts die before the edge is pushed,
+    /// as `Layout::record_test` kills its destination's, so a number read
+    /// of it on any path from here refuses until a number write; an edge
+    /// into the test half of a fused pair stays pending, which refuses.
+    fn decided_test(
+        &mut self,
+        source: Receiver,
+        register: Option<u16>,
+        test: Instr,
+        pc: usize,
+        end: Option<usize>,
+    ) -> Option<LoopOp> {
+        const {
+            assert!(Instr::fixed_charge(Instr::OP_BR_EQ_RS).is_none());
+            assert!(Instr::fixed_charge(Instr::OP_BR_NE_RS).is_none());
+            assert!(Instr::fixed_charge(Instr::OP_BR_EQ_NIL).is_none());
+            assert!(Instr::fixed_charge(Instr::OP_BR_NE_NIL).is_none());
+            assert!(Instr::fixed_charge(Instr::OP_TEST_FALSE).is_none());
+            assert!(Instr::fixed_charge(Instr::OP_TEST_TRUE).is_none());
+        }
+        let raw = RawTest::decode(test)?;
+        if self.decided.len() >= MAX_DECIDED {
+            return None;
+        }
+        if let Some(register) = register {
+            if self.untouchable(register) {
+                return None;
+            }
+            let bit = 1u64 << self.fact(register)?;
+            self.cur.must &= !bit;
+            self.cur.safe &= !bit;
+            self.overwritten(register)?;
+        }
+        self.branch(pc, test.sj(), end)?;
+        self.decided.push((source, raw, register));
+        Some(LoopOp {
+            kind: OpKind::Decided,
+            a: 0,
+            b: (self.decided.len() - 1) as u8,
+            c: 0,
+        })
+    }
+
     /// `GET_GLOBAL r k`, `GET_UPVAL r u` or a method lookup loading a
     /// callee into `r` (and a method's receiver into `r + 1`). Off under
     /// fault injection, whose call-depth and stack-space sites count every
@@ -1666,6 +1811,47 @@ impl Layout {
                             b,
                             c: 0,
                         }
+                    }
+                    // `GET_UPVAL r u` then a raw test of `r`, both inside
+                    // the body and both free: decided once per entry
+                    // (`DecidedTest`).
+                    Instr::OP_GET_UPVAL
+                        if fields
+                            && end.is_some_and(|end| pc + 1 < end)
+                            && code.get(pc + 1).is_some_and(|test| {
+                                RawTest::decode(*test).is_some() && test.a() == inst.a()
+                            }) =>
+                    {
+                        const {
+                            assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
+                        }
+                        let test = code[pc + 1];
+                        let op = self.decided_test(
+                            Receiver::Upvalue(inst.b()),
+                            Some(inst.a()),
+                            test,
+                            pc + 1,
+                            end,
+                        )?;
+                        self.ops.push(op);
+                        self.charges.push((pc + 2, 0));
+                        pc += 2;
+                        continue;
+                    }
+                    // A raw test of a register the body never writes.
+                    Instr::OP_BR_EQ_RS
+                    | Instr::OP_BR_NE_RS
+                    | Instr::OP_BR_EQ_NIL
+                    | Instr::OP_BR_NE_NIL
+                    | Instr::OP_TEST_FALSE
+                    | Instr::OP_TEST_TRUE
+                        if fields =>
+                    {
+                        if self.untouchable(inst.a()) {
+                            return None;
+                        }
+                        self.receivers.push(inst.a());
+                        self.decided_test(Receiver::Register(inst.a()), None, inst, pc, end)?
                     }
                     // `GET_UPVAL r u; GET_FIELD r r k`, both inside the body.
                     Instr::OP_GET_UPVAL
@@ -2235,6 +2421,25 @@ impl Layout {
                 return None;
             }
         }
+        // A decided test's upvalue is no written capture index; a shared
+        // cell is checked at entry (`State::decide_tests`).
+        if self.decided.iter().any(|&(source, _, _)| {
+            matches!(source, Receiver::Upvalue(index) if self.capture_writes.contains(&index))
+        }) {
+            return None;
+        }
+        let decided = self
+            .decided
+            .iter()
+            .map(|&(source, test, register)| DecidedTest {
+                source,
+                test,
+                register: register.map(|register| {
+                    let slot = self.registers.iter().position(|&r| r == register);
+                    (register, slot.map(mirror_slot))
+                }),
+            })
+            .collect::<Vec<_>>();
         let control = self.force_control
             || !self.jumps.is_empty()
             || !self.indexed.is_empty()
@@ -2374,6 +2579,7 @@ impl Layout {
                 records: records.into_boxed_slice(),
                 record_sites: self.record_sites.into_boxed_slice(),
                 tests: tests.into_boxed_slice(),
+                decided: decided.into_boxed_slice(),
                 inner: self.inner.into_boxed_slice(),
                 captures: captures.into_boxed_slice(),
                 control,
@@ -3477,6 +3683,10 @@ impl State {
             };
             *table = Some(ptr);
         }
+        let mut decided = [(Val::NIL, false); MAX_DECIDED];
+        if !self.decide_tests(body, frame, &mut decided) {
+            return Ok(());
+        }
         let mut keys = [Val::NIL; MAX_RECORD_SITES];
         if RECORDS && !self.resolve_record_keys(body, frame, &mut keys) {
             return Ok(());
@@ -3675,6 +3885,22 @@ impl State {
                                 published &= !(1 << slot);
                             }
                             if value.truthy() == truthy {
+                                k = usize::from(op.a);
+                            }
+                        }
+                        OpKind::Decided => {
+                            let index = usize::from(op.b) % MAX_DECIDED;
+                            let (value, taken) = decided[index];
+                            if let Some((register, slot)) = body.decided[index].register {
+                                // The fused load's value, as `GET_UPVAL`
+                                // leaves it, and no number publishes over it.
+                                self.stack[base + usize::from(register)] = value;
+                                if let Some(slot) = slot {
+                                    written &= !(1 << slot);
+                                    published &= !(1 << slot);
+                                }
+                            }
+                            if taken {
                                 k = usize::from(op.a);
                             }
                         }
@@ -4559,6 +4785,41 @@ impl State {
         true
     }
 
+    /// Read each decided test's value and decide its branch into `decided`
+    /// (`DecidedTest`). `false` declines the region: a tested upvalue
+    /// shares its cell with an upvalue the body writes, whose value the
+    /// mirror holds until the exit, so the cell would not stay the value
+    /// canonical dispatch reads on each pass.
+    fn decide_tests(
+        &self,
+        body: &Body,
+        frame: &Frame,
+        decided: &mut [(Val, bool); MAX_DECIDED],
+    ) -> bool {
+        let upvalues = frame.upvalues.as_slice();
+        let base = frame.stack_bottom;
+        // bounded: at most MAX_DECIDED tests
+        for (out, test) in decided.iter_mut().zip(&body.decided) {
+            let value = match test.source {
+                Receiver::Upvalue(index) => {
+                    let cell = upvalues[usize::from(index)];
+                    // bounded: at most MIRROR_SLOTS written upvalues
+                    if body
+                        .captures
+                        .iter()
+                        .any(|&(_, written)| upvalues[usize::from(written)] == cell)
+                    {
+                        return false;
+                    }
+                    self.upvalue_value(upvalues, index)
+                }
+                Receiver::Register(register) => self.stack[base + usize::from(register)],
+            };
+            *out = (value, test.test.taken(value, frame));
+        }
+        true
+    }
+
     /// Write each upvalue `body` wrote back to its cell, at the region's
     /// exit. Only the exit publishes them: the cell held a number at entry
     /// and the region writes only numbers, so a checkpoint's collection
@@ -5060,8 +5321,8 @@ fn eval(op: &LoopOp, x: &[f64; MIRROR_SLOTS]) -> f64 {
         // Calls and loads are run by the region loop, and field reads and
         // stores by a field leaf, never through here.
         // Branches and jumps by `run_control_region` and the leaf
-        // runners, truth tests by a field leaf, indexed reads and records
-        // only by `run_control_region`.
+        // runners, truth tests by a field leaf, indexed reads, records and
+        // decided tests only by `run_control_region`.
         OpKind::Copy
         | OpKind::Load
         | OpKind::Call
@@ -5075,6 +5336,7 @@ fn eval(op: &LoopOp, x: &[f64; MIRROR_SLOTS]) -> f64 {
         | OpKind::Bind
         | OpKind::RecordRead
         | OpKind::RecordTest(_)
+        | OpKind::Decided
         | OpKind::RecordStore
         | OpKind::Prep
         | OpKind::Step => lhs,
@@ -5195,6 +5457,30 @@ mod tests {
     fn ipairs_regions(source: &str) -> usize {
         let chunk = crate::compiler::compile(source, None).expect("compiles");
         NumericLoops::new(&chunk.nested[0], &cost()).ipairs.len()
+    }
+
+    #[test]
+    fn regions_decide_raw_tests_of_values_they_never_change() {
+        // An upvalue string mode beside written number captures. Fault
+        // injection refuses every upvalue load that could be a callee, the
+        // number captures' included, so there the loop stays canonical.
+        let upvalue_mode = "local s, m = 0, 'w' local function f() for i = 1, 9 do s = s + i if m == 'w' and s > 5 then s = s - 5 end end end";
+        assert_eq!(
+            regions(upvalue_mode),
+            usize::from(!cfg!(feature = "fault-injection")),
+            "{upvalue_mode}"
+        );
+        // A register mode, a nil test and a truth test.
+        let register_mode = "local function f(m, t) local s = 0 for i = 1, 9 do if m ~= 'x' then s = s + 1 end if t == nil then s = s - 1 end if m then s = s * 2 end end end";
+        assert_eq!(regions(register_mode), 1, "{register_mode}");
+        for source in [
+            // A tested register the body writes.
+            "local function f(m) local s = 0 for i = 1, 9 do if m == 'x' then s = 1 end m = i end end",
+            // A tested upvalue the body writes.
+            "local m = 0 local function f() local s = 0 for i = 1, 9 do if m == nil then s = 1 end m = i end end",
+        ] {
+            assert_eq!(regions(source), 0, "{source}");
+        }
     }
 
     #[test]

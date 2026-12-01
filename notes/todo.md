@@ -90,6 +90,13 @@ stored history).
   typed loop region, and the dispatch field site reads the cached position
   in any receiver anyway; `wide_sweep` is the workload for that hint.
   `examples/fields/same_obj_read.lua` repeats the description.
+- `examples/numerics/closed_mode.lua` says its string mode test makes a
+  typed loop region decline the loop, and `closed_tally.lua` calls it "the
+  same tally in a loop the region declines". A region now decides the test
+  of the unwritten capture once per entry (`DecidedTest` in
+  `src/vm/numeric_loop.rs`), so both loops run as regions and
+  `closed_mode` measures the region with a decided branch, not
+  per-instruction upvalue dispatch.
 - `examples/calls/method_polymorphic.lua` says the classes outnumber the
   method cache's two entries per site; its kernel runs in typed loop
   regions, whose per-run cache keys up to eight metatables.
@@ -424,23 +431,27 @@ stream for every function was refused (reasoning at the `BytecodeRuntime`
 doc in `src/vm.rs`). What they do not take, each worth building only when
 a registered workload spends time there:
 
-- Loops that are not numeric `for` or `ipairs`. `wide_sweep` (a `while`
-  with `sum = sum + r.x + r.vy + r.hp + r.level`) and `key_sweep` (a
-  `repeat` with `sum = sum + us[i][key]`, whose numeric-`for` twin
-  `column_key` already runs its inner loop as a region) are registered
-  and run canonically. Removing register bounds checks saved 6% and 5% on
-  them at 4495fca (bygg), so register traffic is measurable there.
-- `closed_mode`: the `mode == "wrap"` string compare on an unwritten
-  capture stops the numeric region; an entry guard on that capture's
-  value would target it (`closed_tally` shows mirrored number captures
-  pay).
+- Loops that are not numeric `for` or `ipairs`. Worth building for a
+  `while` or `repeat` loop whose body is the work a region removes most of:
+  number and captured-number arithmetic (`closed_tally` runs in 3.8 s as a
+  region against 6.8 s canonically), not record reads. The registered
+  `while`/`repeat` workloads are the other kind and were written to stay
+  canonical: `wide_sweep` and `key_sweep` probe the GET_FIELD and
+  GET_TABLE key-position hints. On bdac62a (bygg) `key_sweep` ran its
+  kernel about 5% faster than `column_key`, its numeric-`for` twin whose
+  inner loop is a region (a full-kernel comparison; notes/performance.md
+  has the numbers). A region for either form owes its own head and tail:
+  zero trips for `while`, the body before the test for `repeat`, and the
+  real backward transfer's checkpoint and cursor, never a `FOR_LOOP` tail.
 - Record stores, three separate gaps: a direct store to an invariant
   receiver (a field leaf store is already admitted; `same_obj_write`
   exercises the direct one), a dynamic-key `SET_TABLE`, and a non-number
   store to a live record field.
-- Branches: a bare register `TEST` (the `if e then ... e.x end` tombstone
-  idiom), and string or nil compares. A raw-present literal record field
-  is truth-tested whatever its type; a missing or inherited one exits.
+- Branches: a bare `TEST`, string or nil compare of a value the body
+  changes (the `if e then ... e.x end` tombstone idiom on a per-pass
+  record). Such tests of a value the region never changes are decided at
+  entry (`DecidedTest`). A raw-present literal record field is
+  truth-tested whatever its type; a missing or inherited one exits.
 - Calls: `f(g(x))` declines even when both are leaves (the runner tracks
   one pending callee and an inner exit would have to restore the outer
   binding); a local-register callee is outside the region call shapes

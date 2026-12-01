@@ -1551,6 +1551,21 @@ layout of the shared control runner. The gain is small because canonical
 dispatch of this kernel is already close to the region: about 29 us against
 27 us per kernel call in the warm phase.
 
+## Tests of values a region never changes, 2026-12-01
+
+A raw string, nil or truth test (`BR_EQ_RS`, `BR_NE_RS`, `BR_EQ_NIL`,
+`BR_NE_NIL`, `TEST_FALSE`, `TEST_TRUE`) of a register the body never writes,
+or of an upvalue it never writes loaded just before, is decided once per
+region entry (`DecidedTest` in `src/vm/numeric_loop.rs`). `closed_mode`
+(`if mode == "wrap" and sum > limit then` over closed captures) ran
+canonically before and now runs as a region. `brokkr bench wall`, best of
+3, bygg: 4.0 s at bdac62a (a `--commit` build) against 3.1 s for the
+landing change's live tree, with `closed_tally` (the same tally without
+the mode test, a region before and after) at 3.3 s in the same session.
+The pair is unmatched (live tree against a `--commit` build); the delta
+is far outside the layout spread recorded under "Code-alignment recipe
+sweeps".
+
 ## The session's `object_fields` deltas, re-measured, 2026-11-24
 
 Both `object_fields` slowdowns above (the forward-branch leaves and the

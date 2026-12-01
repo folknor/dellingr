@@ -475,6 +475,71 @@ fn numeric_loop_region_with_branches_matches_canonical_dispatch_at_every_budget(
     }
 }
 
+/// Raw tests of values the loop never changes, decided once per region
+/// entry: a captured string mode tested after its load (the `closed_mode`
+/// shape), a local mode register, a nil test and a truth test, with the
+/// modes switched between rounds so each edge is taken in some entry. The
+/// tally lives in closed-over captures the loop writes, and `ys` misses
+/// past 25 into `__index`, which exits mid-body to canonical dispatch.
+fn decided_region_program(twin: &str) -> String {
+    format!(
+        r#"
+        local up = 0
+        local ys = setmetatable({{}}, {{ __index = function(_, key) return key * 2 end }})
+        for i = 1, 25 do ys[i] = 31 - i end
+        local sum, wraps, limit, mode = 0.5, 0, 97, "wrap"
+        function run()
+            sum, wraps = 0.5, 0
+            peek = function() return sum, wraps, limit end
+            local function step(local_mode, flag, gone)
+                arm()
+                for i = 1, 30 do
+                    sum = sum + i + ys[i]
+                    if mode == "wrap" and sum > limit then
+                        sum = sum - limit
+                        wraps = wraps + 1
+                    end
+                    if local_mode ~= "off" then sum = sum + 1 end
+                    if gone == nil then wraps = wraps + 0.5 end
+                    if flag then sum = sum * 0.5 end
+                    {twin}
+                end
+            end
+            step("on", true, nil)
+            mode = "clamp"
+            step("off", false, 1)
+            mode = "wrap"
+            step("off", nil, false)
+            return sum
+        end
+        "#
+    )
+}
+
+#[test]
+fn numeric_loop_region_with_decided_tests_matches_canonical_dispatch_at_every_budget() {
+    let region = support::compile(decided_region_program(""));
+    let canonical = support::compile(decided_region_program("local _u = up"));
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Add, 0)
+            .with(Charge::Sub, 5),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for collecting in [false, true] {
+            for budget in -1..=1400 {
+                assert_eq!(
+                    region_outcome_at(model, &region, budget, collecting),
+                    region_outcome_at(model, &canonical, budget, collecting),
+                    "budget {budget} under {model:?}, collecting {collecting}"
+                );
+            }
+        }
+    }
+}
+
 /// A caller looping over a numeric helper. `{twin}` is spliced at the top of
 /// the helper: a free boolean load there keeps it off the leaf path without
 /// changing any charge. (An unread upvalue load would not: a leaf takes it
