@@ -267,16 +267,18 @@ Two problems, two designs (sparred 2026-12-01):
   reach automatic collection at different points unless the charge follows
   a virtual legacy capacity.
 
-### Branching leaves: field sites resolved on every path (2026-11-25)
+### Field leaves: the optional-field guard (2026-12-01)
 
-Every field site of a leaf is resolved before it runs, so a leaf whose
-skipped path reads a field the receiver lacks declines the call. A leaf
-runs whole or not at all, so only sites that every path reaches before
-its first store can be resolved lazily: mark a failed one unavailable and
-fail the leaf at the `CALL` when a run reaches it, its result, path and
-charges discarded. No workload has such a leaf. (Admission by the weight of
-the path taken is a separate matter and has landed, for pure leaves only;
-field leaves keep the whole-weight test.)
+`if self.target then ... end` on records whose constructor never created
+`target` declines the whole leaf call on every instance without one (and a
+region exits at the `CALL`): a truth test needs a raw-present key. Taking it
+needs a proof that the canonical lookup answers nil without running code (no
+`__index`, or a chain of table `__index` values all raw missing the key),
+carried as a nil with no slot to commit; a store to the missing key still
+declines. Lazy or transactional site resolution does not cover this (the
+missing site is the one the run touches); the reasoning for both is at
+`State::try_numeric_leaf`. Plausible in game scripts, but build it on a
+registered workload with the shape; none has it.
 
 ### Shared record layouts: the storage side
 
@@ -329,22 +331,6 @@ with the key at the same position answers from the new one); an `__index`
 replaced by a function, and a tombstoned key in the first handler table with
 a deeper handler supplying it, both fall through to the walk, which owns call
 setup and depth units.
-
-### `ipairs` regions: eager record bind (2026-11-25)
-
-A typed `ipairs` region whose body uses the value as a record binds it at
-the pass's first operation (`OpKind::Bind`), so a value that is no table
-hands the rest of the loop back even on a pass whose path never touches
-it (`if active[i] ~= 0 then s = s + u.x end` over records mixed with
-`false`), and the key-1 entry rule means no retry. The per-path fact a
-lazy bind needs exists: `Facts.rmust`. A bind at each consumer reached
-without it also needs the yielded register's stack value to be the
-step's (refuse intervening writes or call clears), must exit at the
-consumer's first instruction before its charge (not at the body start,
-which would replay the prefix), and must sit at branch targets that land
-on a consumer. The self-guarded tombstone idiom (`if e then ... e.x end`)
-additionally needs a region op for a bare `TEST` of a register, which no
-region admits today. No workload holds such an array.
 
 ### Typed region coverage: what still dispatches canonically (2026-12-01)
 

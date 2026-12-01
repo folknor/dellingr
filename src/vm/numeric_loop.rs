@@ -24,7 +24,9 @@
 //!   is raw present in its table. A leaf may branch forward, on number
 //!   comparisons and on a field's truthiness (`if self.alive then`), as
 //!   long as every edge reaches that first `RETURN`; it then charges the
-//!   path it ran, bounded at admission by the sum over every path. A loop
+//!   path it ran, bounded at admission by the sum over every path (a pure
+//!   leaf called from dispatch whose sum does not fit is run and admitted
+//!   by the path it took). A loop
 //!   region may call either kind,
 //!   through a global, an upvalue or a method of a loop-invariant receiver.
 //!
@@ -3838,6 +3840,25 @@ impl State {
                         // there. A pass that cannot bind it has run and
                         // charged nothing, so canonical dispatch runs the
                         // whole pass from its first instruction.
+                        //
+                        // Eager on purpose: a value no table hands the rest
+                        // of the loop back (the key-1 entry rule allows no
+                        // retry) even when the pass's path never uses it as
+                        // a record. A lazy bind at each consumer was weighed
+                        // on 2026-12-01 and left unbuilt, no registered
+                        // workload iterating records mixed with non-tables.
+                        // It owes more than `Facts.rmust`: proof that the
+                        // register still holds this step's value (no write,
+                        // method destination or call clear since), a bind on
+                        // every edge into a consumer where the binding is not
+                        // definite, and an exit at the consumer's first
+                        // canonical instruction (the `GET_FIELD` of a fused
+                        // truth test, the `SELF` of a method) before its
+                        // charge, since `body_pc` would replay the prefix.
+                        // The tombstone guard `if e then ... e.x end` also
+                        // needs a fresh truth test of the yielded register
+                        // every pass, which `DecidedTest` cannot give: the
+                        // step writes that register.
                         OpKind::Bind if RECORDS && IPAIRS => {
                             let id = usize::from(op.a) % MAX_RECORDS;
                             let (register, _) = body.records[id];
@@ -4895,10 +4916,22 @@ impl State {
     /// path names a field the receiver lacks declines although canonical
     /// execution would not read it. Resolving per path in general would need
     /// a leaf that already stored to abort, which it cannot: it runs whole
-    /// or not at all. A failed site that every path reaches before its first
-    /// store could instead be marked unavailable and fail the leaf, with
-    /// its result, path and charges discarded, when a run reaches it; no
-    /// workload has such a leaf. A truth test reads the site's live
+    /// or not at all. Two ways out were weighed on 2026-12-01 and left
+    /// unbuilt, since no registered workload holds such a leaf; the decline
+    /// is exact, only slower. Resolving a site lazily is sound where no
+    /// path reaching its touch has stored yet (the executed prefix decides,
+    /// not whether every path reaches the site): mark it unavailable and
+    /// fail the leaf there, result, path and charges discarded. In general,
+    /// a transactional retry after this eager miss (sites resolved on first
+    /// touch into an overlay keyed by table and slot, so two receivers of
+    /// one table see each other's stores at the actual read, committed at
+    /// `RETURN` only if the path's charges fit) costs the passing calls
+    /// nothing. Neither helps the common optional-field guard
+    /// (`if self.target then`, a key the constructor never created): there
+    /// the missing site is the one the run touches, and taking it needs a
+    /// proof that the canonical lookup answers nil without running code (no
+    /// `__index`, or a chain of table `__index` values all raw missing the
+    /// key), carried as a nil with no slot. A truth test reads the site's live
     /// value, so a store before it, through any receiver, is seen; its
     /// register holds no number afterwards and nothing reads it as one
     /// (`Layout::truth_test`).

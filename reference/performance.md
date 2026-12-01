@@ -1352,7 +1352,9 @@ Numeric leaves now take forward control flow up to the function's first
 `RETURN`: number compare-branches, `JMP`, and a `GET_FIELD d s k` fused
 with the `TEST_FALSE d` or `TEST_TRUE d` after it into a test of the field
 site's live truthiness. A leaf with branches is admitted against the sum
-of every operation's charge and charges the path it ran; the runners report
+of every operation's charge and charges the path it ran (since 2254c64 a
+pure leaf called from dispatch whose sum does not fit is run and admitted
+by its path; field leaves and region callers keep the sum); the runners report
 that path as one bit per operation (at most 64). The straight-line region
 runner still charges whole leaf weights, so it declined a loop calling a
 leaf with branches (it now hands such a loop to the control runner,
