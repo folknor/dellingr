@@ -340,6 +340,52 @@ pub(super) struct SlotPolicy {
     pub(super) retain_dead: bool,
 }
 
+/// A table's snapshot form, borrowed (`Table::snapshot_view`). Entries are
+/// the live array span with its implied numeric keys, then the map-storage
+/// marker when the hash part is a map, then every physical hash slot.
+#[cfg(feature = "snapshot")]
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotView<'a> {
+    vlen: usize,
+    /// The key of `array[0]`.
+    first_key: usize,
+    array: &'a [Val],
+    map_marker: bool,
+    hash: &'a [(Val, Val)],
+}
+
+#[cfg(feature = "snapshot")]
+impl SnapshotView<'_> {
+    /// The logical array length.
+    pub(super) fn array_len(&self) -> usize {
+        self.vlen
+    }
+
+    /// How many leading entries are array slots.
+    pub(super) fn array_slots(&self) -> usize {
+        self.array.len()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.array.len() + usize::from(self.map_marker) + self.hash.len()
+    }
+
+    /// Entry `index`, which must be below `len()`.
+    pub(super) fn entry(&self, index: usize) -> (Val, Val) {
+        if let Some(value) = self.array.get(index) {
+            return (Val::num((self.first_key + index) as f64), *value);
+        }
+        let index = index - self.array.len();
+        if self.map_marker {
+            if index == 0 {
+                return (Val::NIL, Val::boolean(true));
+            }
+            return self.hash[index - 1];
+        }
+        self.hash[index]
+    }
+}
+
 /// Iterates occupied hash slots in insertion order, yielding only keys whose
 /// values are live. The index is the original physical slot, including any
 /// tombstones skipped before it.
@@ -1633,6 +1679,17 @@ impl Table {
     /// it.
     #[cfg(feature = "snapshot")]
     pub(super) fn snapshot_entries(&self) -> (usize, usize, Vec<(Val, Val)>) {
+        let view = self.snapshot_view();
+        let entries = (0..view.len()).map(|index| view.entry(index)).collect();
+        (view.array_len(), view.array_slots(), entries)
+    }
+
+    /// The snapshot form of `snapshot_entries`, borrowed instead of copied:
+    /// entry `i` is computed from the live array span or the hash slots on
+    /// demand. The save walker reads tables through this, so a save copies
+    /// no per-table entry list.
+    #[cfg(feature = "snapshot")]
+    pub(super) fn snapshot_view(&self) -> SnapshotView<'_> {
         let live = |value: &Val| !value.is_nil();
         let (first, last) = match (
             self.array.iter().position(live),
@@ -1641,27 +1698,36 @@ impl Table {
             (Some(first), Some(last)) => (first, last + 1),
             _ => (0, 0),
         };
-        let mut out: Vec<(Val, Val)> = self.array[first..last]
-            .iter()
-            .enumerate()
-            .map(|(offset, value)| (Val::num((self.base + first + offset + 1) as f64), *value))
-            .collect();
-        let array_slots = out.len();
-        out.extend(self.snapshot_hash_slots());
-        (self.vlen, array_slots, out)
+        let (map_marker, hash) = self.snapshot_hash_part();
+        SnapshotView {
+            vlen: self.vlen,
+            first_key: self.base + first + 1,
+            array: &self.array[first..last],
+            map_marker,
+            hash,
+        }
     }
 
     /// All physical hash slots, including dead controls and vacant positions.
     /// Maps begin with a (nil, true) storage marker, which is not a slot.
     #[cfg(feature = "snapshot")]
     pub(super) fn snapshot_hash_slots(&self) -> Vec<(Val, Val)> {
+        let (map_marker, hash) = self.snapshot_hash_part();
+        map_marker
+            .then_some((Val::NIL, Val::boolean(true)))
+            .into_iter()
+            .chain(hash.iter().copied())
+            .collect()
+    }
+
+    /// Whether the hash part is map storage, and its physical slots. A map
+    /// saves a leading (nil, true) storage-kind marker, which is not a slot:
+    /// templates can be maps even with fewer than INLINE_CAPACITY keys.
+    #[cfg(feature = "snapshot")]
+    fn snapshot_hash_part(&self) -> (bool, &[(Val, Val)]) {
         match &self.storage {
-            TableStorage::Inline { entries, len } => entries[..*len as usize].to_vec(),
-            // A leading (nil, true) is a storage-kind marker, not a slot.
-            // Templates can be maps even with fewer than INLINE_CAPACITY keys.
-            TableStorage::Map(map, _) => std::iter::once((Val::NIL, Val::boolean(true)))
-                .chain(map.slots().iter().copied())
-                .collect(),
+            TableStorage::Inline { entries, len } => (false, &entries[..*len as usize]),
+            TableStorage::Map(map, _) => (true, map.slots()),
         }
     }
 

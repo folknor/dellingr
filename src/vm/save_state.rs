@@ -77,7 +77,9 @@ use super::global_env::{EnvRole, SavedEnvTable};
 use super::inventory::GcRoot;
 use super::object::{GmatchIter, ObjectPtr, ObjectRef, StringPtr, TablePtr, Upvalue, UpvalueRef};
 use super::rng::VmRng;
-use super::table::{InvalidTableKey, NormalizedTableKey, TableKeyInput, normalize_table_key};
+use super::table::{
+    InvalidTableKey, NormalizedTableKey, SnapshotView, TableKeyInput, normalize_table_key,
+};
 use super::{PointerIdKey, State, Val};
 use crate::COST_MODEL_VERSION;
 use crate::compiler::{Bytecode, UpvalueDesc};
@@ -427,70 +429,47 @@ struct SaveBuilder<'a> {
     string_ids: DetMap<StringPtr, u32>,
     bytecode: Vec<SavedBytecode>,
     bytecode_ids: DetMap<usize, u32>,
-    upvalues: Vec<Option<SavedVal>>,
+    /// Final closed-upvalue values, appended at first encounter: a value's
+    /// encoding is known the moment it is visited (an object's id is
+    /// assigned right then), so nothing is filled in later.
+    upvalues: Vec<SavedVal>,
     upvalue_ids: DetMap<usize, u32>,
-    /// Final object records, appended when each is expanded. Slots a child
-    /// value fills later hold a `Nil` or `0` placeholder until written.
-    /// `object_cursors[id]` is the slot index the next write to object `id`
-    /// must target: the task stack writes each object's slots in one fixed
-    /// order (`object_slot_count`), so every write checks it lands on the
-    /// expected slot and `into_payload` checks every cursor reached its end.
-    /// That keeps the filled-exactly-once check the old `Option` slots gave
-    /// without a second pass converting them.
+    /// Object records in id order. First encounter reserves `objects[id]`
+    /// with a placeholder and either installs the finished record at once
+    /// (a gmatch iterator, which holds only strings) or creates the one
+    /// `ObjectFrame` that owns `id`, which installs it when the frame
+    /// completes. `installed` is counted after each install and nowhere
+    /// else, so `installed == objects.len()` at the end means every
+    /// reservation was filled, once, with no pass converting optional slots.
     objects: Vec<SavedObject>,
-    object_cursors: Vec<usize>,
+    installed: usize,
     object_ids: DetMap<ObjectPtr, u32>,
-    roots: Vec<Option<SavedVal>>,
 }
 
-/// How many child slots a saved object fills after expansion, in write
-/// order: a table's key and value per entry then its metatable, a
-/// closure's captures, a gmatch iterator's subject then pattern.
-fn object_slot_count(object: &SavedObject) -> usize {
-    match object {
-        SavedObject::Table {
-            entries, metatable, ..
-        } => entries.len() * 2 + usize::from(metatable.is_some()),
-        SavedObject::Closure { upvalues, .. } => upvalues.len(),
-        SavedObject::GmatchIter { .. } => 2,
-        SavedObject::GmatchEmptyIter { .. } => 0,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ValueDestination {
-    Root(usize),
-    TableKey {
-        object: u32,
-        entry: usize,
-    },
-    TableValue {
-        object: u32,
-        entry: usize,
-    },
-    Metatable {
-        object: u32,
-    },
-    Upvalue(u32),
-    /// A gmatch iterator's subject (`pattern` false) or pattern.
-    GmatchString {
-        object: u32,
-        pattern: bool,
-    },
-}
-enum EncodeTask {
-    Value {
-        val: Val,
-        destination: ValueDestination,
-    },
-    Object {
-        ptr: ObjectPtr,
+/// An object whose record is under construction on the save walk. The walk
+/// visits its children in the order the payload's ids encode (depth-first
+/// preorder): a table's entries in snapshot order, each key then its value,
+/// then the metatable; a closure's captures in order. A child's encoding
+/// is stored in the record before any object it newly discovered is
+/// expanded, so the expansion of that object (its own frame, pushed above
+/// this one) assigns ids after everything this frame has already visited.
+enum ObjectFrame<'a> {
+    Table {
         id: u32,
+        view: SnapshotView<'a>,
+        metatable: Option<TablePtr>,
+        /// The next child: `2 * entry` for a key, `2 * entry + 1` for its
+        /// value, `2 * len` for the metatable.
+        next: usize,
+        pending_key: SavedVal,
+        entries: Vec<(SavedVal, SavedVal)>,
+        saved_metatable: Option<SavedVal>,
     },
-    Upvalue {
-        upvalue: UpvalueRef,
-        object: u32,
-        index: usize,
+    Closure {
+        id: u32,
+        chunk: u32,
+        captures: &'a [UpvalueRef],
+        upvalues: Vec<u32>,
     },
 }
 type PathId = usize;
@@ -513,6 +492,14 @@ enum DiagnosticRoot<'a> {
     Environment(&'a str, EnvironmentPart),
     GlobalTableEntryKey(usize),
     GlobalTableEntryValue(usize),
+}
+
+/// The root a save walk started from, kept to rewalk it for the diagnostic
+/// path when the walk meets an unregistered function.
+#[derive(Clone, Copy)]
+struct WalkRoot<'a> {
+    root: Val,
+    diagnostic_root: DiagnosticRoot<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -547,7 +534,7 @@ enum PathObjectChildren {
     Closure(super::object::Captures),
 }
 
-// Save tasks carry no path data. Rewalk a root only after finding an
+// Save frames carry no path data. Rewalk a root only after finding an
 // unregistered function, using the encoder's child order for diagnostics.
 // Earlier roots have encoded successfully, so a shared object cannot hide the
 // first unregistered function from this root's fresh visited sets.
@@ -891,9 +878,8 @@ impl<'a> SaveBuilder<'a> {
             upvalues: Vec::new(),
             upvalue_ids: DetMap::default(),
             objects: Vec::new(),
-            object_cursors: Vec::new(),
+            installed: 0,
             object_ids: DetMap::default(),
-            roots: Vec::new(),
         };
         builder.reserve_from_heap();
         builder
@@ -913,13 +899,11 @@ impl<'a> SaveBuilder<'a> {
         let reserved = self.strings.try_reserve_exact(strings).is_ok()
             && self.string_ids.try_reserve_exact(strings).is_ok()
             && self.objects.try_reserve_exact(objects).is_ok()
-            && self.object_cursors.try_reserve_exact(objects).is_ok()
             && self.object_ids.try_reserve_exact(objects).is_ok();
         if !reserved {
             self.strings = Vec::new();
             self.string_ids = DetMap::default();
             self.objects = Vec::new();
-            self.object_cursors = Vec::new();
             self.object_ids = DetMap::default();
         }
     }
@@ -998,23 +982,12 @@ impl<'a> SaveBuilder<'a> {
             env_tables,
             format_pointer_ids,
         } = walk;
-        // Every assigned id was expanded, and every expanded object had all
-        // its child slots written.
-        if self.objects.len() != self.object_ids.len()
-            || self
-                .objects
-                .iter()
-                .zip(&self.object_cursors)
-                .any(|(object, cursor)| *cursor != object_slot_count(object))
-        {
+        // Every reserved object had its record installed by its frame.
+        if self.installed != self.objects.len() {
             return Err(SaveError::from(SaveFault::UnfilledObjectSlot));
         }
         let objects = self.objects;
-        let upvalues = self
-            .upvalues
-            .into_iter()
-            .map(|value| value.ok_or(SaveError::from(SaveFault::UnfilledUpvalueSlot)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let upvalues = self.upvalues;
         // Arena ids are assigned in walk order; the list is canonical
         // ascending so it carries membership only.
         let mut chunk_runtimes: Vec<u32> = self
@@ -1209,12 +1182,7 @@ impl<'a> SaveBuilder<'a> {
     }
 
     fn encode_root(&mut self, val: Val, global: &str) -> Result<SavedVal, SaveError> {
-        let root = self.roots.len();
-        self.roots.push(None);
-        self.run_tasks(val, DiagnosticRoot::Global(global), root)?;
-        self.roots[root]
-            .take()
-            .ok_or(SaveError::from(SaveFault::UnfilledRootSlot))
+        self.encode_graph(val, DiagnosticRoot::Global(global))
     }
 
     fn encode_environment_root(
@@ -1223,12 +1191,7 @@ impl<'a> SaveBuilder<'a> {
         token: &str,
         part: EnvironmentPart,
     ) -> Result<SavedVal, SaveError> {
-        let root = self.roots.len();
-        self.roots.push(None);
-        self.run_tasks(val, DiagnosticRoot::Environment(token, part), root)?;
-        self.roots[root]
-            .take()
-            .ok_or(SaveError::from(SaveFault::UnfilledRootSlot))
+        self.encode_graph(val, DiagnosticRoot::Environment(token, part))
     }
 
     fn encode_global_entry_root(
@@ -1237,299 +1200,279 @@ impl<'a> SaveBuilder<'a> {
         entry_index: usize,
         is_key: bool,
     ) -> Result<SavedVal, SaveError> {
-        let root = self.roots.len();
-        self.roots.push(None);
         let diagnostic_root = if is_key {
             DiagnosticRoot::GlobalTableEntryKey(entry_index)
         } else {
             DiagnosticRoot::GlobalTableEntryValue(entry_index)
         };
-        self.run_tasks(val, diagnostic_root, root)?;
-        self.roots[root]
-            .take()
-            .ok_or(SaveError::from(SaveFault::UnfilledRootSlot))
+        self.encode_graph(val, diagnostic_root)
     }
 
-    fn run_tasks(
+    /// Encode `root` and expand every object it newly reaches, depth-first on
+    /// an explicit frame stack (no native recursion however deep the graph).
+    /// The stack is empty again on return, so every object this root
+    /// reserved has been installed.
+    fn encode_graph(
         &mut self,
         root: Val,
         diagnostic_root: DiagnosticRoot<'_>,
-        root_slot: usize,
-    ) -> Result<(), SaveError> {
-        let mut tasks = vec![EncodeTask::Value {
-            val: root,
-            destination: ValueDestination::Root(root_slot),
-        }];
-        while let Some(task) = tasks.pop() {
-            match task {
-                EncodeTask::Value { val, destination } => {
-                    let saved = match val.kind() {
-                        ValKind::Nil => Ok(SavedVal::Nil),
-                        ValKind::Bool(b) => Ok(SavedVal::Bool(b)),
-                        ValKind::Num(n) => Ok(SavedVal::Num(saved_num_bits(n))),
-                        ValKind::Str(ptr) => self.string_id(ptr).map(SavedVal::Str),
-                        ValKind::RustFn(function) => {
-                            let Some(id) = self.state.rust_fns.save_id(function) else {
-                                let reachable_from = PathFinder::new(self.state, &self.env_reverse)
-                                    .find(root, diagnostic_root, function)
-                                    .ok_or(SaveError::from(
-                                        SaveFault::UnregisteredFunctionPathNotFound,
-                                    ))?;
-                                return Err(SaveError::UnregisteredFunction { reachable_from });
-                            };
-                            Ok(SavedVal::Fn(id.to_owned()))
-                        }
-                        ValKind::Obj(ptr) => {
-                            if let Some(token) = self.env_reverse.get(&ptr) {
-                                Ok(SavedVal::EnvObj(token.clone()))
-                            } else {
-                                let id = self.object_id(ptr, &mut tasks)?;
-                                Ok(SavedVal::Obj(id))
-                            }
-                        }
-                    }?;
-                    // An environment object is a token here; its contents
-                    // are a record of their own (`encode_env_tables`).
-                    self.write_value(destination, saved)?;
-                }
-                EncodeTask::Object { ptr, id } => {
-                    self.expand_object(ptr, id, &mut tasks)?;
-                }
-                EncodeTask::Upvalue {
-                    upvalue,
-                    object,
-                    index,
+    ) -> Result<SavedVal, SaveError> {
+        let walk = WalkRoot {
+            root,
+            diagnostic_root,
+        };
+        let mut frames = Vec::new();
+        let saved = self.encode_value(root, &mut frames, walk)?;
+        while let Some(top) = frames.len().checked_sub(1) {
+            // Each step visits the top frame's next child. `encode_value`
+            // pushes the frame of an object it newly discovers; the child's
+            // encoding is stored in this frame (by index, below the pushed
+            // one) before the loop turns to that new top.
+            let done = match &mut frames[top] {
+                ObjectFrame::Table {
+                    view,
+                    metatable,
+                    next,
+                    ..
                 } => {
-                    let key = upvalue.index();
-                    let id = if let Some(id) = self.upvalue_ids.get(&key) {
-                        *id
-                    } else {
-                        let id = u32::try_from(self.upvalues.len()).map_err(|_| {
-                            too_large(SaveCollection::Upvalues, self.upvalues.len())
-                        })?;
-                        self.upvalue_ids.insert(key, id);
-                        self.upvalues.push(None);
-                        match self.state.upvalue_pool.get(upvalue) {
-                            Upvalue::Closed(val) => tasks.push(EncodeTask::Value {
-                                val: *val,
-                                destination: ValueDestination::Upvalue(id),
-                            }),
-                            Upvalue::Open(_) => return Err(SaveError::OpenUpvalueReachable),
+                    let slot = *next;
+                    let entry_slots = view.len() * 2;
+                    if slot < entry_slots {
+                        *next += 1;
+                        let (key, value) = view.entry(slot / 2);
+                        let child = if slot % 2 == 0 { key } else { value };
+                        let saved = self.encode_value(child, &mut frames, walk)?;
+                        let ObjectFrame::Table {
+                            pending_key,
+                            entries,
+                            ..
+                        } = &mut frames[top]
+                        else {
+                            unreachable!("the frame at `top` is a table frame");
+                        };
+                        if slot % 2 == 0 {
+                            *pending_key = saved;
+                        } else {
+                            entries.push((std::mem::replace(pending_key, SavedVal::Nil), saved));
                         }
-                        id
-                    };
-                    let SavedObject::Closure { upvalues, .. } = self.object_slot(object, index)?
-                    else {
-                        return Err(SaveError::from(SaveFault::UpvalueDestinationNotClosure));
-                    };
-                    let slot = upvalues
-                        .get_mut(index)
-                        .ok_or(SaveError::from(SaveFault::MissingClosureUpvalueSlot))?;
-                    *slot = id;
+                        false
+                    } else if let (true, Some(mt)) = (slot == entry_slots, *metatable) {
+                        *next += 1;
+                        let saved = self.encode_value(Val::table(mt), &mut frames, walk)?;
+                        let ObjectFrame::Table {
+                            saved_metatable, ..
+                        } = &mut frames[top]
+                        else {
+                            unreachable!("the frame at `top` is a table frame");
+                        };
+                        *saved_metatable = Some(saved);
+                        false
+                    } else {
+                        true
+                    }
                 }
+                ObjectFrame::Closure {
+                    captures, upvalues, ..
+                } => match captures.get(upvalues.len()).copied() {
+                    Some(upvalue) => {
+                        let id = self.encode_upvalue(upvalue, &mut frames, walk)?;
+                        let ObjectFrame::Closure { upvalues, .. } = &mut frames[top] else {
+                            unreachable!("the frame at `top` is a closure frame");
+                        };
+                        upvalues.push(id);
+                        false
+                    }
+                    None => true,
+                },
+            };
+            if done {
+                let frame = frames.pop().expect("`top` indexes the last frame");
+                self.install(frame);
             }
         }
-        Ok(())
+        Ok(saved)
     }
 
-    fn object_id(&mut self, ptr: ObjectPtr, tasks: &mut Vec<EncodeTask>) -> Result<u32, SaveError> {
-        if let Some(id) = self.object_ids.get(&ptr) {
+    /// The upvalue-arena id of `upvalue`. On first encounter the id is
+    /// assigned and its closed value encoded and appended at once.
+    fn encode_upvalue(
+        &mut self,
+        upvalue: UpvalueRef,
+        frames: &mut Vec<ObjectFrame<'a>>,
+        walk: WalkRoot<'_>,
+    ) -> Result<u32, SaveError> {
+        let key = upvalue.index();
+        if let Some(id) = self.upvalue_ids.get(&key) {
             return Ok(*id);
         }
-        let id = u32::try_from(self.object_ids.len())
-            .map_err(|_| too_large(SaveCollection::Objects, self.object_ids.len()))?;
-        self.object_ids.insert(ptr, id);
-        tasks.push(EncodeTask::Object { ptr, id });
+        let id = u32::try_from(self.upvalues.len())
+            .map_err(|_| too_large(SaveCollection::Upvalues, self.upvalues.len()))?;
+        self.upvalue_ids.insert(key, id);
+        let Upvalue::Closed(val) = self.state.upvalue_pool.get(upvalue) else {
+            return Err(SaveError::OpenUpvalueReachable);
+        };
+        // Encoding a value assigns no upvalue ids (only a closure frame's
+        // later steps do), so the append lands at `id`.
+        let saved = self.encode_value(*val, frames, walk)?;
+        self.upvalues.push(saved);
         Ok(id)
     }
 
-    /// The record of object `object`, after checking that `slot` is the
-    /// slot its cursor expects next and advancing the cursor past it.
-    fn object_slot(&mut self, object: u32, slot: usize) -> Result<&mut SavedObject, SaveError> {
-        let index = object as usize;
-        let cursor = self
-            .object_cursors
-            .get_mut(index)
-            .ok_or(SaveError::from(SaveFault::MissingObjectSlot))?;
-        if *cursor != slot {
-            return Err(SaveError::from(SaveFault::ObjectSlotOutOfOrder));
-        }
-        *cursor += 1;
-        self.objects
-            .get_mut(index)
-            .ok_or(SaveError::from(SaveFault::MissingObjectSlot))
+    /// The encoding of `val` at the moment the walk visits it. An object seen
+    /// for the first time gets the next id here, and its frame, if it has
+    /// children, is pushed for the walk to expand after the caller stores
+    /// this encoding. An environment object is a token: its contents are a
+    /// record of their own (`encode_env_tables`).
+    // Forced inline: called once per saved slot, and left out of line (as
+    // plain `#[inline]` left it) the call and its by-memory `Result` return
+    // made a save about 60% slower than inlined (snapshot_save scenario,
+    // bygg, perf runs of the frame walker before it landed on top of
+    // 5751e60). The first-encounter path stays out of line in
+    // `reserve_object`.
+    #[inline(always)]
+    fn encode_value(
+        &mut self,
+        val: Val,
+        frames: &mut Vec<ObjectFrame<'a>>,
+        walk: WalkRoot<'_>,
+    ) -> Result<SavedVal, SaveError> {
+        Ok(match val.kind() {
+            ValKind::Nil => SavedVal::Nil,
+            ValKind::Bool(b) => SavedVal::Bool(b),
+            ValKind::Num(n) => SavedVal::Num(saved_num_bits(n)),
+            ValKind::Str(ptr) => SavedVal::Str(self.string_id(ptr)?),
+            ValKind::RustFn(function) => {
+                let Some(id) = self.state.rust_fns.save_id(function) else {
+                    let reachable_from = PathFinder::new(self.state, &self.env_reverse)
+                        .find(walk.root, walk.diagnostic_root, function)
+                        .ok_or(SaveError::from(SaveFault::UnregisteredFunctionPathNotFound))?;
+                    return Err(SaveError::UnregisteredFunction { reachable_from });
+                };
+                SavedVal::Fn(id.to_owned())
+            }
+            ValKind::Obj(ptr) => {
+                if let Some(token) = self.env_reverse.get(&ptr) {
+                    SavedVal::EnvObj(token.clone())
+                } else if let Some(id) = self.object_ids.get(&ptr) {
+                    SavedVal::Obj(*id)
+                } else {
+                    SavedVal::Obj(self.reserve_object(ptr, frames)?)
+                }
+            }
+        })
     }
 
+    /// Give an object seen for the first time the next id, reserve its
+    /// arena slot and begin its record.
+    fn reserve_object(
+        &mut self,
+        ptr: ObjectPtr,
+        frames: &mut Vec<ObjectFrame<'a>>,
+    ) -> Result<u32, SaveError> {
+        let id = u32::try_from(self.objects.len())
+            .map_err(|_| too_large(SaveCollection::Objects, self.objects.len()))?;
+        self.object_ids.insert(ptr, id);
+        // Placeholder until this object's frame installs it.
+        self.objects
+            .push(SavedObject::GmatchEmptyIter { pos: 0, len: 0 });
+        if let Some(frame) = self.expand_object(ptr, id)? {
+            frames.push(frame);
+        }
+        Ok(id)
+    }
+
+    /// Begin object `id`'s record. A closure's chunk is encoded here, before
+    /// any capture is visited; a gmatch iterator holds only strings, so its
+    /// record is finished and installed at once.
     fn expand_object(
         &mut self,
         ptr: ObjectPtr,
         id: u32,
-        tasks: &mut Vec<EncodeTask>,
-    ) -> Result<(), SaveError> {
-        let pending = match ptr.view() {
+    ) -> Result<Option<ObjectFrame<'a>>, SaveError> {
+        let state = self.state;
+        let frame = match ptr.view() {
             ObjectRef::Table(ptr) => {
-                let table = self.state.heap.table(ptr);
-                let (array_len, array_slots, entries) = table.snapshot_entries();
-                // MAX_ARRAY_LEN keeps the logical length below 2^53.
-                let array_len = array_len as u64;
-                let array_slots = u32::try_from(array_slots)
+                let table = state.heap.table(ptr);
+                let view = table.snapshot_view();
+                let array_slots = view.array_slots();
+                u32::try_from(array_slots)
                     .map_err(|_| too_large(SaveCollection::TableArraySlots, array_slots))?;
-                let entry_count = entries.len();
-                let metatable = table.get_metatable();
-                if let Some(mt) = metatable {
-                    tasks.push(EncodeTask::Value {
-                        val: Val::table(mt),
-                        destination: ValueDestination::Metatable { object: id },
-                    });
-                }
-                for (idx, (key, value)) in entries.into_iter().enumerate().rev() {
-                    tasks.push(EncodeTask::Value {
-                        val: value,
-                        destination: ValueDestination::TableValue {
-                            object: id,
-                            entry: idx,
-                        },
-                    });
-                    tasks.push(EncodeTask::Value {
-                        val: key,
-                        destination: ValueDestination::TableKey {
-                            object: id,
-                            entry: idx,
-                        },
-                    });
-                }
-                SavedObject::Table {
-                    array_len,
-                    array_slots,
-                    entries: vec![(SavedVal::Nil, SavedVal::Nil); entry_count],
-                    metatable: metatable.map(|_| SavedVal::Nil),
+                ObjectFrame::Table {
+                    id,
+                    view,
+                    metatable: table.get_metatable(),
+                    next: 0,
+                    pending_key: SavedVal::Nil,
+                    entries: Vec::with_capacity(view.len()),
+                    saved_metatable: None,
                 }
             }
             ObjectRef::LuaFn(ptr) => {
-                let closure = self.state.heap.closure(ptr);
+                let closure = state.heap.closure(ptr);
                 let chunk = self.encode_bytecode(closure.bytecode())?;
                 let captures = closure.upvalues.as_slice();
-                for (idx, uv_ref) in captures.iter().copied().enumerate().rev() {
-                    tasks.push(EncodeTask::Upvalue {
-                        upvalue: uv_ref,
-                        object: id,
-                        index: idx,
-                    });
-                }
-                SavedObject::Closure {
+                ObjectFrame::Closure {
+                    id,
                     chunk,
-                    upvalues: vec![0; captures.len()],
+                    captures,
+                    upvalues: Vec::with_capacity(captures.len()),
                 }
             }
-            ObjectRef::Gmatch(ptr) => match self.state.heap.gmatch(ptr) {
-                GmatchIter::General {
-                    subject,
-                    pattern,
-                    pos,
-                    resumed,
-                } => {
-                    tasks.push(EncodeTask::Value {
-                        val: Val::str(pattern),
-                        destination: ValueDestination::GmatchString {
-                            object: id,
-                            pattern: true,
-                        },
-                    });
-                    tasks.push(EncodeTask::Value {
-                        val: Val::str(subject),
-                        destination: ValueDestination::GmatchString {
-                            object: id,
-                            pattern: false,
-                        },
-                    });
-                    SavedObject::GmatchIter {
-                        subject: SavedVal::Nil,
-                        pattern: SavedVal::Nil,
+            ObjectRef::Gmatch(ptr) => {
+                let record = match state.heap.gmatch(ptr) {
+                    GmatchIter::General {
+                        subject,
+                        pattern,
+                        pos,
+                        resumed,
+                    } => SavedObject::GmatchIter {
+                        subject: SavedVal::Str(self.string_id(subject)?),
+                        pattern: SavedVal::Str(self.string_id(pattern)?),
                         pos: pos as u64,
                         resumed,
-                    }
-                }
-                GmatchIter::Empty { pos, len } => SavedObject::GmatchEmptyIter {
-                    pos: pos as u64,
-                    len: len as u64,
-                },
-            },
+                    },
+                    GmatchIter::Empty { pos, len } => SavedObject::GmatchEmptyIter {
+                        pos: pos as u64,
+                        len: len as u64,
+                    },
+                };
+                self.objects[id as usize] = record;
+                self.installed += 1;
+                return Ok(None);
+            }
         };
-        // The expansion task is the next one popped after the reference
-        // that assigned the id, so objects arrive in id order.
-        if id as usize != self.objects.len() {
-            return Err(SaveError::from(SaveFault::ObjectExpandedOutOfOrder));
-        }
-        self.objects.push(pending);
-        self.object_cursors.push(0);
-        Ok(())
+        Ok(Some(frame))
     }
 
-    fn write_value(
-        &mut self,
-        destination: ValueDestination,
-        value: SavedVal,
-    ) -> Result<(), SaveError> {
-        match destination {
-            ValueDestination::Root(index) => {
-                *self
-                    .roots
-                    .get_mut(index)
-                    .ok_or(SaveError::from(SaveFault::MissingRootSlot))? = Some(value);
-            }
-            ValueDestination::Upvalue(id) => {
-                *self
-                    .upvalues
-                    .get_mut(id as usize)
-                    .ok_or(SaveError::from(SaveFault::MissingUpvalueSlot))? = Some(value);
-            }
-            ValueDestination::TableKey { object, entry }
-            | ValueDestination::TableValue { object, entry } => {
-                let is_key = matches!(destination, ValueDestination::TableKey { .. });
-                let slot_index = entry * 2 + usize::from(!is_key);
-                let SavedObject::Table { entries, .. } = self.object_slot(object, slot_index)?
-                else {
-                    return Err(SaveError::from(SaveFault::TableDestinationNotTable));
-                };
-                let slot = entries
-                    .get_mut(entry)
-                    .ok_or(SaveError::from(SaveFault::MissingTableEntrySlot))?;
-                if is_key {
-                    slot.0 = value;
-                } else {
-                    slot.1 = value;
-                }
-            }
-            ValueDestination::Metatable { object } => {
-                let entry_count = match self.objects.get(object as usize) {
-                    Some(SavedObject::Table { entries, .. }) => entries.len(),
-                    Some(_) => {
-                        return Err(SaveError::from(SaveFault::MetatableDestinationNotTable));
-                    }
-                    None => return Err(SaveError::from(SaveFault::MissingObjectSlot)),
-                };
-                let SavedObject::Table {
-                    metatable: Some(metatable),
-                    ..
-                } = self.object_slot(object, entry_count * 2)?
-                else {
-                    return Err(SaveError::from(SaveFault::MetatableDestinationNotTable));
-                };
-                *metatable = value;
-            }
-            ValueDestination::GmatchString { object, pattern } => {
-                let SavedObject::GmatchIter {
-                    subject,
-                    pattern: saved_pattern,
-                    ..
-                } = self.object_slot(object, usize::from(pattern))?
-                else {
-                    return Err(SaveError::from(SaveFault::GmatchDestinationNotIterator));
-                };
-                *(if pattern { saved_pattern } else { subject }) = value;
-            }
-        }
-        Ok(())
+    /// Install a completed frame's record at the id it reserved.
+    fn install(&mut self, frame: ObjectFrame<'a>) {
+        let (id, record) = match frame {
+            ObjectFrame::Table {
+                id,
+                view,
+                entries,
+                saved_metatable,
+                ..
+            } => (
+                id,
+                SavedObject::Table {
+                    // MAX_ARRAY_LEN keeps the logical length below 2^53.
+                    array_len: view.array_len() as u64,
+                    // Checked to fit when the frame was created.
+                    array_slots: view.array_slots() as u32,
+                    entries,
+                    metatable: saved_metatable,
+                },
+            ),
+            ObjectFrame::Closure {
+                id,
+                chunk,
+                upvalues,
+                ..
+            } => (id, SavedObject::Closure { chunk, upvalues }),
+        };
+        self.objects[id as usize] = record;
+        self.installed += 1;
     }
 
     fn encode_bytecode(&mut self, bc: &Arc<Bytecode>) -> Result<u32, SaveError> {
@@ -1745,6 +1688,11 @@ fn encode_save(payload: &SavePayload) -> Result<Vec<u8>, SaveError> {
 /// Object -> token map for the save-time environment. Sourced from the
 /// environment tables `open_libs` recorded, so a shadowed builtin slot
 /// (`math = {}`) never causes a user table to be misread as an env object.
+///
+/// Built once per save. An early profile with unreliable stacks blamed about
+/// 7% of save on this map; a later one (bygg, 2026-12-01) put it under 0.5%:
+/// it holds one entry per environment table, a dozen or so, so it is not a
+/// save cost worth caching.
 fn build_env_reverse(state: &State) -> BTreeMap<ObjectPtr, String> {
     let mut reverse: BTreeMap<ObjectPtr, String> = environment_tokens(state)
         .into_iter()

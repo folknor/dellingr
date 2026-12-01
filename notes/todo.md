@@ -394,33 +394,21 @@ misses.
 ### Snapshot path
 
 Benched by the `snapshot` scenarios (`brokkr bench snapshot --scenario
-snapshot_save` or `snapshot_load`). The first profile (perf, bygg,
-2026-11-25) put about a quarter of save in a reachability set that repeated
-the id maps, and about a third of load in per-table duplicate-key sets built
-from copied string bytes, run twice. Both were removed, and save now takes
-about 0.8 ms and load about 1.5 ms of a 2000-unit world (teardown included).
-What a perf profile of that build still shows, none of it measured as a
-change yet:
+snapshot_save` or `snapshot_load`). Save is done for now: the frame walker
+(per-object frames reading tables through `Table::snapshot_view`, no
+per-slot tasks or placeholders) takes save to about 0.5 ms of a 2000-unit
+world (bygg). What is left is load, about 1.5 ms, and its time is spread
+out (perf, bygg, 2026-12-01, on top of 5751e60): decode of `SavedVal` and
+`SavedObject` about 17%, the per-table materialize closure 6%,
+`validate_table_shape` 6%, `rebuild_from_snapshot` 5%, the content-ordered
+string set of `validate_unique_strings` 4%, and the ordered duplicate-key
+sets of the 2000-key names table about 8% across verify and materialize
+(both checks prove different things, see `UniqueKeys`; neither can go). The
+first thing to measure is how much of materialize and rebuild is the
+temporary decoded-pair `Vec` built per table after verification; it can be
+cut without touching either check or the verify-before-materialize
+admission.
 
-- **Save:** after the pending-slot conversion pass and the id-map regrowth
-  were removed (a later profile, same day), `run_tasks` itself is about a
-  third, `SavedVal::encode` 10%, `object_ids` probes 6%, the placeholder
-  fill of each table's entry vector 6%, `Table::snapshot_entries` and its
-  per-table `Vec` 10% together, `string_id` 4%. Building the saved pairs
-  straight from `snapshot_entries` instead of a placeholder vector filled
-  by tasks would cut two of those, but the task stack is what gives ids
-  their DFS order, so it must not change which value is encoded when.
-  Perf symbol names here are unreliable: identical code folding gives one
-  `reserve_rehash` body every map instantiation with the same bucket
-  layout, which is why the old profile named `bytecode_caches`.
-  Unverified: the earlier profile, whose call stacks were unreliable, put
-  about 7% on building a `BTreeMap<ObjectPtr, String>`, probably
-  `build_env_reverse` run once per save in `SaveBuilder::new`. Confirm it
-  in a profile with reliable stacks before acting on it.
-- **Load:** the time is spread out. Decode of `SavedVal` and `SavedObject`
-  is about 17%, `rebuild_from_snapshot` 5%, `validate_table_shape` 5%, and
-  the remaining duplicate-key sets of tables past eight hash keys under 4%
-  each. No single site dominates.
 
 ### `string.format` cached plan (deferred, 2026-11-24)
 

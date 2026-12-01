@@ -106,27 +106,13 @@ impl fmt::Display for SaveInternalError {
     }
 }
 
-/// Encoder invariants. Each slot the encoder reserves is filled before the
-/// payload is finished, and each id it records names an entry of the kind
-/// the reference needs.
+/// Encoder invariants: each object id the encoder reserves has its record
+/// installed before the payload is finished, and an unregistered function's
+/// diagnostic path can be found from the root that reached it.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum SaveFault {
+    /// An object id was reserved but its record never installed.
     UnfilledObjectSlot,
-    UnfilledUpvalueSlot,
-    UnfilledRootSlot,
-    /// An object write did not target the slot its cursor expected next.
-    ObjectSlotOutOfOrder,
-    /// An object was expanded out of id order.
-    ObjectExpandedOutOfOrder,
-    MissingObjectSlot,
-    MissingRootSlot,
-    MissingUpvalueSlot,
-    MissingClosureUpvalueSlot,
-    MissingTableEntrySlot,
-    UpvalueDestinationNotClosure,
-    TableDestinationNotTable,
-    MetatableDestinationNotTable,
-    GmatchDestinationNotIterator,
     UnregisteredFunctionPathNotFound,
 }
 
@@ -134,21 +120,6 @@ impl fmt::Display for SaveFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UnfilledObjectSlot => "unfilled object slot",
-            Self::UnfilledUpvalueSlot => "unfilled upvalue slot",
-            Self::UnfilledRootSlot => "unfilled root slot",
-            Self::ObjectSlotOutOfOrder => "object slot written out of order",
-            Self::ObjectExpandedOutOfOrder => "object expanded out of id order",
-            Self::MissingObjectSlot => "missing object slot",
-            Self::MissingRootSlot => "missing root slot",
-            Self::MissingUpvalueSlot => "missing upvalue slot",
-            Self::MissingClosureUpvalueSlot => "missing closure upvalue slot",
-            Self::MissingTableEntrySlot => "missing table entry slot",
-            Self::UpvalueDestinationNotClosure => "upvalue destination is not a closure",
-            Self::TableDestinationNotTable => "table destination is not a table",
-            Self::MetatableDestinationNotTable => "metatable destination is not a table",
-            Self::GmatchDestinationNotIterator => {
-                "gmatch iterator destination is not a gmatch iterator"
-            }
             Self::UnregisteredFunctionPathNotFound => {
                 "unregistered function path was not found from its root"
             }
@@ -1177,8 +1148,8 @@ mod tests {
             "save function id size 5000 exceeds limit 4096"
         );
         assert_eq!(
-            SaveError::from(SaveFault::UnfilledRootSlot).to_string(),
-            "save encode invariant failed: unfilled root slot"
+            SaveError::from(SaveFault::UnfilledObjectSlot).to_string(),
+            "save encode invariant failed: unfilled object slot"
         );
         assert_eq!(
             SnapshotError::InvalidBytecode {
