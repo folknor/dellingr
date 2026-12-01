@@ -17,21 +17,23 @@ figures are in reference/native-calls.md ("Current native bytes per level");
 the history of the largest cycle across both profiles is under "Native stack
 frames and cycles" below.
 
-## Frames borrow their runtime, 2026-12-01
+## Uncounted frame runtime borrow, declined, 2026-12-01
 
-A Lua frame held an `Arc<BytecodeRuntime>` clone, one atomic increment at
-every call and one decrement at every return. It now holds a borrowed
-pointer (`RuntimeRef` in `vm/frame.rs`): the frame's activation record names
-the same runtime and keeps its runtime-map entry alive (`ActiveChunk`), and
-`State::admitted_frame` states the lifecycle that keeps the two together.
+The c60b9d3 variant replaced the frame's `Arc<BytecodeRuntime>` with a
+borrowed pointer, removing one atomic increment per call and one decrement
+per return. The user ruled that the gains did not justify the required
+`unsafe`, and frames now own an `Arc` again.
+
 Matched `--commit` rounds on bygg, 031e829 against the variant built as a
 local commit, three interleaved single-iteration cells each (invocation
 0b8cc30b): `arithmetic` (recursive `fib`) 1381 to 1240 ms (3 of 3),
 `tail_call` 3799 to 2966 ms (3 of 3), `rust_boundary` 3046 to 2810 ms (3
 of 3), `closure` 1345 to 1265 ms (2 of 3), `method` 606 to 564 ms (2 of 3).
-`native_bytes_per_level` rows are unchanged in dev and release.
+The variant left `native_bytes_per_level` rows unchanged in dev and release.
 
-The same day the handler probes were corrected: `handler_plain`'s handler
+## Handler and iterator continuations, declined, 2026-12-01
+
+The handler probes were corrected: `handler_plain`'s handler
 had run as an activation-free numeric leaf, so the pair's old gap (about 6
 ns of 38 per call) measured the leaf, not the nested invocation. Guarded
 out of the leaf plan in both files, at 031e829 on bygg, best of 3:

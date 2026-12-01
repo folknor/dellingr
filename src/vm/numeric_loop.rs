@@ -3148,7 +3148,7 @@ impl State {
     /// step; the key only bounds the attempts.
     #[inline(never)]
     pub(super) fn enter_ipairs_region(&mut self, frame: &Frame, ip: &mut usize) -> Result<()> {
-        let Some(region) = frame.runtime().numeric_loops.get_ipairs(*ip) else {
+        let Some(region) = frame.runtime.numeric_loops.get_ipairs(*ip) else {
             return Ok(());
         };
         // The iterator the region will step, at its own registers: admitted
@@ -4755,7 +4755,7 @@ impl State {
                     let Some(ptr) = receiver.as_table_ptr() else {
                         return false;
                     };
-                    let cache = frame.runtime().caches.field(cache);
+                    let cache = frame.runtime.caches.field(cache);
                     let Some(n) = self
                         .get_table_field_direct(ptr, frame.literal(key), cache)
                         .0

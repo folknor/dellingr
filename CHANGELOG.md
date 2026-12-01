@@ -134,9 +134,6 @@ replays.
   Typed loop regions call such functions too, including ones that also read
   or update fields (`return t.x * k`, `s.c = k * y`).
 - Lua values are eight bytes, halving stack and table storage.
-- A Lua function call no longer takes an atomic reference count on the
-  called function's code, which speeds up call-heavy code: recursion,
-  tail calls and calls made through metamethod handlers.
 - Field reads check the key's last-known position before a full lookup, and
   multi-level `__index` routes are cached.
 - Standard library leaf functions (`math.*`, `type`, `rawget`, `select`,

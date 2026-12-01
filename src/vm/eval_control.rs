@@ -39,7 +39,7 @@ impl State {
             for (local_slot, n) in (slot..).zip([start, end, step, start]) {
                 self.stack[local_slot] = Val::num(n);
             }
-            if let Some(region) = frame.runtime().numeric_loops.get(*ip - 1) {
+            if let Some(region) = frame.runtime.numeric_loops.get(*ip - 1) {
                 self.run_numeric_loop(region, frame, ip)?;
             }
         } else {

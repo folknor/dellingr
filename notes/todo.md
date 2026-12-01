@@ -143,9 +143,6 @@ Cosmetic:
 - dellingr#7's close comment and commit 5b324b1 say `raw_field` takes "any
   fixed-width integer"; the trait doc now lists the actual set (8- to 64-bit,
   signed and unsigned).
-- `Frame::run_frame` in `src/vm/frame.rs`: above the table-read arms a bare
-  `// Table reads` line sits directly over the comment that opens
-  `// Table reads. These and the table writes ...`; drop the bare one.
 
 ## Performance
 
@@ -170,28 +167,20 @@ at `Frame::run_frame`.
 
 ### Call path after the frame-stack flattening (B-O1 remainder)
 
-Lua-to-Lua calls run in one dispatch loop over a per-invocation frame stack
-since 27ee714. Neither the activation record nor the frame takes a
-reference count on the callee's code: the record names it by runtime-cache
-key, and the frame borrows the runtime that key keeps alive (`RuntimeRef`,
-`State::admitted_frame`). Running handlers and iterators as activations of
-the calling loop is refused (`State::index_call`), and with it the
-record/frame merge (`Frame` doc); State-owned runtime ids are refused at the
-`Frame` doc. What is still open:
-
-- A closure with two or more captures clones its shared capture list
-  (`Arc<[UpvalueRef]>`) into every frame, an atomic pair per call. The
-  runtime's borrow argument does not carry over: no record roots the
-  closure, and a Rust tail callee can collect the retired caller's closure
-  while that caller's dispatch still holds the capture slice. Measure the
-  share on a workload whose hot calls go to closures with two or more
+- In addition to the frame's runtime count, a closure with two or more
+  captures clones its shared capture list (`Arc<[UpvalueRef]>`) into every
+  frame. A Rust tail callee can collect the retired caller's closure while
+  the dispatch still holds the capture slice. Measure the share of capture
+  counting on a workload whose hot calls go to closures with two or more
   captures before designing an owner.
 - Per call, `call_from_lua` reads the callee closure for the leaf gate and
   its layout, `admitted_frame` reads it again once the loop exits, and the
-  return re-decodes the caller's `OP_CALL` for its result count (carrying
-  the count in the record instead adds a store per call). Creating and
-  freeing a closure still clones and drops its runtime `Arc`, once per
-  closure rather than per call. None of this is measured.
+  return re-decodes the caller's `OP_CALL` for its result count. Carrying
+  the count in the record would add a store per call. These costs are
+  unmeasured.
+- Creating and freeing a closure takes its own runtime count in addition
+  to the runtime count each frame takes. The cost of the closure's count
+  is unmeasured.
 
 Measurement lesson worth keeping: on plantasjen (Zen 3) the first flattened
 version moved frames and records by value and lost 14-22% to store-forwarding

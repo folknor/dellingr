@@ -25,20 +25,20 @@ use crate::instr::{ArgCount, CompareOp, RetCount};
 /// between a verified open-result producer and its next-instruction consumer,
 /// when it can be shorter or longer than `top`.
 ///
-/// The frame borrows its code handle (the runtime) from the State's runtime
-/// map through a [`RuntimeRef`], taking no reference count: an owned `Arc`
-/// here was an atomic increment and decrement on every Lua call and return,
-/// and dropping it measured 10% faster on recursive `fib`, 22% on tail
-/// calls and 8% on `rust_boundary` (reference/performance.md, "Frames borrow
-/// their runtime"). The borrow is sound because the frame's activation
-/// record names the same runtime and keeps its map entry alive across every
-/// sweep (`GcRoot::ActiveChunk`); see `State::admitted_frame` for the
-/// lifecycle that keeps the pair together. The closure in the function slot
-/// is not that owner: a Rust tail callee may collect the retired caller's
-/// closure while its record remains. Addressing runtimes by id with a lookup
-/// per access stays refused: the dispatch loop holds the code by shared
-/// reference beside a mutable State, which an id gives only through a
-/// lookup on every access or the same raw pointer this handle already is.
+/// The frame owns its code handle (the runtime) rather than borrowing a
+/// descriptor from a State-owned arena by id: the dispatch loop holds it by
+/// shared reference across operations that can collect, and a borrow from
+/// an arena the collector mutates or reclaims cannot span that. An id design
+/// would need a different reclamation scheme, and a Rust tail callee may
+/// collect the retired caller's closure while its activation record remains.
+///
+/// An uncounted runtime borrow was built in c60b9d3 and measured on bygg
+/// against 031e829 in three interleaved matched rounds. Recursive fib in
+/// `arithmetic` went from 1381 to 1240 ms, `tail_call` from 3799 to 2966 ms,
+/// and `rust_boundary` from 3046 to 2810 ms, each faster in 3 of 3 rounds.
+/// `closure` went from 1345 to 1265 ms and `method` from 606 to 564 ms,
+/// each faster in 2 of 3 rounds. The user ruled that the gains did not
+/// justify the required `unsafe`, so frames own a counted runtime again.
 ///
 /// Frames live in a per-invocation vector, apart from `CallInfo`, because the
 /// loop holds `&Frame` into that vector across every native re-entry, so a
@@ -58,12 +58,10 @@ use crate::instr::{ArgCount, CompareOp, RetCount};
 pub(super) struct Frame {
     /// State-local literals and lookup caches shared by this bytecode's
     /// closures and active frames, and the owner of the bytecode being
-    /// executed, read through [`Frame::runtime`]. The frame reads its code
-    /// through it rather than holding a second `Arc<Bytecode>`. Private, so
-    /// no code outside this module can swap one frame's handle for
-    /// another's: the handle is valid only beside the record that protects
-    /// its runtime.
-    runtime: RuntimeRef,
+    /// executed. The frame reads its code through it rather than holding a
+    /// second `Arc<Bytecode>`, which cost an atomic increment and decrement
+    /// on every Lua call for a handle the runtime already keeps alive.
+    pub(super) runtime: Arc<BytecodeRuntime>,
     /// The index of the next (not current) instruction. While the frame runs,
     /// the dispatch loop's local cursor is authoritative and this copy is
     /// published only where something can read it: before a call suspends
@@ -80,78 +78,23 @@ pub(super) struct Frame {
     pub(super) top: usize,
 }
 
-/// A borrowed `BytecodeRuntime`: a pointer into an allocation some owner
-/// keeps alive, with no reference count. Not `Clone` or `Copy`, and the
-/// pointer is private, so the only way to make one is the unsafe
-/// [`RuntimeRef::new`], whose contract every dereference relies on.
-struct RuntimeRef(std::ptr::NonNull<BytecodeRuntime>);
-
-// SAFETY: a `RuntimeRef` stands in for an `Arc<BytecodeRuntime>` clone, which
-// is `Send` only through the confinement argument at `RuntimeCaches`'s `Sync`
-// impl (vm/caches.rs): a runtime and its cache cells are touched only by the
-// exclusive execution of the State that owns them. The handle lives only in
-// a `Frame`, which never leaves its State's invocation, and the constructor's
-// contract forbids detaching it, so moving it with its State moves no access
-// to another thread that the `Arc` it replaces would not have moved.
-unsafe impl Send for RuntimeRef {}
-
-impl RuntimeRef {
-    /// Borrow `runtime` without taking a reference count.
-    ///
-    /// # Safety
-    ///
-    /// The same allocation must stay continuously owned (by the State's
-    /// runtime map, or by another owner the caller names) until the handle
-    /// is dropped, and the handle must stay with the State whose execution
-    /// created it, on that State's exclusive execution path, never detached
-    /// or sent apart from it.
-    unsafe fn new(runtime: &Arc<BytecodeRuntime>) -> Self {
-        Self(std::ptr::NonNull::from(&**runtime))
-    }
-}
-
-impl std::ops::Deref for RuntimeRef {
-    type Target = BytecodeRuntime;
-    #[inline(always)]
-    fn deref(&self) -> &BytecodeRuntime {
-        // SAFETY: `RuntimeRef::new`'s contract keeps the allocation owned
-        // for as long as this handle exists, so the pointer is live, and the
-        // runtime is never mutated through any owner (its cache cells are
-        // `Cell`s read under the State's exclusive execution).
-        unsafe { self.0.as_ref() }
-    }
-}
-
 impl Frame {
     /// Create a frame from bytecode admitted by compilation or snapshot load.
     /// No verification is repeated here: this runs on every call.
-    ///
-    /// # Safety
-    ///
-    /// `runtime` must meet [`RuntimeRef::new`]'s contract for as long as the
-    /// frame exists: continuously owned until the frame is dropped, and the
-    /// frame kept on its State's execution path.
     #[must_use]
-    pub(super) unsafe fn new(
-        runtime: &Arc<BytecodeRuntime>,
+    pub(super) fn new(
+        runtime: Arc<BytecodeRuntime>,
         upvalues: Captures,
         stack_bottom: usize,
     ) -> Self {
         let top = stack_bottom + usize::from(runtime.bytecode.max_stack);
         Self {
-            // SAFETY: this function's contract is `RuntimeRef::new`'s.
-            runtime: unsafe { RuntimeRef::new(runtime) },
+            runtime,
             ip: Cell::new(0),
             upvalues,
             stack_bottom,
             top,
         }
-    }
-
-    /// The runtime this frame executes: its code, literals and caches.
-    #[inline(always)]
-    pub(super) fn runtime(&self) -> &BytecodeRuntime {
-        &self.runtime
     }
 
     /// Get the bytecode being executed.
@@ -397,7 +340,7 @@ impl Frame {
         table: usize,
         upvalues: &[UpvalueRef],
     ) -> Result<()> {
-        let code: &[Instr] = &frame.runtime().bytecode.code;
+        let code: &[Instr] = &frame.runtime.bytecode.code;
         let base = frame.stack_bottom;
         let Some(ptr) = state.stack[table].as_table_ptr() else {
             return Ok(());
@@ -575,7 +518,7 @@ impl Frame {
     /// this: a predecessor-specific path for one chosen successor.
     #[inline(always)]
     fn run_frame(frame: &Frame, state: &mut State, ip: &mut usize) -> Result<Leave> {
-        let code: &[Instr] = &frame.runtime().bytecode.code;
+        let code: &[Instr] = &frame.runtime.bytecode.code;
         let base = frame.stack_bottom;
         // The capture list is immutable once built and the frame outlives
         // the activation, so its representation is selected once here
@@ -749,7 +692,6 @@ impl Frame {
                     ))?;
                 }
 
-                // Table reads
                 // Table reads. These and the table writes and length below
                 // pass the cursor down: their handlers record it as the call
                 // site only on the path that can call out
@@ -1076,7 +1018,7 @@ impl Frame {
                         ra,
                         inst.b() as u8,
                         inst.cache_slot(),
-                        &frame.runtime().caches,
+                        &frame.runtime.caches,
                     ) {
                         FastStep::Stepped => {}
                         FastStep::Advanced => {

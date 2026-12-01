@@ -60,7 +60,7 @@ impl State {
     /// Read global `name` through its lookup cache.
     #[inline(always)]
     pub(super) fn read_global(&self, frame: &Frame, name: u16, cache_slot: Option<u8>) -> Val {
-        let cache = frame.runtime().caches.global(cache_slot);
+        let cache = frame.runtime.caches.global(cache_slot);
         if let Some(val) = cache.and_then(|cache| self.global_env.read_cached(&self.heap, cache)) {
             return val;
         }
@@ -78,7 +78,7 @@ impl State {
         cache_slot: Option<u8>,
         src: usize,
     ) {
-        let cache = frame.runtime().caches.global(cache_slot);
+        let cache = frame.runtime.caches.global(cache_slot);
         let val = &self.stack[src];
         if let Some(cache) = cache
             && self.global_env.write_cached(&mut self.heap, cache, val)
@@ -103,7 +103,7 @@ impl State {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
     pub(super) fn reg_new_table_template(&mut self, frame: &Frame, dst: usize, template: u16) {
-        let prototype = frame.runtime().template(usize::from(template));
+        let prototype = frame.runtime.template(usize::from(template));
         let obj = self.allocator().alloc_table_with_template(prototype);
         self.stack[dst] = Val::table(obj);
     }
@@ -153,7 +153,7 @@ impl State {
             self.stack[dst] = val;
             return Ok(());
         }
-        let cache = frame.runtime().caches.field(cache_slot);
+        let cache = frame.runtime.caches.field(cache_slot);
         match self.resolve_index(receiver, IndexStart::Receiver, key, cache)? {
             IndexOutcome::Value(val) => self.stack[dst] = val,
             IndexOutcome::Call(units) => crate::native_call!(
@@ -215,7 +215,7 @@ impl State {
         key: Val,
         cache_slot: Option<u8>,
     ) -> Option<Val> {
-        let cache = frame.runtime().caches.field(cache_slot)?;
+        let cache = frame.runtime.caches.field(cache_slot)?;
         self.get_current_cached_field(receiver.as_table_ptr()?, key, cache)
     }
 
@@ -254,7 +254,7 @@ impl State {
         let start = match self.heap.table_of(tbl_val) {
             Some(tbl) => {
                 let hint: Option<&TableKeySlot> = if key_val.is_string() {
-                    frame.runtime().caches.table_key(inst.cache_slot())
+                    frame.runtime.caches.table_key(inst.cache_slot())
                 } else {
                     None
                 };
@@ -298,7 +298,7 @@ impl State {
         let receiver = self.stack[table];
         let val = self.stack[src];
         let key = frame.literal(name);
-        let cache = frame.runtime().caches.set_field(cache_slot);
+        let cache = frame.runtime.caches.set_field(cache_slot);
         if !val.is_nil()
             && let Some(ptr) = receiver.as_table_ptr()
             && let Some(cache) = cache
