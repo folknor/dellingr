@@ -326,10 +326,18 @@ impl State {
         // attempt, and `try_numeric_leaf` still owns every reason to decline
         // (`vm/numeric_loop.rs`). The callee's bytecode is read only after
         // the leaf declines (a decline runs no Lua and moves nothing), so no
-        // admission value is live across the leaf call: holding one there
-        // measured 3 to 5 percent slower on `bench/closure`.
+        // admission value is live across the leaf call. The predecessor that
+        // held one there measured 3 to 5 percent slower on `bench/closure`,
+        // but 7f8f5ae also changed when the leaf mirror was initialized, so
+        // that figure does not isolate the held value.
         // `admitted_frame` reads the closure again once the dispatch loop
-        // has exited.
+        // has exited. Each read follows a `&mut State` step (the leaf
+        // attempt, then admission's GC poll), so no borrow spans them in
+        // this API. A fused admission could keep the depth check and poll
+        // in order, then borrow the rooted closure once for the layout and
+        // the frame. That is open if admission is redesigned, or if a
+        // profile shows the post-admission read matters. It is not
+        // worth building on its own.
         if let Some(ptr) = self.stack[idx].as_closure_ptr() {
             if self.heap.closure(ptr).runtime.numeric_leaf.is_some()
                 && self.try_numeric_leaf(idx, num_args, num_ret_expected)
@@ -1300,6 +1308,14 @@ impl State {
     ) -> Result<()> {
         let len = frames.len();
         // The caller published its cursor when it suspended at its `OP_CALL`.
+        // Re-decoding that instruction costs a dependent load chain
+        // (runtime, bytecode, instruction). Carrying the count instead needs
+        // no new field or store: the callee record's `ChainUnits` word,
+        // already stored at admission, has spare bits (depth is capped
+        // far below them). That would have to survive Lua tail replacement
+        // and `__call` chain updates. It is unbuilt: no return-path
+        // measurement implicates the fetch. The 2.7% `ChainUnits` figure
+        // counts against a second store, not against those bits.
         let expected = frames[len - 2].pending_call_results();
         let keep = match expected {
             RetCount::Fixed(wanted) => count.min(usize::from(wanted)),

@@ -579,6 +579,21 @@ impl State {
     /// instrumented `closure` probe put `UpvaluePool::alloc` at 2.6 percent,
     /// which bounds neither the saving nor a wall-clock gain; reopen with a
     /// workload whose closures capture by value in churn.
+    ///
+    /// Each closure takes its own count on its runtime here, and its sweep
+    /// releases it. That is an atomic pair per closure lifetime, on top of
+    /// each frame's count. A safe way to drop it: a stable slot arena owns
+    /// one `Arc<BytecodeRuntime>` per runtime, the bytecode-identity map
+    /// still resolves by bytecode, and closures and activation records
+    /// carry the slot id. Calls would then make a checked indexed read
+    /// instead of a field read, and frames would still clone the owner.
+    /// An `IndexMap` position cannot be the id, because the sweep moves
+    /// entries. The collector would have to resolve ids when tracing
+    /// closures and keep active records, pending allocations,
+    /// nested-prototype retention and literal rooting. Snapshots would have
+    /// to stay keyed by graph identity. Declined on present evidence. Reopen
+    /// if the pair shows up in closure churn (`factory_closure` exercises
+    /// it), or if an admission redesign needs stable runtime ids anyway.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
     pub(super) fn reg_closure(&mut self, frame: &Frame, dst: usize, nested: u16) -> Result<()> {

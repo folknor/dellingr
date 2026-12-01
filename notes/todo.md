@@ -149,38 +149,23 @@ Cosmetic:
 Measured numbers carry commit and host. Entries tagged B-O1 came in through
 the 2026-07-24 corner audits.
 
-### Code slice spills at the dispatch head
-
-Release asm of `Frame::run` at 1eb2322 (bygg): every dispatch reloads the code
-slice length (`0x30(%rsp)`) for the fetch check and its pointer
-(`0xe0(%rsp)`) for the load. Unpriced. It is a register-allocation problem:
-moving the code metadata into `Frame` or walking `frame.runtime` per fetch
-trades the stack loads for other loads and frees no register. The mechanism
-worth trying is shortening live ranges that compete at the head (outline a
-path that keeps unrelated values live), checked first in asm for no new
-reloads, then by matched A/B on `wide_sweep` and `key_sweep` (canonical
-`while`/`repeat`). `closed_mode` runs as a typed region since 1eb2322 and no
-longer measures this; its 4495fca figures (about 55 instructions and 9
-cycles per VM op, -13% with every stack index unchecked) are history.
-Register bounds checks are closed: `unsafe` and every safe shape are refused
-at `Frame::run_frame`.
-
 ### Call path after the frame-stack flattening (B-O1 remainder)
 
-- In addition to the frame's runtime count, a closure with two or more
-  captures clones its shared capture list (`Arc<[UpvalueRef]>`) into every
-  frame. A Rust tail callee can collect the retired caller's closure while
-  the dispatch still holds the capture slice. Measure the share of capture
-  counting on a workload whose hot calls go to closures with two or more
-  captures before designing an owner.
-- Per call, `call_from_lua` reads the callee closure for the leaf gate and
-  its layout, `admitted_frame` reads it again once the loop exits, and the
-  return re-decodes the caller's `OP_CALL` for its result count. Carrying
-  the count in the record would add a store per call. These costs are
-  unmeasured.
-- Creating and freeing a closure takes its own runtime count in addition
-  to the runtime count each frame takes. The cost of the closure's count
-  is unmeasured.
+A closure with two or more captures clones its shared capture list
+(`Arc<[UpvalueRef]>`) into every frame, a second atomic pair per call next to
+the runtime's. The frame must own it, because a Rust tail callee can collect
+the retired caller's closure. No workload prices it. `closed_mode` and
+`upvalue_bounce` call multi-capture closures, but each call runs a
+2,000-iteration loop, which amortizes it. The missing workload is frequent,
+short, non-leaf calls to multi-capture closures. If it shows a cost, the
+safe owner to try is one counted descriptor per multi-capture closure that
+holds both the runtime and the capture list. The closure and its frames each
+hold one `Arc` to it, so admission clones one handle instead of two, and the
+frame still hoists both slices. The descriptor can own the list storage
+directly, so it adds no allocation, and it can hold an exact pair inline.
+Owning the list of refs must not root the upvalue cells: closure tracing
+marks those today. The 24-byte closure slot assertion and the `usize`
+`UpvalueRef` constrain where the refs live, not whether they can move.
 
 Measurement lesson worth keeping: on plantasjen (Zen 3) the first flattened
 version moved frames and records by value and lost 14-22% to store-forwarding

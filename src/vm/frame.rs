@@ -492,6 +492,25 @@ impl Frame {
     /// would need a paged executable stream, refused as costing transitions
     /// and live cursor state for at most the fetch check's 1 to 3%.
     ///
+    /// The code slice pointer is not kept in a register. Release asm at
+    /// 5905d05 (bygg) shows the dispatch head loading it from a stack slot on
+    /// every instruction. The code length, `base` and the operand-extract
+    /// mask stay in caller-saved registers across the back edge, so arm tails
+    /// that made a call reload or rematerialize them before jumping back. Of
+    /// the callee-saved registers, one holds `state`, one the cursor and one
+    /// the NaN-box tag constant. Arms use the other three as temporaries
+    /// that stay live across their calls. The pointer load has a constant
+    /// address, so it can issue ahead of the cursor arithmetic, but its
+    /// result still feeds the fetch. No measurement isolates it. The 1 to 3%
+    /// above prices the fetch check, and the 0 to 2% prices one cached
+    /// pointer-and-length shape. Moving the code metadata into `Frame` or
+    /// reading `frame.runtime` per fetch only trades these loads for others.
+    /// Outlining paths to shorten the live ranges that compete at the head
+    /// would change LLVM's register assignment for the whole match. In this
+    /// layout, binaries that execute the same path have measured 11% apart.
+    /// So it is not pursued as a separate item. A broader dispatch change
+    /// that revisits it should diff this asm and run matched layout controls.
+    ///
     /// One `match` is the dispatch on purpose. Threaded dispatch, where each
     /// handler transfers straight to the next (which can give each handler
     /// its own indirect branch site, optionally through a predecoded stream
