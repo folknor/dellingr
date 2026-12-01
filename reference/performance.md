@@ -17,6 +17,33 @@ figures are in reference/native-calls.md ("Current native bytes per level");
 the history of the largest cycle across both profiles is under "Native stack
 frames and cycles" below.
 
+## Alternate field positions per site, 2026-12-01
+
+`calls/entity_tick` runs one canonical tick over four classes whose
+constructors place `x`, `y`, `vx` and `vy` at different positions. The
+instrumented run counted six `resolve_index` calls per entity: each of the
+five GET_FIELD sites missed the dispatch hint and refilled its own-field
+entry from the keyed lookup, and the SELF site, whose receivers hold no raw
+`step`, missed its two method entries over four classes. A field slot now
+keeps three displaced positions, read key-checked inside the resolver before
+the keyed probe. Matched `--commit` rounds on bygg against 74df6d1 with the
+workload added, three rounds per code-alignment recipe (invocation
+ceb448cd): `entity_tick` 4896 to 4290 ms (f6), 4947 to 4238 (l64), 5169 to
+4274 (none), 3 of 3 each; `wide_sweep` 1822 to 1837 and 1813 to 1835 (under
+1 percent; the unaligned base build was the slow 2772); `record_tables` and
+`object_fields` within 3 percent with the sign moving with the recipe.
+
+Measured and not landed, each against that base unless named: the positions
+as three full-width `KeyedIndex` cells (24 bytes per slot) made `wide_sweep`,
+which never reaches them, about 8 percent slower under every recipe
+(invocation 3c89e399); four method identity entries with FIFO replacement
+bought `entity_tick` about 1 percent and slowed `method_step` and
+`object_fields` (invocation fad64627); a cross-receiver store hint through
+the entry's position and three store-side alternates, against the landed
+read side without it, moved `entity_tick` with the recipe and slowed
+`object_fields` 1.5 to 2.7 percent (invocation de60f632). Reasons at
+`FieldLookupCacheSlot` and `State::store_field`.
+
 ## Uncounted frame runtime borrow, declined, 2026-12-01
 
 The c60b9d3 variant replaced the frame's `Arc<BytecodeRuntime>` with a

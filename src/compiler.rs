@@ -130,7 +130,11 @@ impl Bytecode {
     /// a fixed receiver warms both sites in one pass (the store fills from
     /// its own insert), same-position receivers are answered by the read's
     /// position hint without a refill, and field leaves already share one
-    /// site per source and key. No workload has the alternating shape.
+    /// site per source and key. `calls/entity_tick` has the alternating
+    /// shape, and it is answered without sharing: the read side keeps
+    /// alternate positions, and a store that reached them was measured and
+    /// refused (`State::store_field`), so a shared cell would warm nothing
+    /// that pays.
     fn assign_cache_slots(&mut self) {
         /// Allocate the next slot of one cache family, or `None` once the
         /// family holds `MAX_CACHE_SLOTS` slots.

@@ -2,8 +2,8 @@ use super::MetaName;
 use super::State;
 use super::Val;
 use super::caches::{
-    FieldLookupCacheEntry, FieldLookupCacheSlot, METHOD_ENTRIES, MethodLookupCacheEntry,
-    StringMethodCacheEntry,
+    FIELD_ALTERNATES, FieldLookupCacheEntry, FieldLookupCacheSlot, METHOD_ENTRIES,
+    MethodLookupCacheEntry, StringMethodCacheEntry,
 };
 use super::object::TablePtr;
 
@@ -24,6 +24,22 @@ impl State {
         }
 
         let tbl = self.heap.table(ptr);
+        // The site's alternate positions, key-checked in this receiver: a
+        // live slot holding the key is the one the keyed lookup finds, and
+        // an own hit answers before any metatable, so this skips the probe
+        // and never changes an answer. Kept out of the dispatch hit (see
+        // `State::get_current_cached_field`). An alternate hit refills
+        // nothing, so a site cycling up to four layouts keeps every guess.
+        if let Some(cache) = cache {
+            // bounded: FIELD_ALTERNATES cells
+            for position in 0..FIELD_ALTERNATES {
+                if let Some(at) = cache.field_alternates().get(position)
+                    && let Some(val) = tbl.string_value_at_keyed(at, key)
+                {
+                    return (Some(val), None);
+                }
+            }
+        }
         if let Some((slot, val)) = tbl.find_slot(&key) {
             if let Some(cache) = cache {
                 cache.set_field(FieldLookupCacheEntry { table: ptr, slot });
@@ -94,10 +110,14 @@ impl State {
     /// declined: for a site whose receivers share a layout this hint gives
     /// the same keyed-position read after one miss, so the compiler form only
     /// saves that miss, and proving which constructor a local holds needs the
-    /// dataflow the `codegen.rs` header refuses. Where it could still help is
-    /// a site whose receivers have competing layouts, which re-miss here
-    /// because a cross-receiver hit does not refresh the entry; that is the
-    /// multi-position question, not a compile-time one.
+    /// dataflow the `codegen.rs` header refuses. A site whose receivers have
+    /// competing layouts re-misses here, since a cross-receiver hit does not
+    /// refresh the entry; the resolver answers it from the slot's alternate
+    /// positions (`State::get_table_field_direct`), which keeps this hit,
+    /// inlined into the dispatch loop, as it was. Checking them here was
+    /// built once, with the wide 24-byte cells (`FieldLookupCacheSlot`), and
+    /// measured `wide_sweep` about 4 percent slower, so neither the inline
+    /// placement nor the slot growth is cleared by that run on its own.
     #[inline(always)]
     pub(super) fn get_current_cached_field(
         &self,

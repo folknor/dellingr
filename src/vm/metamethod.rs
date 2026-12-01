@@ -479,10 +479,15 @@ impl State {
         // behind the outlined call, it is the store twin of the read-side
         // refill that measured no gain (see `State::get_cached_field`), and
         // on a raw store it trades one mutable probe for a read and a second
-        // access. No workload drives canonical cross-receiver overwrites:
-        // stores over record arrays run in regions and field leaves, whose
-        // record slot already reuses positions. Reopen on such a workload,
-        // measured.
+        // access. Built again on 2026-12-01 with the read side's alternates:
+        // the entry's position and three displaced ones, each key-checked
+        // and overwritten in one mutable access in the raw string branch
+        // here, declining tables marked on a route. `calls/entity_tick`
+        // (four layouts at two canonical stores) moved with the
+        // code-alignment recipe (1.7 percent faster under one, 5.7 slower
+        // under another), and `object_fields`, whose constructor stores
+        // only add keys, was 1.5 to 2.7 percent slower under both. Reopen
+        // on a workload dominated by canonical cross-layout overwrites.
         // A string key with a value is a raw store whose insert reports the
         // slot it wrote, so the cache is filled without a second lookup.
         let raw_string = if val.is_nil() {

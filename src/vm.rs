@@ -2498,6 +2498,73 @@ mod runtime_tests {
         assert_eq!(retained.slot, stale.slot);
     }
 
+    /// A site whose receivers place the key at four positions keeps the
+    /// three a refill displaced, and the resolver answers a receiver of any
+    /// of those layouts from them without moving the entry. A site that has
+    /// only ever seen one table learns no alternate, so its entry is the
+    /// one the keyed lookup filled.
+    #[test]
+    fn field_alternates_answer_displaced_layouts_without_refill() {
+        let _hits = caches::HitMode::required();
+        let mut state = State::new();
+        state.gc_disable_auto();
+        crate::Program::compile(
+            "function get(t) local v = t.k if v == nil then error('no k') end return v end \
+             local only = { k = 0 } get(only) get(only) \
+             local a = { k = 1, p = 0, q = 0, r = 0, s = 0 } \
+             local b = { p = 0, k = 2, q = 0, r = 0, s = 0 } \
+             local c = { p = 0, q = 0, k = 3, r = 0, s = 0 } \
+             local d = { p = 0, q = 0, r = 0, k = 4, s = 0 } \
+             function lone() return only.k end lone() lone() \
+             local i = 0 while i < 2 do get(a) get(b) get(c) get(d) i = i + 1 end \
+             return { p = 9, k = 5, q = 0, r = 0, s = 0 }, 'k', d",
+            None,
+        )
+        .and_then(|program| state.load(&program))
+        .and_then(|()| state.call(ArgCount::Fixed(0), RetCount::Fixed(3)))
+        .expect("chunk returns a fresh receiver, its key and the last one read");
+
+        let receiver = state.stack[0].as_table_ptr().expect("receiver is a table");
+        let key = state.stack[1];
+        let last = state.stack[2]
+            .as_table_ptr()
+            .expect("last receiver is a table");
+        let slots: Vec<_> = state
+            .bytecode_caches
+            .values()
+            .flat_map(|runtime| &runtime.caches.field_lookup)
+            .filter(|cache| cache.get_field().is_some())
+            .collect();
+        let learned = |cache: &&caches::FieldLookupCacheSlot| {
+            (0..caches::FIELD_ALTERNATES)
+                .filter(|&position| cache.field_alternates().get(position).is_some())
+                .count()
+        };
+        let cycling = slots
+            .iter()
+            .find(|cache| learned(cache) == caches::FIELD_ALTERNATES)
+            .expect("the cycling site learned every alternate");
+        assert!(
+            slots.iter().any(|cache| learned(cache) == 0),
+            "the one-table sites learned nothing"
+        );
+        let entry = cycling.get_field().expect("the cycling site has an entry");
+        assert_eq!(entry.table, last);
+
+        // Layout `b` sits behind the entry's position: the dispatch hint
+        // misses and the resolver's alternates answer.
+        assert_eq!(state.get_current_cached_field(receiver, key, cycling), None);
+        assert_eq!(
+            state.get_table_field_direct(receiver, key, Some(cycling)),
+            (Some(Val::num(5.0)), None)
+        );
+        assert_eq!(
+            cycling.get_field(),
+            Some(entry),
+            "an alternate hit refills nothing"
+        );
+    }
+
     /// Cache handles are weak: a pruning collection that frees a cached
     /// object must clear every entry naming it, or a later object reusing its
     /// arena slot with a wrapped generation would satisfy the entry's handle

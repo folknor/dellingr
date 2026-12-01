@@ -473,6 +473,10 @@ xxhash = "128ab7e16521ded779a23c4d0a0488d7"
 file = "bench/key_sweep.lua"
 xxhash = "c5bc66615eb4f1d388078e0f282b0abe"
 
+[data.workloads.bench.entity_tick]
+file = "bench/entity_tick.lua"
+xxhash = "09eb1134cf58c75ccde23076e36a8c36"
+
 [data.workloads.hotpath.benchmark]
 file = "examples/composite/benchmark.lua"
 xxhash = "fd1b898cc308645a3135b078c4fd180a"
@@ -764,6 +768,10 @@ xxhash = "68804fca7d4bb95dcc7ae7f38ca04abe"
 [data.workloads.hotpath.key_sweep]
 file = "examples/tables/key_sweep.lua"
 xxhash = "7221c87ea2e3167b3c095fe047770024"
+
+[data.workloads.hotpath.entity_tick]
+file = "examples/calls/entity_tick.lua"
+xxhash = "63c1b2d8c9867088843a7ed9918a91f2"
 
 # Rust-driven scenarios (brokkr.d/host.lua): one pinned file per kind and
 # scale under bench/host/ (seconds scale) and bench/host/small/ (ms scale,

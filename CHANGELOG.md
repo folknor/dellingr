@@ -135,7 +135,9 @@ replays.
   or update fields (`return t.x * k`, `s.c = k * y`).
 - Lua values are eight bytes, halving stack and table storage.
 - Field reads check the key's last-known position before a full lookup, and
-  multi-level `__index` routes are cached.
+  multi-level `__index` routes are cached. A field site whose receivers come
+  from differently ordered constructors (one update over a mixed entity list)
+  remembers up to four positions.
 - Standard library leaf functions (`math.*`, `type`, `rawget`, `select`,
   `table.insert`, ...) run in the dispatch loop without a Rust callback.
 - Table constructors with many named fields store them in one step.

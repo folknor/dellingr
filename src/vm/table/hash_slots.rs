@@ -58,9 +58,10 @@ pub(super) struct HashSlots {
 /// write, a pinned initialization and a lookup never detach.
 ///
 /// The detached copy is a clone, which keeps the bucket count, layout and
-/// growth headroom, so `resident_bytes` reports the same size shared or
-/// owned: each table is charged the full index whether or not it shares the
-/// allocation, and detaching moves no collection score.
+/// growth headroom. No index is charged by its own size, shared or owned:
+/// `resident_bytes` charges entry capacity at a fixed literal that stands
+/// for the entry's share of the index, so sharing and detaching move no
+/// collection score.
 #[derive(Debug)]
 enum Index {
     Owned(HashTable<usize>),

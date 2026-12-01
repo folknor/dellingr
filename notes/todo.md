@@ -267,24 +267,6 @@ Two problems, two designs (sparred 2026-12-01):
   reach automatic collection at different points unless the charge follows
   a virtual legacy capacity.
 
-### Field-site position hints: residue
-
-GET_FIELD and SELF read the site's cached position in any table receiver as
-a key-checked hint (`State::get_current_cached_field`, `Table::string_value_at`;
-the measurements and the refused shape-id IC are recorded there). What is
-left is one position per site. A site whose receivers alternate between
-layouts that hold the key at different positions misses on every switch and
-refills from the keyed lookup. N positions per site cover the same hits a
-per-site set of N shape guards would, with no table field; each failed
-guess reads another slot of the receiver, where a shape guard would compare
-an already-loaded id. The same alternating shape is the only one where a
-`GET_FIELD`/`SET_FIELD` pair on one receiver and key would gain from
-sharing a cell (the read's refill would warm the store); the reasoning is at
-`Bytecode::assign_cache_slots`. No registered workload has it: promote
-either on one with persistent alternating-offset misses. A cross-receiver
-store hint is refused on cost, not soundness (reasoning at
-`State::store_field`).
-
 ### Branching leaves: field sites resolved on every path (2026-11-25)
 
 Every field site of a leaf is resolved before it runs, so a leaf whose
@@ -299,50 +281,54 @@ field leaves keep the whole-weight test.)
 ### Shared record layouts: the storage side
 
 Residue after the shared template index landed (constructor-template tables
-share their prototype's position index copy-on-write, each still charged the
-full index, so pacing and snapshots did not move; `hash_slots::Index`).
+share their prototype's position index copy-on-write; no index is charged
+by its own size, so pacing and snapshots did not move; `hash_slots::Index`).
 
 Still per instance: the slot vector with its keys. A shape-owned key list
-beside a dense value block would drop the key copies, but the key-checked
-field hit (`Table::string_value_at`) would then read key and value from two
-allocations instead of one slot; it reopens only with a measured win on a
-field-read workload as well as on `record_tables`. Fusing pinned writes after
-a dynamic value was built and measured inconclusive (reasoning at
-`Frame::template_init_run`).
+beside a dense value block would drop the key copies. `record_tables` shows
+the prototype copy (`HashSlots::copy_with_capacity` copies every key with
+its nil) and the split-load cost, but its short-lived records give little
+leverage on the rest of the case: a large persistent population of records
+from a few constructors, its retained footprint, and `Table::mark_values`
+tracing the same keys in every instance, where tracing each layout's keys
+once per collection would pay. Promote on such a
+workload with a prototype that also measures field reads, since the
+key-checked hit (`Table::string_value_at` and the resolver's alternate
+positions) would read key and value from two allocations. In c661ff1 an
+array-state enum that put a second representation test on every hash access
+made `record_tables` 9 to 14 percent slower across code-alignment recipes; a
+design with one access path for owned and shared maps is not shown to pay
+that, but owes the measurement. It owes: layout ownership once the constructor's runtime dies
+(the collector must trace the keys from a reachable owner), deletes and
+appends on one instance, `Table::compact_dead`, `next_with_index` and
+`snapshot_hash_slots` keeping logical slot order and tombstones, and
+resident accounting that keeps the collection schedule across save and
+restore. Fusing pinned writes after a dynamic value was built and measured
+inconclusive (reasoning at `Frame::template_init_run`).
 
-### Method IC: three or more receiver metatables at one canonical site
+### Method IC: a key-checked position pair for metatables beyond two
 
-Each allocated GET_FIELD or SELF slot holds two one-level method entries
-(two-way LRU, keyed by receiver metatable identity) beside the field, route
-and string-method cells. The SELF-only family split is refused (reason at
-`FieldLookupCacheSlot`). The registered method kernels (`method`,
-`method_polymorphic`) now run in typed loop regions, whose per-run cache
-keys up to eight metatables, so they no longer exercise this IC; no
-registered workload has a canonical site cycling three or more one-level
-receiver metatables.
-
-The case that would: a canonical site (a host callback `tick(obj)` doing
-`obj:step()`, or a shared accessor for a prototype default) cycling three
-or more metatables, including per-instance metatables that share one
-`__index` table, which exhaust identity-keyed entries though the route is
-the same. First shape to try: a hit-only key-checked position pair after the
-receiver's raw miss (the remembered `__index` position on the live
-metatable still holds `__index`, its value is a table, and the remembered
-position there still holds the site's key with a non-nil value; any failed
-check falls through), the cross-receiver own-field hint applied twice. If
-positions are stable but incompatible, a bounded overflow consulted only
-after the inline entries miss. A State-global (metatable, key) backstop is
-untested, not refused.
-
-Signal: a workload of that kind with measured replacement misses, or a
-memory profile where field cache slots matter.
-
-Note: caching misses was tried and dropped. An exact absence proof (no hash
-slot for the key, unchanged version and slot count) is sound but validating
-it reads as many tables as the uncached miss, so it saved nothing on
-`bench/method_chain.lua`. The repeated direct attempt that cost it its time
-is gone since the register-native rewrite (each table read once per
-lookup; 85.3 to 64.7 ms warm, plantasjen, df80d81 against the rewrite).
+More identity entries are refused on measurement (reason at
+`FieldLookupCacheSlot`): `calls/entity_tick` cycles four classes through one
+canonical `e:step()` and four entries, every call a hit, bought about 1
+percent there. What is
+left is a different mechanism, a hit-only key-checked position pair: the
+remembered `__index` position in the receiver's live metatable still holds
+`__index`, its current value is a table, and the remembered position there
+holds the site's key live; any failed check falls through to
+`State::walk_index`. Its coverage is per-instance metatables sharing one
+`__index` table (identity entries churn, one pair hits), and its hit could
+cost less than an identity entry's on classes with compatible positions
+(no identity scan, no cached-handler compare, a key check instead of the
+version). `entity_tick` has the compatible-position shape (each class sets
+`__index` then `step`), so it can measure the hit-cost question, bounded by
+that 1 percent; no workload has per-instance metatables. Obligations at
+`walk_index`: the
+pair reads the current `__index` and follows it (a replaced handler table
+with the key at the same position answers from the new one); an `__index`
+replaced by a function, and a tombstoned key in the first handler table with
+a deeper handler supplying it, both fall through to the walk, which owns call
+setup and depth units.
 
 ### `ipairs` regions: eager record bind (2026-11-25)
 

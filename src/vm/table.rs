@@ -500,6 +500,20 @@ impl HashProbe {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeyedIndex(usize);
 
+impl KeyedIndex {
+    /// The position in 32 bits, saturating: every position from `u32::MAX`
+    /// up narrows to `u32::MAX`, which a cache storing the narrow form
+    /// reserves as its empty marker and so keeps no guess for.
+    pub(super) fn narrow(self) -> u32 {
+        crate::saturate::saturating_cast(self.0)
+    }
+
+    pub(super) fn widen(narrow: u32) -> Self {
+        // Saturating: a position past the address space reads as missing.
+        Self(crate::saturate::saturating_cast(narrow))
+    }
+}
+
 /// What the debug shape witness last saw: the version, the number of hash
 /// slots, and a fingerprint of their keys in physical order.
 #[cfg(debug_assertions)]
@@ -739,8 +753,9 @@ impl TombstonesAndDense {
 /// index layout and the reserved capacity of a fresh build, so `pairs`
 /// order, snapshots and the backing charged to the collector are those of
 /// building the map key by key. The copies share the prototype's index
-/// allocation copy-on-write (`hash_slots::Index`), and each is still charged
-/// the full index. The slot vector, keys included, stays per table: a field
+/// allocation copy-on-write (`hash_slots::Index`), which moves no charge,
+/// since no index is charged by its own size. The slot vector, keys
+/// included, stays per table: a field
 /// hit reads its key and value from one slot, and a key-free value block
 /// beside a shared key list would split them.
 ///
@@ -1191,7 +1206,19 @@ impl Table {
     /// Forced inline: it is the GET_FIELD dispatch hit over many receivers.
     #[inline(always)]
     pub(super) fn string_value_at(&self, slot: SlotRef, key: Val) -> Option<Val> {
-        let index = slot.index;
+        self.string_value_at_keyed(KeyedIndex(slot.index), key)
+    }
+
+    /// The position `slot` names, as a key-checked position.
+    #[inline(always)]
+    pub(super) fn keyed_position(slot: SlotRef) -> KeyedIndex {
+        KeyedIndex(slot.index)
+    }
+
+    /// [`Self::string_value_at`] for a bare position.
+    #[inline(always)]
+    pub(super) fn string_value_at_keyed(&self, at: KeyedIndex, key: Val) -> Option<Val> {
+        let index = at.0;
         let (slot_key, value) = match &self.storage {
             TableStorage::Inline { entries, len } => entries[..usize::from(*len)].get(index)?,
             TableStorage::Map(map, _) => map.get(index)?,

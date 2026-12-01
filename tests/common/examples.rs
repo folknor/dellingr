@@ -17,6 +17,7 @@ examples! {
     alloc_short_tables: "examples/alloc/short_tables.lua",
     alloc_static_records: "examples/alloc/static_records.lua",
     basic: "examples/basic.lua",
+    calls_entity_tick: "examples/calls/entity_tick.lua",
     calls_factory_closure: "examples/calls/factory_closure.lua",
     calls_fixedarg: "examples/calls/fixedarg.lua",
     calls_general: "examples/calls/general.lua",

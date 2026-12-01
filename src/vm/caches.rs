@@ -6,7 +6,7 @@ use crate::compiler::Bytecode;
 
 use super::lua_val::Val;
 use super::object::{GcHeap, TablePtr};
-use super::table::{HashProbe, KeyedIndex, SlotRef, TemplatePrototype};
+use super::table::{HashProbe, KeyedIndex, SlotRef, Table, TemplatePrototype};
 
 // Under `disable-inline-caches` every cache read misses (the builtin mirror
 // included), and every library leaf declines to its callback (`vm/leaf.rs`).
@@ -283,6 +283,10 @@ pub(super) struct StringMethodCacheEntry {
 /// two classes (`shape:area()` over circles and squares) keeps both instead
 /// of refilling one entry on every alternation.
 pub(super) const METHOD_ENTRIES: usize = 2;
+
+/// How many displaced field positions a field slot keeps beside its entry:
+/// a site serving four layouts (`calls/entity_tick`) covers them all.
+pub(super) const FIELD_ALTERNATES: usize = 3;
 // The victim cell names "the other position", which only two entries have.
 const _: () = assert!(METHOD_ENTRIES == 2);
 
@@ -292,13 +296,33 @@ const _: () = assert!(METHOD_ENTRIES == 2);
 /// can fill them, and a SELF site calling a function stored on the receiver
 /// uses `field_entry`. Opcode does not predict which cells a site uses, so a
 /// compiler split giving method entries only to SELF sites would drop
-/// inherited-read coverage from GET_FIELD; it was weighed and refused. A third
-/// method entry waits on a canonical (non-region) site measured cycling three
-/// or more receiver metatables, for instance per-instance metatables sharing
-/// one `__index` table.
+/// inherited-read coverage from GET_FIELD; it was weighed and refused.
+///
+/// More method entries were measured and refused on 2026-12-01: four
+/// identity entries with FIFO replacement made `calls/entity_tick` (one
+/// canonical `e:step()` cycling four classes, so every call missed two
+/// entries) about 1 percent faster in 2 of 3 matched pairs, while
+/// `method_step` and `object_fields` were slower in 3 of 3 (the variant
+/// widened every field slot and changed the replacement policy, and the run
+/// does not separate the two). Every call hit there, so that is the hit-rate
+/// ceiling on such a site; a missed one-level method costs two keyed probes
+/// past the receiver's own miss, little beside the call.
+///
+/// The alternate positions were sized against the slot as well: as three
+/// full-width `KeyedIndex` cells (24 bytes) they made `wide_sweep`, which
+/// never reads them, about 8 percent slower under every code-alignment
+/// recipe; the narrow 12-byte form is flat there.
 #[derive(Debug, Default)]
 pub(super) struct FieldLookupCacheSlot {
     field_entry: Cell<Option<FieldLookupCacheEntry>>,
+    /// Positions the field entry held before a refill from another table
+    /// displaced it, newest first: a site whose receivers come from
+    /// constructors that place the key differently (one tick over a mixed
+    /// entity list) keeps a guess per layout. Bare positions, key-checked
+    /// on use like the dispatch hint, so they hold no handle and need no
+    /// version. Consulted only inside the resolver, after the dispatch hint
+    /// missed and before the keyed lookup (`State::get_table_field_direct`).
+    field_alternates: AlternatePositions,
     /// Each entry is validated on its own, so each is a proven hit by itself.
     /// No two name the same receiver metatable (`fill_method`).
     method_entries: [Cell<Option<MethodLookupCacheEntry>>; METHOD_ENTRIES],
@@ -320,8 +344,21 @@ impl FieldLookupCacheSlot {
         self.field_entry.get()
     }
 
+    /// Fill the field entry. A refill from another table at another
+    /// position keeps the displaced position as the newest alternate,
+    /// dropping the oldest; a position already held is not duplicated.
+    /// Alternate hits write nothing back, so a site whose receivers cycle
+    /// layouts keeps its primary on one of them instead of trading it on
+    /// every step.
     pub(super) fn set_field(&self, entry: FieldLookupCacheEntry) {
+        self.field_alternates
+            .remember_displaced(self.field_entry.get(), entry);
         self.field_entry.set(Some(entry));
+    }
+
+    #[inline(always)]
+    pub(super) fn field_alternates(&self) -> &AlternatePositions {
+        &self.field_alternates
     }
 
     /// The method entry at `position` (below [`METHOD_ENTRIES`]).
@@ -389,6 +426,67 @@ impl FieldLookupCacheSlot {
 
     pub(super) fn set_string_method(&self, entry: StringMethodCacheEntry) {
         self.string_method_entry.set(Some(entry));
+    }
+}
+
+/// A field site's alternate positions: where the site's key sat
+/// in receivers of other layouts, newest first. Bare positions, key-checked
+/// on every use, so they hold no handle, need no version and are never
+/// pruned. Stored narrow, with an empty marker, so the three cost twelve
+/// bytes of the slot.
+#[derive(Debug)]
+pub(super) struct AlternatePositions {
+    cells: [Cell<u32>; FIELD_ALTERNATES],
+}
+
+impl Default for AlternatePositions {
+    fn default() -> Self {
+        Self {
+            cells: std::array::from_fn(|_| Cell::new(Self::EMPTY)),
+        }
+    }
+}
+
+impl AlternatePositions {
+    const EMPTY: u32 = u32::MAX;
+
+    /// The alternate at `position` (below [`FIELD_ALTERNATES`]), if one was
+    /// learned.
+    #[inline(always)]
+    pub(super) fn get(&self, position: usize) -> Option<KeyedIndex> {
+        #[cfg(feature = "disable-inline-caches")]
+        if hits_disabled() {
+            return None;
+        }
+        let narrow = self.cells[position].get();
+        (narrow != Self::EMPTY).then(|| KeyedIndex::widen(narrow))
+    }
+
+    /// Keep the position a refill from another table displaces, newest
+    /// first, dropping the oldest. A refill from the same table, a position
+    /// the new entry names or one already held adds nothing.
+    fn remember_displaced(&self, old: Option<FieldLookupCacheEntry>, new: FieldLookupCacheEntry) {
+        let Some(old) = old else {
+            return;
+        };
+        if old.table == new.table {
+            return;
+        }
+        let old_at = Table::keyed_position(old.slot);
+        let narrow = old_at.narrow();
+        if narrow == Self::EMPTY {
+            return;
+        }
+        if old_at == Table::keyed_position(new.slot)
+            || self.cells.iter().any(|cell| cell.get() == narrow)
+        {
+            return;
+        }
+        // bounded: FIELD_ALTERNATES cells
+        for position in (1..FIELD_ALTERNATES).rev() {
+            self.cells[position].set(self.cells[position - 1].get());
+        }
+        self.cells[0].set(narrow);
     }
 }
 
@@ -582,6 +680,7 @@ impl RuntimeCaches {
             // survivor one miss, never an answer.
             let FieldLookupCacheSlot {
                 field_entry,
+                field_alternates: _,
                 method_entries: [method_first, method_second],
                 method_victim: _,
                 route_entry,
@@ -631,6 +730,7 @@ impl RuntimeCaches {
         for slot in field_lookup {
             let FieldLookupCacheSlot {
                 field_entry,
+                field_alternates: _,
                 method_entries,
                 method_victim: _,
                 route_entry,
