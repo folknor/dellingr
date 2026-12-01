@@ -48,13 +48,34 @@ fn region_program(twin: &str) -> String {
     )
 }
 
-/// Outcome of `run()` under `budget`: whether it completed, the meter, and
-/// what the captured locals hold afterwards.
+/// How `run()` ended: `Ok` or the refusal's whole `Debug` record (kind with
+/// `used` and `budget`, line, column, source and stack trace), so a region
+/// that refused at another instruction or with another trace than
+/// canonical dispatch differs here, not only in the meter.
+type Ending = Result<(), String>;
+
+/// `Ok`, or the budget refusal as an `Ending`; any other error panics, so
+/// a sweep cannot degenerate into two equal failures of another kind.
+fn ending<T>(result: Result<T, dellingr::error::Error>, budget: i64) -> Result<T, String> {
+    result.map_err(|error| {
+        assert!(
+            matches!(
+                error.kind(),
+                dellingr::error::ErrorKind::BudgetExceeded { .. }
+            ),
+            "budget {budget} returned {error:?}"
+        );
+        format!("{error:?}")
+    })
+}
+
+/// Outcome of `run()` under `budget`: how it ended, the meter, and what
+/// the captured locals hold afterwards.
 fn region_outcome(
     model: &CostModel,
     program: &dellingr::Program,
     budget: i64,
-) -> (bool, u64, [f64; 3]) {
+) -> (Ending, u64, [f64; 3]) {
     region_outcome_at(model, program, budget, false)
 }
 
@@ -75,7 +96,7 @@ fn region_outcome_at(
     program: &dellingr::Program,
     budget: i64,
     collecting: bool,
-) -> (bool, u64, [f64; 3]) {
+) -> (Ending, u64, [f64; 3]) {
     let mut state = State::builder()
         .costing(Costing::Metered(model.clone()))
         .build();
@@ -92,19 +113,10 @@ fn region_outcome_at(
     support::run_program(&mut state, program);
     state.set_cost_budget(budget).expect("the State is metered");
     state.get_global("run").expect("run is defined");
-    let completed = match state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
-        Ok(_) => true,
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.kind(),
-                    dellingr::error::ErrorKind::BudgetExceeded { .. }
-                ),
-                "budget {budget} returned {error:?}"
-            );
-            false
-        }
-    };
+    let completed = ending(
+        state.call(ArgCount::Fixed(0), RetCount::Fixed(1)).map(drop),
+        budget,
+    );
     let used = state.cost_used();
     state
         .set_cost_budget(i64::MAX)
@@ -185,7 +197,7 @@ fn literal_region_program(twin: &str) -> String {
 fn literal_region_matches_canonical_dispatch_at_every_budget() {
     let region = support::compile(literal_region_program(""));
     let canonical = support::compile(literal_region_program("local _u = up"));
-    let bits = |(completed, used, values): (bool, u64, [f64; 3])| {
+    let bits = |(completed, used, values): (Ending, u64, [f64; 3])| {
         (completed, used, values.map(f64::to_bits))
     };
     let models = [
@@ -237,7 +249,7 @@ fn nan_region_program(twin: &str) -> String {
 fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
     let region = support::compile(nan_region_program(""));
     let canonical = support::compile(nan_region_program("local _u = up"));
-    let bits = |(completed, used, values): (bool, u64, [f64; 3])| {
+    let bits = |(completed, used, values): (Ending, u64, [f64; 3])| {
         (completed, used, values.map(f64::to_bits))
     };
     let models = [
@@ -1188,6 +1200,107 @@ fn numeric_loop_region_with_method_calls_on_records_matches_canonical_dispatch_a
     }
 }
 
+/// Method calls on records whose leaves read captured numbers, so each
+/// class binding at the one `s:step(i)` site carries its own capture seed:
+/// `A:step` reads `gain`, a closed cell the outer loop rewrites between
+/// region entries (a seed is read per entry, not per run of the program);
+/// two classes made by `scaled` share one function literal but capture
+/// different values, interleaved at the site; and `D:step`, which the
+/// inner loop's records reach only from round 3, captures `bias`, a local
+/// of `run` that the region itself increments before each call, so its
+/// cell is open on the region's frame and admission refuses it at the
+/// lookup (a stale seed or stack read would show in `sum`). `{twin}` keeps
+/// the loop canonical and `{leaf_twin}` every leaf; neither changes a
+/// charge, and each sits on its own line so every location is shared.
+fn captured_method_program(twin: &str, leaf_twin: &str) -> String {
+    format!(
+        r#"
+        local up = 0
+        local gain = 3
+        local A = {{}}
+        A.__index = A
+        function A:step(x)
+            {leaf_twin}
+            return self.v * gain + x
+        end
+        local function setgain(g) gain = g end
+        local function scaled(s)
+            local C = {{}}
+            C.__index = C
+            function C:step(x)
+                {leaf_twin}
+                return self.v * s - x
+            end
+            return C
+        end
+        local B = scaled(2)
+        local C = scaled(-1.5)
+        local items = {{}}
+        function run()
+            local sum, k, bias = 0.5, 0, 0
+            local D = {{}}
+            D.__index = D
+            function D:step(x)
+                {leaf_twin}
+                return bias * x
+            end
+            peek = function() return sum, k, gain end
+            local classes = {{ A, B, C, B, C, A, B, C }}
+            for i = 1, 8 do items[i] = setmetatable({{ v = i }}, classes[i]) end
+            for round = 1, 4 do
+                for i = 1, 8 do
+                    bias = bias + 1
+                    sum = sum + items[i]:step(i)
+                    if sum > 50 then sum = sum - 50 end
+                    k = k + i
+                    {twin}
+                end
+                setgain(round + 0.5)
+                if round == 2 then
+                    items[5] = setmetatable({{ v = 0 }}, D)
+                    items[7] = setmetatable({{ v = 0 }}, D)
+                end
+            end
+            return sum
+        end
+        "#
+    )
+}
+
+#[test]
+fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_budget() {
+    let region = support::compile(captured_method_program("", ""));
+    // Only the loop canonical: the same leaves, called directly.
+    let direct = support::compile(captured_method_program("local _u = up", ""));
+    let canonical = support::compile(captured_method_program("local _u = up", "local _u = false"));
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::TableWrite, 4)
+            .with(Charge::Mul, 0)
+            .with(Charge::Add, 3),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        // The sweep's top budget runs the whole program, D included.
+        let whole = region_outcome(model, &region, i64::MAX);
+        assert_eq!(whole.0, Ok(()), "under {model:?}");
+        for budget in (-1..=900).chain([i64::MAX]) {
+            let expected = region_outcome(model, &canonical, budget);
+            assert_eq!(
+                region_outcome(model, &region, budget),
+                expected,
+                "budget {budget} under {model:?}"
+            );
+            assert_eq!(
+                region_outcome(model, &direct, budget),
+                expected,
+                "direct leaves, budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
 /// Field leaves with forward branches: a guard on a field's truthiness (a
 /// boolean, a number the leaf itself stores into the tested field first, a
 /// table), compare-branches with an `else`, called from canonical dispatch
@@ -1753,13 +1866,14 @@ fn record_test_root_program(twin: &str) -> String {
 
 /// `run()` of `source` under `budget` with a collection at every
 /// allocation (a host-set threshold of 1, which checkpoints do not
-/// service) and in each `census`: whether it completed, the meter, and the live object count
-/// right after it returned, which the roots at its last collection decided.
+/// service) and in each `census`: its result or refusal (`ending`), the
+/// meter, and the live object count right after it returned, which the
+/// roots at its last collection decided.
 fn rooted_outcome(
     model: &CostModel,
     program: &dellingr::Program,
     budget: i64,
-) -> (Option<f64>, u64, usize) {
+) -> (Result<f64, String>, u64, usize) {
     let mut state = State::builder()
         .costing(Costing::Metered(model.clone()))
         .build();
@@ -1776,19 +1890,8 @@ fn rooted_outcome(
     state.gc_set_threshold(1);
     state.set_cost_budget(budget).expect("the State is metered");
     state.get_global("run").expect("run is defined");
-    let result = match state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
-        Ok(_) => Some(state.to_number(-1).expect("run returns a number")),
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.kind(),
-                    dellingr::error::ErrorKind::BudgetExceeded { .. }
-                ),
-                "budget {budget} returned {error:?}"
-            );
-            None
-        }
-    };
+    let result = ending(state.call(ArgCount::Fixed(0), RetCount::Fixed(1)), budget)
+        .map(|_| state.to_number(-1).expect("run returns a number"));
     (result, state.cost_used(), state.object_count())
 }
 
