@@ -345,10 +345,9 @@ a registered workload spends time there:
   region against 6.8 s canonically), not record reads. The registered
   `while`/`repeat` workloads are the other kind and were written to stay
   canonical: `wide_sweep` and `key_sweep` probe the GET_FIELD and
-  GET_TABLE key-position hints. On bdac62a (bygg) `key_sweep` ran its
-  kernel about 5% faster than `column_key`, its numeric-`for` twin whose
-  inner loop is a region (a full-kernel comparison; notes/performance.md
-  has the numbers). A region for either form owes its own head and tail:
+  GET_TABLE key-position hints. A record-read body like theirs gains
+  nothing as a region: `column_key`'s numeric-`for` region still trails
+  canonical dispatch (notes/performance.md has the numbers). A region for either form owes its own head and tail:
   zero trips for `while`, the body before the test for `repeat`, and the
   real backward transfer's checkpoint and cursor, never a `FOR_LOOP` tail.
 - Record stores, three separate gaps: a direct store to an invariant

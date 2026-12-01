@@ -15,19 +15,22 @@
 
 Findings filed by later work, after the 2026-11-30 hunt's entries closed.
 
-## PERF-019 - Canonical `repeat` twin faster than the keyed-record region
+## PERF-019 - `column_key`'s region still trails canonical dispatch
 
-`column_key` (numeric `for`; its inner `sum = sum + us[i][key]` loop runs
-as a typed region) and `key_sweep` (the same kernel spelled with `repeat`,
-so canonical dispatch throughout) were run back to back on bdac62a, bygg,
-`brokkr bench wall`, best of 3 (runs 5b77ebc4 and ea4bb414): 50.8 us per
-kernel for `column_key` (50.80 ms warm per `_bench` at K = 1000) against
-48.4 us for `key_sweep` (53.26 ms at K = 1100), about 5% less time on the
-canonical spelling. The two differ in loop-control bytecode at all three
-levels, so this is a full-kernel comparison, not an isolated cost of the
-region runner. A candidate mechanism: the region's record read takes its
-own slot path (`State::record_slot`) instead of the canonical `GET_TABLE`
-key-position hint that `key_sweep` probes, plus a region entry (mirror
-load, key resolution) for each 64-iteration inner loop. Profile both at
-hotpath scale before choosing between a hint in the region's slot path and
-a minimum trip count for entering.
+On 8e74179 (bygg, `brokkr bench wall`, best of 3, dirty experiment) with
+every numeric-`for` region turned off at `FOR_PREP`, `column_key` ran
+2315 ms against 2636 ms with its inner `sum = sum + us[i][key]` loop as a
+typed region; every other region workload won with regions on. Deferring
+the per-pass mirror publication to checkpoints that service the poll flag
+closed most of it (matched 2610 to 2417 ms), leaving the region about 4
+percent behind canonical dispatch (unmatched). The body (record read,
+keyed record read, one add) removes almost no work, so the remainder is
+the control runner's per-operation and per-entry overhead: entry setup
+(the mirror and per-site arrays zeroed, mirror load, key resolution, 60
+entries per kernel) and per-pass `charges` walk and two `cost_fits` tests.
+Carrying the segment's admission into the tail was measured and refused
+(reasoning at the tail charge). A persistent record-slot hint and a
+minimum trip count are refused (reasoning at `State::record_slot` and the
+`FOR_PREP` region entry). What would close it: cheaper entry (only the
+arrays a body shape uses) or a recognition rule that declines a body with
+nothing to remove, which needs a work model, not a one-workload threshold.

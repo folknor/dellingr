@@ -44,6 +44,28 @@ read side without it, moved `entity_tick` with the recipe and slowed
 `object_fields` 1.5 to 2.7 percent (invocation de60f632). Reasons at
 `FieldLookupCacheSlot` and `State::store_field`.
 
+## Region mirror published only for a serviced checkpoint, 2026-12-01
+
+`column_key`'s inner loop, a typed region since the keyed record read,
+measured slower than canonical dispatch of the same loop: on 8e74179, bygg,
+`brokkr bench wall` best of 3, 2636 ms with the region against 2315 ms with
+every numeric-`for` region turned off at `FOR_PREP` (dirty experiment);
+`store_loop`, `alive_update`, `object_fields`, `method_step`, `cull`,
+`numeric_index`, `closed_tally`, `closed_mode`, `method_polymorphic` and
+`arithmetic` all won with regions on. Its record and the record's value
+share one register, so the record write cleared the slot's published bit
+and every back edge republished the mirror. The control runner now
+publishes and services only when the poll flag is set; nothing reads the
+frame's registers in between, and every exit still publishes. Matched
+interleaved rounds, `--commit 8e74179` against the change, 3 rounds best of
+3 (invocation 424779a2): `column_key` 2610 to 2417 ms, 3 of 3;
+`numeric_index` flat (4192 against 4192 ms). Reusing the last segment's
+admission for the tail charge, built alongside, took `column_key` to 2386
+ms but made `numeric_index` slower under every code-alignment
+recipe, 0.3 to 3 percent (invocation 620dc303, with the publication change),
+so it is not kept. `store_loop` moved about 1 percent with the sign set by
+the recipe.
+
 ## Uncounted frame runtime borrow, declined, 2026-12-01
 
 The c60b9d3 variant replaced the frame's `Arc<BytecodeRuntime>` with a

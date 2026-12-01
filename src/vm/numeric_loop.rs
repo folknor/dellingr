@@ -80,7 +80,8 @@
 //!   is at an instruction boundary after it, where it holds the number.
 //! - Registers. The stack is brought level with the mirror before the first
 //!   back-edge checkpoint and on every exit (loop end, refused charge,
-//!   interrupt). Only slots written since entry are published, so a slot
+//!   interrupt); the control runner publishes only before a checkpoint
+//!   that services the poll flag (`State::run_control_region` says why). Only slots written since entry are published, so a slot
 //!   whose first write has not happened yet keeps the value canonical
 //!   execution would have left in it. After the first checkpoint every
 //!   written slot holds a number on the stack; stale numbers root nothing, so
@@ -3540,9 +3541,17 @@ impl State {
     ///   the mirror and exits with the cursor on the read's first
     ///   instruction, both of whose instructions are free, so canonical
     ///   dispatch makes the read with its full semantics.
-    /// - A slot first written on a later pass is published before that
-    ///   pass's checkpoint (`published`), so every checkpoint sees numbers
-    ///   where canonical execution would have overwritten the old values.
+    /// - A slot whose stack value may not be a number canonical execution
+    ///   would root alike (`written & !published`: never published, or
+    ///   overwritten on the stack by a record or test since) is published before a back-edge checkpoint that services the poll
+    ///   flag, so every collection and interrupt sees numbers where
+    ///   canonical execution would have overwritten the old values. A back
+    ///   edge whose flag is clear publishes nothing: until the flag is set
+    ///   nothing reads the frame's registers (no Lua, host or allocation
+    ///   runs in a pass, a leaf reads the mirror, a method's captures lie
+    ///   below the frame), and every exit publishes `written`. Publishing at
+    ///   every back edge cost `column_key`, whose record and value share a
+    ///   register and so republish every pass, about 7 percent of its wall.
     /// - The pass bound is the sum of every operation's weight, which
     ///   bounds any path, so when it fits the balance each executed
     ///   operation's weight is debited with no admission test.
@@ -3590,7 +3599,8 @@ impl State {
     /// the mirror, numbers by the entry guards, and either writes all four
     /// or goes past its `FOR_LOOP` with nothing written; an inner
     /// `FOR_LOOP` (`Step`) computes the next counter, and on the taken edge
-    /// publishes the slots first written since the last checkpoint, polls
+    /// publishes the slots that need it (as above) if the poll will be
+    /// serviced, polls
     /// with the cursor past it, and only then writes the counters, as the
     /// region's own step does. Every back edge ends a charge segment: the
     /// fast test is made again there, and between two of them each
@@ -3960,13 +3970,15 @@ impl State {
                                 by,
                             ) {
                                 *ip = inner.step_pc + 1;
-                                let fresh = written & !published;
-                                if fresh != 0 {
-                                    self.publish_mirror(body, base, &x, fresh);
-                                    published |= fresh;
-                                }
-                                if let Err(error) = self.poll_gc_checkpoint() {
-                                    break 'pass Err(error);
+                                if self.heap.gc_poll_requested() {
+                                    let fresh = written & !published;
+                                    if fresh != 0 {
+                                        self.publish_mirror(body, base, &x, fresh);
+                                        published |= fresh;
+                                    }
+                                    if let Err(error) = self.poll_gc_checkpoint() {
+                                        break 'pass Err(error);
+                                    }
                                 }
                                 x[at(counter)] = next;
                                 x[at(visible)] = next;
@@ -4098,6 +4110,12 @@ impl State {
                 }
                 break;
             }
+            // Tested again rather than carried from the last segment, though
+            // the segment's bound includes the tail and carrying it is exact:
+            // carried in a variable live across the pass loop, it measured
+            // `numeric_index` slower in every code-alignment recipe (up to 3
+            // percent) for about 1 percent on `column_key` (bygg,
+            // 2026-12-01).
             let fast = !slow && (self.cost_fits(weight));
             let (cursor, charge) = body.tail;
             // The tail charge: one unit of what the pass's step charges. A
@@ -4199,13 +4217,15 @@ impl State {
             if !super::eval_control::check_numeric_for_condition(next, x[1], step) {
                 break Ok(());
             }
-            let fresh = written & !published;
-            if fresh != 0 {
-                self.publish_mirror(body, base, &x, fresh);
-                published |= fresh;
-            }
-            if let Err(error) = self.poll_gc_checkpoint() {
-                break Err(error);
+            if self.heap.gc_poll_requested() {
+                let fresh = written & !published;
+                if fresh != 0 {
+                    self.publish_mirror(body, base, &x, fresh);
+                    published |= fresh;
+                }
+                if let Err(error) = self.poll_gc_checkpoint() {
+                    break Err(error);
+                }
             }
             x[0] = next;
             x[3] = next;
@@ -4293,6 +4313,13 @@ impl State {
     /// version are unchanged, else the same position if it holds `key` live
     /// (in this table or one of the same layout), else a lookup. `None` when
     /// the key is not live in `table`.
+    ///
+    /// `found` starts empty at every entry, unlike the persistent
+    /// `GET_TABLE` key hint, so each entry's first read per site looks the
+    /// key up. Keeping it across entries was weighed on 2026-12-01 and
+    /// refused: `column_key` makes 60 such lookups against 3840 reads per
+    /// kernel, so it cannot account for the region trailing canonical
+    /// dispatch there (that gap was the per-pass mirror publication).
     #[inline(always)]
     fn record_slot(
         &self,

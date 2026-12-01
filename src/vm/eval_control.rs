@@ -39,6 +39,11 @@ impl State {
             for (local_slot, n) in (slot..).zip([start, end, step, start]) {
                 self.stack[local_slot] = Val::num(n);
             }
+            // No minimum trip count gates entry. Weighed on 2026-12-01: the
+            // one region measured slower than canonical dispatch
+            // (`column_key`) runs 64 trips per entry, as `store_loop` and
+            // `alive_update` do, which win; what separated it was a body
+            // that removes almost no work.
             if let Some(region) = frame.runtime.numeric_loops.get(*ip - 1) {
                 self.run_numeric_loop(region, frame, ip)?;
             }
