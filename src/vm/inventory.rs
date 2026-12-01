@@ -618,11 +618,13 @@ mod tests {
             !state.frame_stacks.is_empty(),
             "a call pools its frame stack"
         );
-        state.frame_stacks[0].push(super::super::frame::Frame::new(
-            closure.runtime,
-            closure.upvalues,
-            0,
-        ));
+        // SAFETY: the frame is never run or read, and `closure` (an owner of
+        // the runtime) outlives it: the pool is cleared below, before
+        // `closure` drops at the end of the test.
+        let frame = unsafe {
+            super::super::frame::Frame::new(&closure.runtime, closure.upvalues.clone(), 0)
+        };
+        state.frame_stacks[0].push(frame);
         assert_eq!(state.rest_state(), RestState::Executing);
         state.frame_stacks[0].clear();
         assert_eq!(state.rest_state(), RestState::Quiescent);

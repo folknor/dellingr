@@ -60,7 +60,7 @@ impl State {
     /// Read global `name` through its lookup cache.
     #[inline(always)]
     pub(super) fn read_global(&self, frame: &Frame, name: u16, cache_slot: Option<u8>) -> Val {
-        let cache = frame.runtime.caches.global(cache_slot);
+        let cache = frame.runtime().caches.global(cache_slot);
         if let Some(val) = cache.and_then(|cache| self.global_env.read_cached(&self.heap, cache)) {
             return val;
         }
@@ -78,7 +78,7 @@ impl State {
         cache_slot: Option<u8>,
         src: usize,
     ) {
-        let cache = frame.runtime.caches.global(cache_slot);
+        let cache = frame.runtime().caches.global(cache_slot);
         let val = &self.stack[src];
         if let Some(cache) = cache
             && self.global_env.write_cached(&mut self.heap, cache, val)
@@ -103,7 +103,7 @@ impl State {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline(never)]
     pub(super) fn reg_new_table_template(&mut self, frame: &Frame, dst: usize, template: u16) {
-        let prototype = frame.runtime.template(usize::from(template));
+        let prototype = frame.runtime().template(usize::from(template));
         let obj = self.allocator().alloc_table_with_template(prototype);
         self.stack[dst] = Val::table(obj);
     }
@@ -153,7 +153,7 @@ impl State {
             self.stack[dst] = val;
             return Ok(());
         }
-        let cache = frame.runtime.caches.field(cache_slot);
+        let cache = frame.runtime().caches.field(cache_slot);
         match self.resolve_index(receiver, IndexStart::Receiver, key, cache)? {
             IndexOutcome::Value(val) => self.stack[dst] = val,
             IndexOutcome::Call(units) => crate::native_call!(
@@ -168,24 +168,32 @@ impl State {
     /// and take its result into `dst`, returning the resolver's units
     /// whatever the outcome.
     ///
-    /// The handler runs as a nested invocation through `call_unguarded`, and
-    /// running it (and the `newindex_call`, `len_call` and generic-for Lua
-    /// iterator handlers) as an activation of the calling loop instead was
-    /// considered and not built. The probe pair `handler_reentry` against
-    /// `handler_plain` (the same six calls per trip as plain Lua calls, the
-    /// same charged cost) measured on bygg at 01a96ff about 34.6 against
-    /// 28.9 ms per run, about 6 ns of about 38 ns per call on a loop that
-    /// does nothing else, and about 2 percent of `rust_boundary` if that gap
-    /// transfers. The two programs differ in dispatch shape too, so the gap
-    /// is an estimate, not a bound. The shape that would not tax ordinary
-    /// returns: the dispatch driver returns to Rust when `frames.len()`
-    /// reaches a per-invocation boundary instead of 1; a handler pushes its
-    /// frame on the same vector and a continuation record saves the old
-    /// boundary, the destination, the resolver units and the logical native
-    /// depth (tail calls replace the frame at that depth, so it survives
-    /// them, unlike `CallInfo.chain`). The completion validates the count while the callee is live and restores the
-    /// boundary. Reopen with that build measured against this one on the
-    /// same probes, then plain calls and `rust_boundary` in a matched A/B.
+    /// The handler runs as a nested invocation through `call_unguarded`.
+    /// Running it (and the `newindex_call`, `len_call` and generic-for Lua
+    /// iterator handlers) as an activation of the calling loop instead, a
+    /// continuation, was weighed and refused on 2026-12-01: no measurement
+    /// shows the nested invocation costing more than a flat Lua call. The
+    /// probe pair `handler_reentry` against `handler_plain` makes the same
+    /// six calls per trip, through a function `__index` and a Lua generic-for
+    /// iterator against plain Lua calls. An earlier reading of about 6 ns of
+    /// 38 per call was the control's handler running as an activation-free
+    /// numeric leaf, a path no handler takes; with the handler guarded out of
+    /// the leaf plan in both files, bygg measured at 031e829 a warm run of
+    /// 33.1 ms nested against 34.2 ms flat, at equal charged cost. The
+    /// programs still differ in dispatch shape (the flat one stages operands
+    /// and runs a `while` loop), so that is not a tight bound, but nothing
+    /// is left to buy that a continuation's new frame kind in the return
+    /// path, unwind across continuation boundaries and native-call inventory
+    /// changes would pay for. A reopen needs a workload where the nested
+    /// path measurably costs, and owes: a generic-for iterator that is a
+    /// callable table reaches a Lua closure through `__call`, so selecting
+    /// on the iterator's tag alone misses it; the logical native-depth
+    /// refusal (replay-visible) must still come before callee resolution,
+    /// and the failure boundary must still clear the temporary window and
+    /// report at the caller, or error precedence changes. The shape weighed
+    /// then: the driver returns to Rust at a per-invocation frame boundary
+    /// instead of 1, and a continuation record holds the old boundary, the
+    /// destination, the resolver units and the logical native depth.
     #[inline(never)]
     fn index_call(&mut self, dst: usize, units: u32, call_site: usize) -> Result<()> {
         self.record_call_site(call_site);
@@ -207,7 +215,7 @@ impl State {
         key: Val,
         cache_slot: Option<u8>,
     ) -> Option<Val> {
-        let cache = frame.runtime.caches.field(cache_slot)?;
+        let cache = frame.runtime().caches.field(cache_slot)?;
         self.get_current_cached_field(receiver.as_table_ptr()?, key, cache)
     }
 
@@ -246,7 +254,7 @@ impl State {
         let start = match self.heap.table_of(tbl_val) {
             Some(tbl) => {
                 let hint: Option<&TableKeySlot> = if key_val.is_string() {
-                    frame.runtime.caches.table_key(inst.cache_slot())
+                    frame.runtime().caches.table_key(inst.cache_slot())
                 } else {
                     None
                 };
@@ -290,7 +298,7 @@ impl State {
         let receiver = self.stack[table];
         let val = self.stack[src];
         let key = frame.literal(name);
-        let cache = frame.runtime.caches.set_field(cache_slot);
+        let cache = frame.runtime().caches.set_field(cache_slot);
         if !val.is_nil()
             && let Some(ptr) = receiver.as_table_ptr()
             && let Some(cache) = cache

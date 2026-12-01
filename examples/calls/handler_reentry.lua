@@ -1,8 +1,10 @@
 -- Probe: a tiny `__index` function handler and a Lua generic-for iterator,
 -- each a call made from Rust that runs a nested invocation. Paired with
 -- calls/handler_plain, which makes the same calls as plain Lua-to-Lua calls,
--- so the difference bounds what running them in the calling loop could save.
-local function handler(_, k) return k end
+-- so the difference estimates what running them in the calling loop could
+-- save (the two loops still differ in dispatch shape). The handler's guard
+-- matches handler_plain's.
+local function handler(t, k) if t then return k end end
 local indexed = setmetatable({}, {__index = handler})
 local function iterator(_, n) if n < 3 then return n + 1 end end
 function _bench()

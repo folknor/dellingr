@@ -171,63 +171,27 @@ at `Frame::run_frame`.
 ### Call path after the frame-stack flattening (B-O1 remainder)
 
 Lua-to-Lua calls run in one dispatch loop over a per-invocation frame stack
-since 27ee714. `CallInfo` names its code by runtime-cache key and admission
-copies the callee's layout instead of cloning an `Arc`, so a Lua call keeps
-one `Arc` pair (the frame's runtime); the `CallInfo`/frame merge is not a
-standalone item any more (reasoning in the `Frame` doc). What is still open:
+since 27ee714. Neither the activation record nor the frame takes a
+reference count on the callee's code: the record names it by runtime-cache
+key, and the frame borrows the runtime that key keeps alive (`RuntimeRef`,
+`State::admitted_frame`). Running handlers and iterators as activations of
+the calling loop is refused (`State::index_call`), and with it the
+record/frame merge (`Frame` doc); State-owned runtime ids are refused at the
+`Frame` doc. What is still open:
 
-- Continuations for `__index`/`__newindex`/`__len` function handlers
-  (`index_call`, `newindex_call`, `len_call` in `registers.rs`) and the
-  generic-for Lua iterator (`instr_tfor_call`): probed, not built. Sort
-  comparisons and `gsub` replacements were refused earlier (`table_sort`;
-  gsub as replay-visible). The probe pair `handler_reentry` / `handler_plain`
-  (registered at both scales; six calls per trip, equal charged cost) ran
-  34.6 against 28.9 ms per warm run on bygg at 01a96ff, best of 3: about
-  6 ns of about 38 ns per call on a loop of nothing else, about 2 percent of
-  `rust_boundary` if the gap transfers. The two programs differ in
-  dispatch shape (operand staging, `while` against fused `TFOR_LOOP`), so
-  this is an estimate, not a bound either way. Reopen by building the shape
-  below and measuring it against the nested build on the same two probes,
-  then plain-call workloads and `rust_boundary` in a matched A/B; a
-  proxy- or iterator-heavy game script is the case it would serve.
-  Shape (2026-11-25 spars): `eval_batched` returns to Rust when
-  `frames.len()` reaches a per-invocation return boundary instead of the
-  constant 1, so ordinary returns keep `return_to_caller` and its
-  `OP_CALL` decode untouched (watch the codegen of a loaded boundary in
-  `Frame::run`). A handler pushes its frame on the same vector; a
-  continuation record holds the previous boundary, the destination (decoded
-  per caller opcode: `GET_*`/`LEN`/`SELF` write the first result or nil to
-  `R[A]`, `SELF` without replaying `R[A+1]`, `SET_*` discard, `TFOR_CALL`
-  projects from `R[A+3]` and keeps the real `TFOR_LOOP` back-edge poll),
-  the resolver's metamethod units and the logical native-depth increment
-  (replay-visible, must stay). Tail calls replace the frame at the
-  boundary depth, so the record survives them, unlike `CallInfo.chain`,
-  which `tail_call_from_lua` releases first. Completion keeps today's exit
-  order: validate the full count while the callee is
-  live, close its upvalues, then write caller slots; a refused admission is
-  reported at the caller opcode after the temporary window is cleared.
-  Errors unwind across continuation boundaries in today's order. Keep the
-  temporary call window and admission order (reusing destination registers
-  could change what fits the stack cap).
-
-The 2026-11-30 performance hunt's closure hunters (source-only) add, for
-calls to real closures: a Lua call reads the same closure three times
-(`call_from_lua`'s leaf probe, `classify_callee`, `admitted_frame`), writes
-`CallInfo` and `Frame` into two vectors, takes atomic refcounts on the
-`BytecodeRuntime` per call and per closure creation and death, and the
-return re-decodes the caller's `OP_CALL` for its result count. Opus proposes
-State-owned runtimes addressed by id (reclaimed only with no live
-invocation), one activation record carrying the expected result count, and
-one classification per call, with a weaker variant if `unsafe` for a
-stable-address store is refused (frames borrow the runtime from the closure
-their function slot already roots). Codex proposes the same direction:
-resolve the callee once, state-owned executable ids valid across
-collection, results written straight to the continuation's destination,
-explicit logical stack accounting, and interpreter continuations so the
-dispatch loop can release its frame borrow before re-entry. Both flag native
-frame size, GC rooting, snapshot rebuild and tail calls. The 2026-11-17
-hunt's calls hunter proposed the same single activation record and
-VM-owned continuations.
+- A closure with two or more captures clones its shared capture list
+  (`Arc<[UpvalueRef]>`) into every frame, an atomic pair per call. The
+  runtime's borrow argument does not carry over: no record roots the
+  closure, and a Rust tail callee can collect the retired caller's closure
+  while that caller's dispatch still holds the capture slice. Measure the
+  share on a workload whose hot calls go to closures with two or more
+  captures before designing an owner.
+- Per call, `call_from_lua` reads the callee closure for the leaf gate and
+  its layout, `admitted_frame` reads it again once the loop exits, and the
+  return re-decodes the caller's `OP_CALL` for its result count (carrying
+  the count in the record instead adds a store per call). Creating and
+  freeing a closure still clones and drops its runtime `Arc`, once per
+  closure rather than per call. None of this is measured.
 
 Measurement lesson worth keeping: on plantasjen (Zen 3) the first flattened
 version moved frames and records by value and lost 14-22% to store-forwarding

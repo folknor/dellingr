@@ -17,6 +17,28 @@ figures are in reference/native-calls.md ("Current native bytes per level");
 the history of the largest cycle across both profiles is under "Native stack
 frames and cycles" below.
 
+## Frames borrow their runtime, 2026-12-01
+
+A Lua frame held an `Arc<BytecodeRuntime>` clone, one atomic increment at
+every call and one decrement at every return. It now holds a borrowed
+pointer (`RuntimeRef` in `vm/frame.rs`): the frame's activation record names
+the same runtime and keeps its runtime-map entry alive (`ActiveChunk`), and
+`State::admitted_frame` states the lifecycle that keeps the two together.
+Matched `--commit` rounds on bygg, 031e829 against the variant built as a
+local commit, three interleaved single-iteration cells each (invocation
+0b8cc30b): `arithmetic` (recursive `fib`) 1381 to 1240 ms (3 of 3),
+`tail_call` 3799 to 2966 ms (3 of 3), `rust_boundary` 3046 to 2810 ms (3
+of 3), `closure` 1345 to 1265 ms (2 of 3), `method` 606 to 564 ms (2 of 3).
+`native_bytes_per_level` rows are unchanged in dev and release.
+
+The same day the handler probes were corrected: `handler_plain`'s handler
+had run as an activation-free numeric leaf, so the pair's old gap (about 6
+ns of 38 per call) measured the leaf, not the nested invocation. Guarded
+out of the leaf plan in both files, at 031e829 on bygg, best of 3:
+`handler_reentry` 33.1 ms per warm run against `handler_plain` 34.2 ms, at
+equal charged cost. Running handlers and iterators as activations of the
+calling loop was refused on that (reasoning at `State::index_call`).
+
 ## Typed object arenas, 2026-11-26
 
 Tables, Lua closures and gmatch iterators moved out of one shared

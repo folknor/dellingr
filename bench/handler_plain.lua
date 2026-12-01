@@ -1,6 +1,8 @@
 -- The calls of handler_reentry made as plain Lua-to-Lua calls, in the same
--- proportions in both workload files.
-local function handler(_, k) return k end
+-- proportions in both workload files. The handler's guard keeps it from
+-- running as an activation-free numeric leaf, so both files call a real
+-- activation.
+local function handler(t, k) if t then return k end end
 local indexed = {}
 local function iterator(_, n) if n < 3 then return n + 1 end end
 local function kernel()

@@ -1185,17 +1185,52 @@ impl State {
     }
 
     /// The frame of the activation just admitted, built from the closure in
-    /// its function slot.
+    /// its function slot. Every frame the dispatch loop runs is built here:
+    /// the entry frame of `run_invocation`, a call's (`Frame::eval_batched`)
+    /// and a tail call's replacement (`State::replace_tail_frame`).
     pub(super) fn admitted_frame(&self) -> Frame {
         let closure = self.stack[self.in_flight.stack_bottom - 1]
             .as_closure_ptr()
             .map(|ptr| self.heap.closure(ptr))
             .expect("an admitted Lua activation's function slot holds its closure");
-        Frame::new(
-            Arc::clone(&closure.runtime),
-            closure.upvalues.clone(),
-            self.in_flight.stack_bottom,
-        )
+        let runtime = &closure.runtime;
+        let identity = Arc::as_ptr(&runtime.bytecode) as usize;
+        debug_assert_eq!(
+            self.in_flight.call_stack.last().map(|record| record.code),
+            Some(identity),
+            "an admitted frame's record names its runtime"
+        );
+        debug_assert!(
+            self.bytecode_caches
+                .get(&identity)
+                .is_some_and(|cached| Arc::ptr_eq(cached, runtime)),
+            "an admitted frame's runtime is the State's cached runtime"
+        );
+        // SAFETY: the frame borrows its runtime without a count, so the
+        // runtime map must own that allocation until the frame drops. The
+        // innermost record was just admitted (or, for a tail call,
+        // overwritten) naming this runtime, as checked above, and while a
+        // record names a runtime the root visit keeps its map entry, which
+        // holds an `Arc` to this very allocation (`GcRoot::ActiveChunk`,
+        // `State::sweep_bytecode_caches`, the only removal). The map grows
+        // without moving the allocation. Once a record stops naming its
+        // frame's runtime, the path to retiring that frame reads no runtime
+        // and cannot collect: `return_to_caller`, `run_invocation` and
+        // `unwind_invocation` read the frame's code before `pop_activation`
+        // and only truncate after it; a tail admission overwrites the record
+        // after its last poll and `replace_tail_frame` drops the old frame
+        // before anything runs; a Rust tail callee, which can collect, leaves
+        // the caller's record in place. Frames live in their invocation's
+        // vector, which never leaves the State's execution, and a panic drops
+        // them without reading them. The closure in the function slot is not
+        // the owner relied on: a Rust tail callee may collect it.
+        unsafe {
+            Frame::new(
+                runtime,
+                closure.upvalues.clone(),
+                self.in_flight.stack_bottom,
+            )
+        }
     }
 
     /// Move extra arguments to the shared arena. Admission records the old

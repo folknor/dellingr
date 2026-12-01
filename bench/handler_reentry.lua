@@ -1,6 +1,7 @@
 -- A tiny `__index` function handler and a Lua generic-for iterator, in the
--- same proportions in both workload files.
-local function handler(_, k) return k end
+-- same proportions in both workload files. The handler's guard matches
+-- handler_plain, where it keeps the call from running as a numeric leaf.
+local function handler(t, k) if t then return k end end
 local indexed = setmetatable({}, {__index = handler})
 local function iterator(_, n) if n < 3 then return n + 1 end end
 local function kernel()

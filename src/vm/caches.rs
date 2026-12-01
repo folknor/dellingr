@@ -459,9 +459,9 @@ pub(super) struct RuntimeCaches {
 // SAFETY: Every access to a cache cell must be confined to the exclusive
 // execution of the one State that owns its BytecodeRuntime graph. Its
 // `Arc<BytecodeRuntime>` clones live in the State's heap closures and runtime
-// map, and in the frames of its running invocations, which sit on the native
-// stack outside the State allocation but are private to the invocation and
-// never exposed. `State` is Send but not Sync, so moving its owning box
+// map, and the frames of its running invocations hold borrowed handles to
+// them (`RuntimeRef`); those frames sit on the native stack outside the State
+// allocation but are private to the invocation and never exposed. `State` is Send but not Sync, so moving its owning box
 // transfers exclusive ownership; safe code cannot run two executions of that
 // State concurrently. While frames are suspended under a host callback, the
 // callback holds only `&mut State`, and State is unsized, so it cannot move the

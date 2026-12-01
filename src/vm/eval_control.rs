@@ -39,7 +39,7 @@ impl State {
             for (local_slot, n) in (slot..).zip([start, end, step, start]) {
                 self.stack[local_slot] = Val::num(n);
             }
-            if let Some(region) = frame.runtime.numeric_loops.get(*ip - 1) {
+            if let Some(region) = frame.runtime().numeric_loops.get(*ip - 1) {
                 self.run_numeric_loop(region, frame, ip)?;
             }
         } else {
@@ -136,8 +136,9 @@ impl State {
     /// dispatch arm tries `tfor_fast_step` first, then records the call site
     /// before this runs. A Lua iterator runs as
     /// a nested invocation; running it as an activation of the calling loop
-    /// was measured and not built (`State::index_call` has the numbers and
-    /// the shape to reopen with).
+    /// was refused, never built: the probes comparing the nested path with
+    /// plain Lua calls show no cost to recover (`State::index_call` has the
+    /// numbers and what a reopen owes).
     pub(super) fn instr_tfor_call(&mut self, base: usize, num_vars: u8) -> Result<()> {
         // Push iterator function, state, and control onto stack for call
         let iterator = self.stack[base];

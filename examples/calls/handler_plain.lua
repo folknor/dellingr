@@ -1,7 +1,9 @@
 -- Probe: the calls of calls/handler_reentry (an `__index` handler and a
 -- generic-for iterator) made as plain Lua-to-Lua calls in the same loop
--- shape, the control for what the nested invocation costs.
-local function handler(_, k) return k end
+-- shape, the control for what the nested invocation costs. The handler's
+-- guard keeps it from running as an activation-free numeric leaf, so both
+-- probes call a real activation.
+local function handler(t, k) if t then return k end end
 local indexed = {}
 local function iterator(_, n) if n < 3 then return n + 1 end end
 function _bench()
