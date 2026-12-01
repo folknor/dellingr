@@ -128,16 +128,6 @@ decision):
 - Argument errors from a plain Rust helper called directly by a callback
   (not dispatched through the VM) are attributed to that callback.
 
-From the plain substring scan work (2026-12-01), a test gap:
-
-- The string-replacement plain `gsub` (`gsub_plain_with_string`) has no
-  every-budget sweep against a per-event twin of its own; `find`'s sweep
-  covers the shared scan kernel only. A sweep through `string.gsub` (so the
-  tail join in `finish_gsub` is in) with distinct `ScanCompare` and `Join`
-  weights, two matches with a gap and a template mixing a literal and `%0`
-  would pin the order of search, replacement, next search and tail; an
-  invalid template at the first match would catch a scan billed ahead.
-
 Cosmetic:
 
 - Tracker comments with quoting damage that `bz` cannot edit: dellingr#3

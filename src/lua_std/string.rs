@@ -2142,6 +2142,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn plain_gsub_string_replacement_matches_each_budget_event() {
+        use Charge::{Join, ScanCompare, StringGsub};
+
+        // xabzabtt: each match takes one miss and two hit comparisons.
+        // Each <ab adds a template join and an outer join. The gap z adds
+        // one join before the second replacement. The last miss is at tt,
+        // which finish_gsub then joins onto the result.
+        let valid = [
+            StringGsub,
+            ScanCompare,
+            ScanCompare,
+            ScanCompare,
+            Join,
+            Join,
+            ScanCompare,
+            ScanCompare,
+            ScanCompare,
+            Join,
+            Join,
+            Join,
+            ScanCompare,
+            Join,
+        ];
+        // The invalid escape is read at the first match, before any
+        // replacement joins or comparisons for the second match.
+        let invalid = [StringGsub, ScanCompare, ScanCompare, ScanCompare];
+        let model = crate::cost_model::CostModel::default()
+            .with(StringGsub, 2)
+            .with(ScanCompare, 3)
+            .with(Join, 5);
+        let new_state = || {
+            State::builder()
+                .costing(crate::cost_model::Costing::Metered(model.clone()))
+                .build()
+        };
+        let cases: &[(&[u8], &[Charge])] = &[(b"<%0", &valid), (b"<%?", &invalid)];
+        for &(replacement, events) in cases {
+            let total: i64 = events
+                .iter()
+                .map(|&event| i64::from(model.weight(event)))
+                .sum();
+            for budget in 0..=total + 1 {
+                let mut actual = new_state();
+                actual.get_global("string").unwrap();
+                actual.push_bytes(b"gsub").unwrap();
+                actual.get_table_raw(-2).unwrap();
+                actual.remove(-2).unwrap();
+                actual.push_bytes(b"xabzabtt").unwrap();
+                actual.push_bytes(b"ab").unwrap();
+                actual.push_bytes(replacement).unwrap();
+                actual.set_cost_budget(budget).unwrap();
+                let outcome = actual.call(ArgCount::Fixed(3), RetCount::Fixed(2));
+
+                let mut twin = new_state();
+                twin.set_cost_budget(budget).unwrap();
+                let expected = events.iter().try_for_each(|&event| twin.charge(event, 1));
+                let context = format!("{replacement:?} at budget {budget}");
+                match (outcome, expected) {
+                    (Err(actual), Err(expected)) => {
+                        assert!(
+                            matches!(
+                                (actual.kind(), expected.kind()),
+                                (
+                                    ErrorKind::BudgetExceeded { used: a, budget: b },
+                                    ErrorKind::BudgetExceeded { used: c, budget: d },
+                                ) if a == c && b == d
+                            ),
+                            "{context}: actual={actual:?}, expected={expected:?}"
+                        );
+                    }
+                    (Err(error), Ok(())) if replacement == b"<%?" => {
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                ErrorKind::LibraryError(LibraryError::InvalidGsubEscape)
+                            ),
+                            "{context}: {error:?}"
+                        );
+                    }
+                    (Ok(()), Ok(())) if replacement == b"<%0" => {
+                        assert_eq!(actual.to_bytes(1).unwrap(), b"x<abz<abtt", "{context}");
+                        assert_eq!(
+                            actual.to_number(2).unwrap().to_bits(),
+                            2.0_f64.to_bits(),
+                            "{context}"
+                        );
+                    }
+                    (actual, expected) => {
+                        panic!("{context}: actual={actual:?}, expected={expected:?}");
+                    }
+                }
+                assert_eq!(actual.cost_used(), twin.cost_used(), "{context}");
+                assert_eq!(actual.cost_remaining(), twin.cost_remaining(), "{context}");
+            }
+        }
+    }
+
     /// The clipped skip window reaches one start past the misses the budget
     /// bills: a first-byte hit there is a candidate whose interrupt poll
     /// precedes its refused charge, while a hit one start later is refused
