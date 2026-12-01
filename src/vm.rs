@@ -231,6 +231,23 @@ impl State {
 /// edited saves; that optimization then owns the proof, the fallback for code
 /// the proof does not cover, and the mapping its observable boundaries
 /// (fault lines, call-site records, cost prefixes, safepoints) need.
+///
+/// A lowered stream for every function, a finite family of fused handlers
+/// (arithmetic chains, field-read-and-add, field updates) keeping
+/// intermediates in `f64` locals, was weighed on 2026-12-01 and refused as
+/// a general executor. The typed regions and numeric leaves are that
+/// family, scoped where it paid: what they removed was the activation and
+/// the per-iteration dispatch of whole loops (after the NaN-boxed `Val` a
+/// whole record region is about 7% faster than canonical dispatch of the
+/// same kernel, `alive_update`), and the pair fusions tried in the dispatch
+/// loop or as persisted opcodes measured flat. Canonical dispatch still has
+/// measurable cost on loops no region takes, but no recorded experiment
+/// shows a net win from a general stream or a new pair fusion there, and a
+/// second executor would owe every boundary above. Wider coverage
+/// (`while` and `repeat` loops, more record and call shapes) extends the
+/// canonical-pc plans instead, with the same obligations: the canonical
+/// root set at every collection, since a dead register still roots, the
+/// charged prefix at a refusal, and canonical fault and call-site pcs.
 #[derive(Debug)]
 struct BytecodeRuntime {
     /// The chunk. Also pins the pointer-derived `State::bytecode_caches`

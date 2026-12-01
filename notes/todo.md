@@ -414,6 +414,61 @@ on a consumer. The self-guarded tombstone idiom (`if e then ... e.x end`)
 additionally needs a region op for a bare `TEST` of a register, which no
 region admits today. No workload holds such an array.
 
+### Typed region coverage: what still dispatches canonically (2026-12-01)
+
+The typed regions and numeric leaves (`src/vm/numeric_loop.rs`) are the
+fused-handler family with `f64` intermediates; a general lowered execution
+stream for every function was refused (reasoning at the `BytecodeRuntime`
+doc in `src/vm.rs`). What they do not take, each worth building only when
+a registered workload spends time there:
+
+- Loops that are not numeric `for` or `ipairs`. `wide_sweep` (a `while`
+  with `sum = sum + r.x + r.vy + r.hp + r.level`) and `key_sweep` (a
+  `repeat` with `sum = sum + us[i][key]`, whose numeric-`for` twin
+  `column_key` already runs its inner loop as a region) are registered
+  and run canonically. Removing register bounds checks saved 6% and 5% on
+  them at 4495fca (bygg), so register traffic is measurable there.
+- `closed_mode`: the `mode == "wrap"` string compare on an unwritten
+  capture stops the numeric region; an entry guard on that capture's
+  value would target it (`closed_tally` shows mirrored number captures
+  pay).
+- Record stores, three separate gaps: a direct store to an invariant
+  receiver (a field leaf store is already admitted; `same_obj_write`
+  exercises the direct one), a dynamic-key `SET_TABLE`, and a non-number
+  store to a live record field.
+- Branches: a bare register `TEST` (the `if e then ... e.x end` tombstone
+  idiom), and string or nil compares. A raw-present literal record field
+  is truth-tested whatever its type; a missing or inherited one exits.
+- Calls: `f(g(x))` declines even when both are leaves (the runner tracks
+  one pending callee and an inner exit would have to restore the outer
+  binding); a local-register callee is outside the region call shapes
+  (it can still run activation-free through call dispatch when it has a
+  leaf plan and passes the leaf guards); open arguments or results; a
+  method that calls or returns early; an own-method hit on the record
+  path (the invariant-receiver path accepts one); a method found through
+  a function `__index`; more than eight receiver metatables at one record
+  call site in one run.
+- A number key on a record (`m[i][j]`); a register key must be an
+  entry-checked string, so a string-producing read used as a key
+  (`column_key`'s outer `cs[c]`) stops the region at that read.
+- Construction passes (`{}`, constructor calls, `SET_TABLE`), such as
+  `object_fields`' first pass.
+- Arithmetic chains in activated functions (fib's `n - 1`, `n - 2`, `+`):
+  the chain crosses calls, the recursive call path is where the profile
+  puts the time, and a pair fusion has little to combine.
+
+Any extension owes what the regions owe now: the canonical root set at
+every collection (a dead register still roots, so neither a deferred write
+nor an object held only natively is free), the completed effects and
+charged prefix at a refusal, canonical registers and captures restored
+for the completed prefix at every partial exit back to dispatch,
+evaluation order and rounding (no reassociation, no FMA), canonical fault
+and call-site pcs, admission
+and interrupt behaviour, and native-stack measurements for anything live
+across a native re-entry. Gate a canonical-dispatch fusion on a profile
+isolating the work it removes and a matched net win including guard
+misses.
+
 ### Snapshot path
 
 Benched by the `snapshot` scenarios (`brokkr bench snapshot --scenario
