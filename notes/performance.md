@@ -222,27 +222,6 @@ What the local changes left open:
   template must not extend its life. Build if formatting throughput
   warrants it (`format_literals`).
 
-## PERF-018 - Upper-bound admissions that miss repeatedly at the budget edge
-
-Two fold sites test an upper bound rather than the sequence they will
-charge, so once the balance is below that bound they take their slow path
-again and again without spending the budget:
-
-- A control region (`run_control_region`, `src/vm/numeric_loop.rs`)
-  re-tests a segment weight that counts arms a pass may skip. With a zero
-  weight on the taken arm (say `Add` 0, `Sub` 5, one unit left) every pass
-  runs event by event and spends nothing, for as long as the loop runs.
-- Plain search (`scan_subslice`, `src/lua_std/string.rs`) prices a full
-  needle compare per candidate; a mismatch charges only the prefix compared,
-  so a long needle against a balance below its length misses `fits` per
-  candidate. The fallback still scans batched, so the cost is the limit
-  computation, not per-byte work.
-
-Admitting a sequence whose last positive event crosses (refused at
-`Fuel::fits`) does not help either: the fix is admission from the path
-actually taken (a per-arm weight, or the compare length the scan reaches).
-Worth building only if an edge-of-budget workload shows it.
-
 ## Accounts added to existing entries
 
 This hunt's account of these mechanisms went into the entry already filed for

@@ -513,6 +513,57 @@ fn numeric_leaf_matches_canonical_call_at_every_budget() {
     }
 }
 
+/// A branching helper called from a `while` loop, so the direct leaf call
+/// (not a region) runs it. One arm carries the weight the other skips, so
+/// near the budget edge the leaf is admitted by the path it took, while the
+/// whole weight no longer fits. `{twin}` keeps it off the leaf path.
+fn while_branching_leaf_program(twin: &str) -> String {
+    format!(
+        r#"
+        local function pick(x, y)
+            {twin}
+            if x < y then
+                x = x - y * 2
+            end
+            return x + 1
+        end
+        function run()
+            local sum, last, k = 0.5, 0, 1
+            peek = function() return sum, last, k end
+            while k < 40 do
+                sum = pick(sum, -k)
+                last = pick(-sum, k)
+                k = k + 1
+            end
+            return sum
+        end
+        "#
+    )
+}
+
+#[test]
+fn branching_leaf_admitted_by_path_matches_canonical_call_at_every_budget() {
+    let leaf = support::compile(while_branching_leaf_program(""));
+    let canonical = support::compile(while_branching_leaf_program("local _u = false"));
+    let models = [
+        CostModel::default(),
+        CostModel::default()
+            .with(Charge::Add, 0)
+            .with(Charge::Sub, 5)
+            .with(Charge::Mul, 3),
+        CostModel::zero(),
+    ];
+    for model in &models {
+        for budget in -1..=700 {
+            assert_eq!(
+                region_outcome(model, &leaf, budget),
+                region_outcome(model, &canonical, budget),
+                "budget {budget} under {model:?}"
+            );
+        }
+    }
+}
+
 /// Closures reading number captures, created and called per iteration
 /// (value captures), through a cell still open on the caller (`n`, written
 /// so it is captured by reference) and through a closed one (`g`). `{twin}`

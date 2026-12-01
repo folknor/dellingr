@@ -116,7 +116,13 @@ fn scan_subslice(
             return Err(MatchError::Interrupted);
         }
         let cand = start + offset;
-        // The comparisons the budget admits, at most the needle's.
+        // The comparisons the budget admits, at most the needle's. The full
+        // needle price is an upper bound a mismatch cuts short, so once the
+        // balance is below it every candidate takes the `admissible`
+        // quotient; that is kept: each candidate then charges at least one
+        // comparison, so at most a needle's length of candidates pay one
+        // division each before the refusal, beside a memchr and a compare
+        // of the same candidates.
         let limit = if fuel.fits((needle.len() as u64).saturating_mul(compare)) {
             needle.len()
         } else {

@@ -3542,6 +3542,13 @@ impl State {
             // bounded: each segment ends at a back edge, which polls, or at
             // the pass's end
             'segment: loop {
+                // `weight` counts arms a pass may skip, so near the budget
+                // edge this test fails on every segment, kept so on purpose:
+                // the two arms differ only on a positive charge (a zero
+                // charge does the same nothing in both), and a positive
+                // charge on the per-operation arm spends the balance this
+                // test found no larger than `weight`. A per-path test would
+                // save nothing but that bounded run of `charge_dispatch`.
                 let fast = !slow && (self.cost_fits(weight));
                 // bounded: branches only advance the operation index within this pass
                 while let Some(op) = body.ops.get(k) {
@@ -4619,7 +4626,9 @@ impl State {
     ///   live balance (`State::cost_fits`), so debiting them at once leaves
     ///   `cost_used` where per-instruction charging would. A body with
     ///   forward branches is bounded by the sum over all its operations and
-    ///   adds the charges of the operations it ran (`Body::path_weight`).
+    ///   adds the charges of the operations it ran (`Body::path_weight`);
+    ///   when that sum does not fit, a body with no field sites is run and
+    ///   admitted by the charges of its path alone.
     ///
     /// Every field site is resolved on every path, so a call whose skipped
     /// path names a field the receiver lacks declines although canonical
@@ -4670,8 +4679,23 @@ impl State {
         if self.in_flight.call_depth >= MAX_CALL_DEPTH
             || self.heap.gc_poll_requested()
             || idx + 1 + leaf.max_stack + FRAME_HEADROOM > MAX_STACK_SIZE
-            || !self.cost_fits(body.weight)
         {
+            return false;
+        }
+        // The whole weight bounds every path. When it does not fit, a pure
+        // branching leaf (it writes nothing but its mirror) is run anyway and
+        // admitted by the path it took: a leaf whose skipped arm carries the
+        // weight would otherwise decline on every call near the budget edge,
+        // and a free taken path called from a loop that spends nothing runs
+        // through canonical calls for as long as that loop runs. A path that
+        // does not fit either declines with nothing recorded, debited or
+        // written, and canonical dispatch re-runs the call, crossing or
+        // refusing as per-instruction charging does; so a discarded run
+        // happens at most twice per invocation (one that spends the balance,
+        // one that is refused). A field leaf stores while it runs, so it
+        // keeps the whole-weight test.
+        let by_path = !self.cost_fits(body.weight);
+        if by_path && !(body.control && leaf.sites.is_empty()) {
             return false;
         }
         let mut x = [0.0f64; MIRROR_SLOTS];
@@ -4715,15 +4739,19 @@ impl State {
                 Constant::Field { .. } => return false,
             };
         }
-        // The admission test above bounds every path by `body.weight`; the
-        // charges added are those of the path run, which per-instruction
-        // dispatch would make with none of them refused.
+        // The admission test above bounds every path by `body.weight`, or
+        // admits the path run (`by_path`); the charges added are those of
+        // the path run, which per-instruction dispatch would make with none
+        // of them refused.
         let (result, weight) = if leaf.sites.is_empty() {
             let path = if body.control {
                 run_pure::<true>(body, &mut x)
             } else {
                 run_pure::<false>(body, &mut x)
             };
+            if by_path && !self.cost_fits(body.path_weight(path)) {
+                return false;
+            }
             #[cfg(feature = "cost-fold-cap")]
             if body.weight != 0 {
                 body.record_charges(path);

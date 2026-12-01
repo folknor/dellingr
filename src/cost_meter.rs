@@ -228,14 +228,15 @@ impl Fuel {
     /// and not taken. For an exact sequence (a `..`, a table leaf's events)
     /// the event-by-event fallback runs only when the sequence can spend the
     /// whole balance, so it is the budget's last positive work. The sites
-    /// that miss repeatedly at the edge (a control region's pass bound that
-    /// counts arms a pass skips, a plain scan pricing a full needle compare
-    /// that a mismatch cuts short) test upper bounds, and a last-event
-    /// predicate does nothing for them: tightening those needs the path
-    /// actually taken. Every fold site would also have to carry its
-    /// sequence's last positive weight, which a region's pass total does
-    /// not keep. Under the debug `cost-fold-cap` feature the balance seen here is capped
-    /// ([`fold_cap::with_cost_fold_cap`]).
+    /// that test an upper bound (a control region's pass bound that counts
+    /// arms a pass skips, a plain scan pricing a full needle compare that a
+    /// mismatch cuts short) are not helped by a last-event predicate; they
+    /// keep their bound, and each says why its repeated miss at the edge is
+    /// bounded by the balance. A branching numeric leaf, whose miss was not,
+    /// is admitted by the path it took. Every fold site would also have to
+    /// carry its sequence's last positive weight, which a region's pass
+    /// total does not keep. Under the debug `cost-fold-cap` feature the
+    /// balance seen here is capped ([`fold_cap::with_cost_fold_cap`]).
     #[inline(always)]
     pub(crate) fn fits(&self, total: u64) -> bool {
         #[cfg(not(feature = "cost-fold-cap"))]
