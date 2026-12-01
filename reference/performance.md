@@ -39,6 +39,20 @@ out of the leaf plan in both files, at 031e829 on bygg, best of 3:
 equal charged cost. Running handlers and iterators as activations of the
 calling loop was refused on that (reasoning at `State::index_call`).
 
+## Array state overlapped with the hash part, declined, 2026-12-01
+
+A `Table` whose array state (56 bytes) shared storage with the hash part,
+the hash part boxed once a table had an array part, shrank the release
+table slot from 168 to 112 bytes. Matched `--commit` rounds on bygg, c60b9d3
+against the variant as a local commit (e61bc5f, not kept), three interleaved
+single-iteration cells: `record_tables` 1178 to 1300 ms (3 of 3 slower),
+`list_literals` 1965 to 2234 ms (3 of 3), `numeric_index` 4157 to 4270 ms
+(3 of 3); `short_tables` 2365 to 2334 ms and `table_mixed` 2618 to 2555 ms
+(3 of 3 faster); `fill` and `queue` flat. The `--layout all` sweep held the
+two slowdowns under every recipe: `record_tables` +9% to +14%,
+`list_literals` +10% to +15%. The variant was not landed; the reasons are
+at the `Table` doc in `src/vm/table.rs`.
+
 ## Typed object arenas, 2026-11-26
 
 Tables, Lua closures and gmatch iterators moved out of one shared

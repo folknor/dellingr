@@ -225,56 +225,58 @@ generations would also let a stale handle alias at once rather than after
 followed by a long quiet phase. The empty-arena sweep early-out was
 refused, and the reasons are at the same doc.
 
-### The table slot's array window is always resident (2026-11-26)
+### The table slot's array state: overlap only the cold window metadata
 
-The table arena slot is 168 bytes in release (pinned in `object.rs`). The
-inline hash pairs are not the lever: the map variant overlaps them, so
-dropping inline storage recovers one word (measured; reasoning at
-`TableStorage`). The array part's state is: the `Vec` plus `base`, `vlen`,
-`lead` and `array_live`, 56 bytes on x86_64, carried by every record that
-never has an array part. Moving it behind an optional handle would shrink
-record slots by about a third, at a dependent load on array access. The
-correctness condition: absence must represent the complete default array
-state, and dropping an empty backing block must keep the logical window
-and the capacity-based resident charge (replay-visible GC pacing) as they
-are. Promote on a memory profile or a workload where table slot size shows.
-The array window's other problem, sparse stragglers pinning it wide, is
-"Sparse storage for the array part's stragglers" below.
+Every table carries the array state, 56 bytes of a 168-byte release slot.
+Overlapping all of it with the hash part was built and declined on
+2026-12-01 (numbers and reasons at the `Table` doc: `record_tables` and
+`list_literals` 9-15% slower). The shape left open keeps both payload
+headers, the `Vec` and `TableStorage`, inline and overlaps only the
+metadata: a window that starts at key 1 and ends at `vlen` derives `base`
+and `vlen` from the `Vec` length, and a separate window form carries them
+after a re-anchor or a restored nil tail. It must keep `array_live` and the
+`lead` hint exact and the capacity, so the resident charge, identical
+across form changes. Promote on a memory profile or a workload where table
+slot size shows.
 
 ### Sparse storage for the array part's stragglers
 
-What: a table's array part stores one contiguous window of its logical
-array (`src/vm/table.rs`), which handles FIFOs and cleared prefixes but not
-an id-keyed registry (`entities[next_id] = e`, entities dying in any order)
-where one long-lived low id keeps every slot up to the newest id stored.
-Reference Lua rehashes such a table into its hash part, which would change
-`pairs` order here. An order-preserving fix keeps the logical array as it is
-and stores keys outside a dense window in a sorted side structure, so
-`pairs` still visits array keys ascending; the window could then drop a
-mostly-dead prefix even past a live straggler.
+A table's array part stores one contiguous window of its logical array
+(`src/vm/table.rs`). That handles FIFOs and cleared prefixes,
+but one long-lived low key keeps every slot up to the newest key stored: an
+id-keyed registry (`entities[next_id] = e`, entities dying in any order), or
+`1..N` filled then `2..N-1` cleared, pins an N-wide window that `next` and
+GC marking scan (`docs/limits.md`, "State-local growth", documents it). A
+second shape: keys past the append position go to the hash part even when
+dense, so filling `2..N` before `1` builds a dictionary and then migrates it
+key by key (`append_growth` counts the run, `migrate_from_hash` moves it).
 
 Signal: a game script holding a sparse long-lived id map, or a heap profile
-showing an array window far larger than its live count.
+showing an array window far larger than its live count. None exists yet.
 
-The 2026-11-17 performance hunt (table-representation scope) reached the same
-pathology plus a second one, and proposed separating numeric payload storage
-from the logical array boundary. Fill `1..N` and clear `2..N-1`: two live
-entries pin an N-wide window that iteration and GC scan. And the append policy
-(`table.rs`) places by the historical `vlen`, so keys past the next append
-position go to the hash part even when dense: filling `2..N` before `1` builds
-a dictionary, then `append_growth` probes the run and `migrate_from_hash`
-probes it again while moving it. Keep `vlen` as semantic history; keep
-contiguous storage for dense runs and add segmented storage with occupancy
-metadata for sparse ranges; let integer entries live in numeric storage before
-they join the logical array, their iteration position staying in hash-order
-history until the append rules advance `vlen`; migration then changes logical
-membership and leaves tombstones without moving payloads; iteration and GC
-skip empty regions. Risks: physical placement must never decide `pairs`
-order; `#t` keeps `array_len`'s exact binary-search answer; snapshots
-reconstruct today's canonical array span including interior nils and the
-logical hash history; segmented access can slow dense reads, so the contiguous
-form stays. High confidence in the pathologies, medium in their weight on
-game throughput.
+Two problems, two designs (sparred 2026-12-01):
+
+- Long `next` and mark scans with tolerable memory: an occupancy summary of
+  nonempty blocks over the current window lets both skip nil runs while the
+  `Vec`, its capacity, resident charges, restore and tagged indices stay as
+  they are. No replay-visible change; it costs summary upkeep on every
+  array write.
+- Reclaiming the pinned memory: a second, sparse array representation
+  (ordered pages with occupancy) beside the dense window, not a side list of
+  stragglers. A side list was examined and rejected: a border can then live
+  below the window, which `array_len`, `append_array_to` (sort copy),
+  `overwrite_live_prefix` and the `table.insert`/`remove` shifts all assume
+  cannot happen, and a window with no live slot no longer means an empty
+  array. Obligations for the sparse arm: `#` keeps `array_len`'s exact
+  answer, including borders outside the dense span; tagged array indices
+  keep naming absolute keys; `next_with_index` classifies every key in
+  `1..=vlen` as an array control; discovery of a reclaimable run is
+  maintained or amortized, with a safepoint if unbounded; snapshots keep
+  the canonical nil-filled span. And it needs an explicit replay ruling:
+  giving capacity back moves the resident score, and a restored state
+  rebuilds a plain window, so a continuous run and a restored one would
+  reach automatic collection at different points unless the charge follows
+  a virtual legacy capacity.
 
 ### Field-site position hints: residue
 

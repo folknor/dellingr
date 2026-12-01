@@ -306,7 +306,8 @@ impl Hash for TableKey {
 /// pairs) were declined: the first trades an enum-enforced invariant for
 /// unsafe drop bookkeeping, the second turns the `== 0` gates on array
 /// appends into a scan, each for 8 bytes nobody has measured. The larger
-/// lever is the array window fields of `Table`, not this enum.
+/// lever, the array window fields of `Table`, was tried and declined: see
+/// the `Table` doc.
 #[derive(Debug)]
 enum TableStorage {
     /// Inline storage for small tables. Stores key-value pairs directly.
@@ -543,6 +544,24 @@ struct ShapeWitness {
 /// part in insertion order. Both are deterministic functions of the
 /// operation history, and a snapshot preserves `vlen` so a loaded table
 /// continues identically.
+///
+/// Footprint: the array state (`array`, `base`, `vlen`, `lead`,
+/// `array_live`, 56 bytes on x86_64) sits in every table, records that never
+/// have an array part included. Overlapping it with the hash part was
+/// built and measured on 2026-12-01: an enum of a hash arm (`TableStorage`
+/// inline, array state implicitly default) and an array arm (array state
+/// inline, hash part boxed), which took the release table slot from 168 to
+/// 112 bytes. On bygg, matched against c60b9d3, `record_tables` ran 9-14%
+/// slower and `list_literals` 10-15% slower under all five code-alignment
+/// recipes (`numeric_index` +3%; `short_tables` and `table_mixed` 1-2%
+/// faster). Pure-hash records paid a second tag test on every hash access,
+/// and every list constructor paid the move into the array arm; half of
+/// `list_literals`' constructors are mixed and pay the hash box as well.
+/// Matching the three arms directly at the hot sites could win back the
+/// record case, not the mixed-constructor one. A shape still open: keep
+/// both payload headers (`Vec` and `TableStorage`) inline and overlap only
+/// the cold window metadata, deriving `base` and `vlen` for the common
+/// window that starts at key 1 and ends at `vlen`.
 #[derive(Debug)]
 pub(super) struct Table {
     /// The stored window of the array part: `array[i]` holds key
@@ -3217,10 +3236,10 @@ impl Table {
         // missed update frees a live object. They would add cost to the
         // array write paths, and they help only scalar arrays: a large
         // array of references would still be rescanned on every
-        // collection. The real problem is how often collections run. The
-        // threshold counts objects and strings, not table storage, so the
-        // fix belongs in collection pacing: count resident table and string
-        // bytes toward the threshold.
+        // collection. The real problem was how often collections run, which
+        // collection pacing answers: resident table and string bytes count
+        // toward the automatic threshold (`docs/limits.md`, "Garbage
+        // collection policy").
         for value in &self.array[self.lead..] {
             value.mark_reachable(heap, worklist);
         }
