@@ -155,7 +155,9 @@ fn golden_fixture_round_trips() {
 // 0.4.0: 3170f83 (save_state.rs FORMAT_VERSION = 6),
 // 0.5.0: 6c795d1 (save_state.rs FORMAT_VERSION = 7),
 // 0.6.0: the commit tagged v0.6.0 (snapshot_format.rs FORMAT_VERSION = 13),
-// 0.7.0: the commit tagged v0.7.0 (snapshot_format.rs FORMAT_VERSION = 14).
+// 0.7.0: the commit tagged v0.7.0 (snapshot_format.rs FORMAT_VERSION = 14),
+// 0.8.0: the commit tagged v0.8.0 (snapshot_format.rs FORMAT_VERSION = 15,
+// cost model 9).
 // Earlier releases predate the snapshot feature. Preserve these files and pins;
 // on release, regenerate the current binary at the release commit, archive it
 // under its format and cost-model pair and add both words and its fingerprint
@@ -191,6 +193,12 @@ const RELEASED_FORMATS: &[ReleasedArchive] = &[
         cost_model: 8,
         file: "save_released_v14_cost8.bin",
         fingerprint: 0x413c_0041_3456_5697,
+    },
+    ReleasedArchive {
+        format: 15,
+        cost_model: 9,
+        file: "save_released_v15_cost9.bin",
+        fingerprint: 0xde3d_97aa_accd_8a1c,
     },
 ];
 

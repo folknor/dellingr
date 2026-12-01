@@ -6,6 +6,10 @@ All notable changes to dellingr are documented here. The format follows
 
 ## [Unreleased]
 
+`COST_MODEL_VERSION` is 9 (unchanged).
+
+## [0.8.0] - 2026-12-01
+
 Saves from 0.7.x do not load: snapshot `FORMAT_VERSION` is 15.
 `COST_MODEL_VERSION` is 9 (was 8): re-measure tick budgets and re-record
 replays.
@@ -125,9 +129,9 @@ replays.
 - Typed loop regions: numeric `for` and `ipairs` loops whose bodies do number
   arithmetic, field reads and updates on records, comparisons, truth tests of
   fields, calls to simple numeric functions and methods, captured-number
-  reads and writes, and string, nil and truth tests of values the loop never
-  changes (`if mode == "wrap" then`) run without per-instruction dispatch. Anything the region
-  cannot handle hands back to ordinary dispatch at that instruction.
+  reads and writes, and tests of values the loop never changes run without
+  per-instruction dispatch. Anything the region cannot handle hands back to
+  ordinary dispatch at that instruction.
 - A direct call to a small numeric function that reads captured numbers
   (`function(y) return x + y end`) runs without an activation, and creating
   a closure over never-written locals opens and closes no shared cell.
@@ -135,9 +139,8 @@ replays.
   or update fields (`return t.x * k`, `s.c = k * y`).
 - Lua values are eight bytes, halving stack and table storage.
 - Field reads check the key's last-known position before a full lookup, and
-  multi-level `__index` routes are cached. A field site whose receivers come
-  from differently ordered constructors (one update over a mixed entity list)
-  remembers up to four positions.
+  multi-level `__index` routes are cached. A field site remembers up to four
+  positions for receivers of different layouts.
 - Standard library leaf functions (`math.*`, `type`, `rawget`, `select`,
   `table.insert`, ...) run in the dispatch loop without a Rust callback.
 - Table constructors with many named fields store them in one step.
@@ -148,9 +151,7 @@ replays.
 - Newer CORE-MATH port: faster `math.cos` and `math.log`, still correctly
   rounded.
 - `memchr` is a new dependency for byte searches.
-- A collection gives back the slot storage of a dead peak of Lua closures or
-  `string.gmatch` iterators (docs/limits.md, "State-local growth"). Not
-  replay-visible: collection timing, identities and saves are unchanged.
+- Collections give back unused closure and `string.gmatch` iterator storage.
 
 ## [0.7.1] - 2026-11-06
 

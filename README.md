@@ -13,7 +13,7 @@ Built with LLMs. See [LLM.md](LLM.md).
 ## Performance
 
 It's in the same range as reference Lua: on the workloads below, from about
-2x faster to 1.7x slower than lua5.2, and from about 2x faster to 2.2x
+2x faster to 1.6x slower than lua5.2, and from about 2x faster to 2x
 slower than lua5.4. LuaJIT is obviously in its own league. dellingr is fast
 enough for continuous bounded execution of a few kilobytes of Lua code to let
 a game run at several thousand FPS.
@@ -27,31 +27,31 @@ pure-Rust Lua, run in its default 5.4 mode. Sample run on AMD Ryzen 9
 
 | bench                           | dellingr | vs omniLua | vs lua5.5 | vs lua5.4 | vs lua5.2 | vs luajit |
 |---------------------------------|---------:|-----------:|----------:|----------:|----------:|----------:|
-| `composite/benchmark`           |   24.3ms |      1.15x |     2.22x |     2.15x |     1.67x |     8.98x |
-| `numerics/arithmetic`           |   35.4ms |      1.10x |     2.17x |     2.07x |     1.59x |     9.93x |
-| `numerics/math`                 |   18.6ms |      0.90x |       n/a |     1.29x |     1.21x |     4.91x |
-| `iter/pairs`                    |   16.8ms |      0.42x |     0.47x |     0.48x |     0.46x |     3.61x |
-| `tables/fill`                   |   21.5ms |      0.76x |     1.33x |     1.02x |     0.85x |     2.17x |
-| `tables/queue`                  |    4.2ms |      0.32x |     1.41x |     1.38x |     1.05x |     1.61x |
-| `tables/sort`                   |    8.3ms |      0.40x |     0.58x |     0.54x |     0.53x |     0.67x |
-| `strings/mixed`                 |   13.4ms |      0.33x |     1.58x |     1.65x |     1.15x |     1.52x |
-| `strings/patterns`              |   10.5ms |      0.79x |     0.89x |     0.90x |     0.87x |     1.32x |
-| `strings/literal_find`          |   11.4ms |      1.39x |     2.53x |     2.23x |     1.65x |     3.88x |
-| `alloc/closure`                 |   38.5ms |      0.70x |     1.55x |     1.56x |     1.28x |     2.09x |
-| `alloc/record_tables`           |   75.5ms |      0.56x |     1.54x |     1.27x |     0.89x |    28.07x |
-| `calls/rust_boundary`           |    3.5ms |      1.20x |     1.91x |     1.74x |       n/a |       n/a |
-| `numerics/constants` *          |    8.5ms |      0.81x |     0.94x |     0.92x |     0.98x |     3.94x |
-| `fields/same_obj_read` *        |   11.8ms |      0.36x |     0.72x |     0.66x |     0.50x |     5.02x |
-| `calls/method` *                |    8.9ms |      0.40x |     0.84x |     0.78x |     0.61x |     9.55x |
-| `calls/method_chain` *          |    7.4ms |      0.38x |     0.75x |     0.67x |     0.56x |     7.37x |
-| `calls/method_polymorphic` *    |   13.0ms |      0.89x |     1.58x |     1.49x |     1.02x |     3.70x |
-| `globals/write` *               |   13.6ms |      0.67x |     1.24x |     1.23x |     0.79x |    10.78x |
-| `calls/global` *                |   18.1ms |      0.54x |     1.06x |     1.11x |     0.83x |    13.88x |
-| `calls/many_literals` *         |   31.6ms |      1.86x |     3.60x |     3.64x |     2.53x |    31.74x |
-| `calls/loop_beside_closure` *   |    4.9ms |      0.69x |     1.31x |     1.26x |     0.98x |     3.61x |
-| `alloc/list_literals` *         |  126.5ms |      0.66x |     2.29x |     2.20x |     1.14x |     3.83x |
-| `alloc/gc_churn` *              |   13.7ms |      0.69x |     1.36x |     1.27x |     1.11x |     1.89x |
-| `parse/large_source` *          |    5.8ms |      1.33x |     1.98x |     2.13x |     1.77x |     2.56x |
+| `composite/benchmark`           |   22.8ms |      1.10x |     2.10x |     2.05x |     1.59x |     9.70x |
+| `numerics/arithmetic`           |   32.5ms |      1.00x |     2.02x |     1.92x |     1.46x |     8.94x |
+| `numerics/math`                 |   17.4ms |      0.82x |       n/a |     1.28x |     1.14x |     4.45x |
+| `iter/pairs`                    |   16.2ms |      0.41x |     0.44x |     0.46x |     0.48x |     3.42x |
+| `tables/fill`                   |   21.5ms |      0.76x |     1.33x |     1.04x |     0.87x |     2.20x |
+| `tables/queue`                  |    4.6ms |      0.36x |     1.68x |     1.68x |     1.16x |     1.70x |
+| `tables/sort`                   |    8.3ms |      0.39x |     0.57x |     0.54x |     0.52x |     0.67x |
+| `strings/mixed`                 |   13.1ms |      0.31x |     1.53x |     1.59x |     1.07x |     1.50x |
+| `strings/patterns`              |    9.0ms |      0.68x |     0.76x |     0.77x |     0.75x |     1.16x |
+| `strings/literal_find`          |   10.6ms |      1.31x |     2.29x |     1.93x |     1.53x |     3.82x |
+| `alloc/closure`                 |   25.3ms |      0.46x |     1.05x |     1.05x |     0.85x |     1.13x |
+| `alloc/record_tables`           |   65.6ms |      0.49x |     1.33x |     1.09x |     0.77x |    24.08x |
+| `calls/rust_boundary`           |    3.5ms |      1.18x |     1.95x |     1.92x |       n/a |       n/a |
+| `numerics/constants` *          |    8.4ms |      0.83x |     0.96x |     0.95x |     0.97x |     4.28x |
+| `fields/same_obj_read` *        |   11.8ms |      0.36x |     0.71x |     0.65x |     0.49x |     3.96x |
+| `calls/method` *                |    9.7ms |      0.43x |     0.92x |     0.83x |     0.66x |     9.57x |
+| `calls/method_chain` *          |    7.6ms |      0.38x |     0.71x |     0.68x |     0.57x |     7.68x |
+| `calls/method_polymorphic` *    |   12.8ms |      0.87x |     1.59x |     1.45x |     1.00x |     3.41x |
+| `globals/write` *               |   14.1ms |      0.67x |     1.20x |     1.25x |     0.81x |    11.48x |
+| `calls/global` *                |   26.9ms |      0.80x |     1.63x |     1.65x |     1.20x |    18.87x |
+| `calls/many_literals` *         |   30.0ms |      1.77x |     3.46x |     3.48x |     2.40x |    28.54x |
+| `calls/loop_beside_closure` *   |    4.6ms |      0.67x |     1.29x |     1.18x |     0.94x |     4.43x |
+| `alloc/list_literals` *         |  122.3ms |      0.64x |     2.21x |     2.12x |     1.11x |     3.66x |
+| `alloc/gc_churn` *              |   11.0ms |      0.56x |     1.07x |     1.05x |     0.89x |     1.42x |
+| `parse/large_source` *          |    5.7ms |      1.28x |     1.97x |     1.84x |     1.85x |     2.64x |
 
 <sub>Rows marked `*` are diagnostic probes, not representative workloads. Each
 one deliberately isolates a single path, so its ratio tracks one specific
@@ -62,7 +62,7 @@ generation of a generated source rather than execution. `n/a`: Lua 5.5 has no
 handler. Every time includes process startup, which weighs most on the
 shortest rows.</sub>
 
-<sub>Captured 2026-11-30 on host `bygg` at dellingr commit `24dd1c179`, built
+<sub>Captured 2026-12-01 on host `bygg` at dellingr commit `8d17071d0`, built
 with Cargo's default release profile, against omniLua commit
 [`3c3b3722`](https://github.com/ianm199/omnilua/commit/3c3b3722) (v0.7.6),
 by `brokkr bench --rounds 10`: each implementation runs every workload once

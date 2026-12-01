@@ -1246,6 +1246,12 @@ mod tests {
                 include_str!("../tests/fixtures/opcode_released_v14_cost8.txt"),
                 0x9ddb_efc8_e80b_dfa0_u64,
             ),
+            (
+                15,
+                9,
+                include_str!("../tests/fixtures/opcode_released_v15_cost9.txt"),
+                0x1fd7_a72f_1b3f_c7f6_u64,
+            ),
         ];
         for (format, cost, archived, fingerprint) in released {
             assert_eq!(

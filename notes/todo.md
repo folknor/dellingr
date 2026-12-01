@@ -5,70 +5,6 @@ Entries get deleted as they ship or stop being worth tracking. Performance
 entries say what, sketch, why-not-yet, and the signal that would change the
 calculus.
 
-## Next up
-
-### Cost model 9: choices to confirm before the next release
-
-The ruled event schedule (2026-11-30: "the same work costs the same however
-it is spelled", same specified operations, number-to-text charged per
-conversion) is implemented inside the unreleased `COST_MODEL_VERSION` 9;
-`docs/budget.md` ("The event schedule", "Native charges") is the contract.
-Choices the implementation made where the ruling left a gap, each argued in
-a codex spar, for the user to confirm or overturn:
-
-- **Folding removed, not kept.** The ruling said folded literal arithmetic
-  "keeps the folding for speed but charges the operations it folded". A
-  charged fold needs a runtime charge site per folded operation (a charged
-  load with a per-site plan, a new persisted opcode), which cannot serve the
-  constant operand of `ADD_RK` and the like and saves at most a dispatch on
-  literal-only subexpressions, so the parser no longer folds at all. Every
-  negative numeral (`-1`, `t[-1]`, `for i = 10, 1, -1`) is a charged
-  negation. The speed half now lives in the runtime: straight-line typed
-  loop regions compute literal values once per entry and still charge
-  every operation per pass (`FastPass` in `vm/numeric_loop.rs`), so
-  `examples/numerics/constants.lua` measures that value program, not
-  literal dispatch.
-- **The registry is an event registry.** So two spellings pay the same under
-  any weights, library work charges the primitive charge (`rawset`,
-  `table.insert`, `table.move` copies and `table.pack`'s `n` are
-  `TableWrite`; `math.abs` is `Negate`; matcher steps and scan comparisons
-  are `MatchStep` and `ScanCompare` whichever function runs them). Published
-  units remain per call for `find`, `match`, `gmatch` and `gsub`, per byte
-  for `upper`, `lower` and `reverse`, and for `%q` of a string
-  (`FormatQuote`), the math functions but `abs`, `min` and `max`, and
-  `table.sort`.
-- **Smaller calls:** `%c` is its own `NumberToByte` event; `%s` with a
-  precision is a `Substring`; `math.abs` negates on a set sign bit (so -0
-  pays); `table.concat` counts a given separator, an explicit `""`
-  included, as a piece; `table.remove` always pays its final clear (it
-  writes `t[0]` on an empty sequence); `table.move`'s empty-range minimum of
-  1 is gone; `error(obj)` pays a number its `__tostring` returns; host
-  rendering APIs (`State::tostring_bytes`, `to_string_with_meta`,
-  `State::concat`) charge nothing.
-- **Admission:** multi-event sites admit one unit at a time in the order the
-  explicit spellings would; `string.format` and `table.concat` charge their
-  joins once the result is built, so a size-cap failure pays no joins where
-  the split `..` would have paid the ones before it (`gsub` admits its
-  renderings and joins per match, as its function-replacement spelling
-  does). Crossing-point order relative to other code (a fused `..` charging
-  its conversion after every operand is evaluated, unlike an explicit
-  `tostring`) differs by construction and is not priced.
-- **Empty matches and transforms (resolving the old "still open" list
-  under the principle):** a match is never free, so an empty pattern or
-  needle (plain or not) is one `MatchStep` per match, `n + 1` for an
-  empty-pattern `gsub` or `gmatch` over `n` bytes (the next search starts
-  at the next boundary); counts and positions are backed by their search,
-  counting itself is no event. `upper`, `lower` and `reverse` pay their own
-  unit per input byte (an empty string 0): it scales as a per-byte
-  spelling does but is not equal to any one spelling under every weighting,
-  since those spellings differ from each other.
-- **`gsub` output pays joins:** each nonempty unreplaced run and each
-  replacement is a piece, every piece but the first paying one `Join` once
-  built, plus each template application's own pieces minus one; library
-  index arithmetic (negative indices, `find`'s end bound, shift keys) is
-  part of each call's specified operation and charges no arithmetic event
-  (`docs/budget.md`, "The event schedule").
-
 ## Fix at the next re-pin of a workload file
 
 Every file here is pinned in `brokkr.d/bench.toml`, so fix the wording when
@@ -323,6 +259,26 @@ replaced by a function, and a tombstoned key in the first handler table with
 a deeper handler supplying it, both fall through to the walk, which owns call
 setup and depth units.
 
+### `column_key`'s region still trails canonical dispatch (2026-12-01)
+
+On 8e74179 (bygg, `brokkr bench wall`, best of 3, dirty experiment) with
+every numeric-`for` region turned off at `FOR_PREP`, `column_key` ran
+2315 ms against 2636 ms with its inner `sum = sum + us[i][key]` loop as a
+typed region; every other region workload won with regions on. Deferring
+the per-pass mirror publication to checkpoints that service the poll flag
+closed most of it (matched 2610 to 2417 ms), leaving the region about 4
+percent behind canonical dispatch (unmatched). The body (record read,
+keyed record read, one add) removes almost no work, so the remainder is
+the control runner's per-operation and per-entry overhead: entry setup
+(the mirror and per-site arrays zeroed, mirror load, key resolution, 60
+entries per kernel) and per-pass `charges` walk and two `cost_fits` tests.
+Carrying the segment's admission into the tail was measured and refused
+(reasoning at the tail charge). A persistent record-slot hint and a
+minimum trip count are refused (reasoning at `State::record_slot` and the
+`FOR_PREP` region entry). What would close it: cheaper entry (only the
+arrays a body shape uses) or a recognition rule that declines a body with
+nothing to remove, which needs a work model, not a one-workload threshold.
+
 ### Typed region coverage: what still dispatches canonically (2026-12-01)
 
 The typed regions and numeric leaves (`src/vm/numeric_loop.rs`) are the
@@ -339,7 +295,7 @@ a registered workload spends time there:
   canonical: `wide_sweep` and `key_sweep` probe the GET_FIELD and
   GET_TABLE key-position hints. A record-read body like theirs gains
   nothing as a region: `column_key`'s numeric-`for` region still trails
-  canonical dispatch (notes/performance.md has the numbers). A region for either form owes its own head and tail:
+  canonical dispatch (numbers in the entry above). A region for either form owes its own head and tail:
   zero trips for `while`, the body before the test for `repeat`, and the
   real backward transfer's checkpoint and cursor, never a `FOR_LOOP` tail.
 - Record stores, three separate gaps: a direct store to an invariant
