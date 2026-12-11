@@ -2,8 +2,8 @@
 
 Each measurement records the commit, host and Cargo profile. Compare runs
 within the same profile, whether they come from the current `brokkr bench`
-script benches or the historical `brokkr dellingr` command. Historical rows
-in `.brokkr/results.db` retained the same workload names across profile changes.
+script benches or the historical `brokkr dellingr` command. Historical stored
+results retained the same workload names across profile changes.
 
 ## Build profiles
 
