@@ -305,7 +305,8 @@ fn big_format(precision: u64, rounding: Rounding) -> BigFormat {
     }
 }
 
-const EXACT: BigFormat = BigFormat {
+/// Unrounded arithmetic, for the exact dyadic checks in `limbs` too.
+pub(super) const EXACT: BigFormat = BigFormat {
     precision: Precision::Infinite,
     rounding: Rounding::NearestEven,
     exp_bits: ExpBits::Max,

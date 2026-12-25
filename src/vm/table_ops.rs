@@ -153,7 +153,7 @@ impl<A: TableSortAccess> HeapSortOps for LuaSortOps<'_, A> {
 /// path puts them. Holds the State shared, for the safepoint only.
 struct NumSortOps<'s> {
     state: &'s State,
-    keys: &'s mut [f64],
+    keys: &'s mut [Val],
 }
 
 impl HeapSortOps for NumSortOps<'_> {
@@ -162,7 +162,8 @@ impl HeapSortOps for NumSortOps<'_> {
     }
 
     fn heap_less(&mut self, a: usize, b: usize) -> Result<bool> {
-        Ok(self.keys[a] < self.keys[b])
+        let number = |v: Val| v.as_num().expect("the sort range contains only numbers");
+        Ok(number(self.keys[a]) < number(self.keys[b]))
     }
 
     fn heap_swap(&mut self, a: usize, b: usize) -> Result<()> {
@@ -171,23 +172,24 @@ impl HeapSortOps for NumSortOps<'_> {
     }
 }
 
-/// Default sort of a range that is all strings: each element's bytes are
-/// resolved from the string pool once, then compared as byte slices, the
-/// default comparison's string case. The default sort cannot run Lua or
-/// collect, and the source table holds every string, so the borrowed bytes
-/// stay valid for the whole sort.
-struct StrSortOps<'k, 's> {
+/// String keys stay in their detached slots. The source table roots the
+/// interned bytes and the default comparison cannot run Lua or collect.
+struct StrSortOps<'s> {
     state: &'s State,
-    keys: &'k mut [(&'s [u8], Val)],
+    keys: &'s mut [Val],
 }
 
-impl HeapSortOps for StrSortOps<'_, '_> {
+impl HeapSortOps for StrSortOps<'_> {
     fn heap_poll(&mut self) -> Result<()> {
         self.state.poll_interrupt()
     }
 
     fn heap_less(&mut self, a: usize, b: usize) -> Result<bool> {
-        Ok(self.keys[a].0 < self.keys[b].0)
+        let bytes = |v: Val| {
+            v.as_string(&self.state.heap)
+                .expect("the sort range contains only strings")
+        };
+        Ok(bytes(self.keys[a]) < bytes(self.keys[b]))
     }
 
     fn heap_swap(&mut self, a: usize, b: usize) -> Result<()> {
@@ -793,26 +795,82 @@ impl State {
             .saturating_add(self.cost.cost(Charge::ArrayElement, count))
     }
 
-    /// Apply the paid prefix of a refused raw insert or removal. The first
-    /// copy names the direction. The final insert or clear was never admitted.
-    pub(crate) fn raw_sequence_shift(
+    /// Affordable prefix, including the crossing write. Raw table work
+    /// cannot re-enter Lua or reset the balance between planning and debit.
+    pub(crate) fn admitted_writes(&self, count: u64) -> u64 {
+        let weight = self.cost.weight(Charge::TableWrite);
+        count.min(self.cost.fuel.admissible(weight))
+    }
+
+    /// Both leaves and callbacks use this plan. A clipped run contains
+    /// only copies. A full run includes the final store or clear. Storage
+    /// can refuse before the end of either run, so settle only on return.
+    pub(super) fn raw_shift(
         &mut self,
-        table_idx: isize,
-        from: usize,
-        to: usize,
-        paid: u64,
-    ) -> Result<()> {
-        if paid == 0 {
-            return Ok(());
+        ptr: super::object::TablePtr,
+        pos: usize,
+        len: usize,
+        insert: Option<Val>,
+    ) -> Result<Val> {
+        let (from, to, copies) = if insert.is_some() {
+            (len, len + 1, len + 1 - pos)
+        } else {
+            (pos + 1, pos, len.saturating_sub(pos))
+        };
+        let writes = copies as u64 + 1;
+        let admitted = self.admitted_writes(writes);
+        if admitted == 0 {
+            return Err(self.budget_exceeded_error());
         }
-        // Fewer copies than the sequence has keys, so this never saturates.
-        let count: usize = crate::saturate::saturating_cast(paid);
-        let idx = self.convert_idx(table_idx)?;
-        let ptr = self.stack[idx]
-            .as_table_ptr()
-            .expect("the caller validated the table");
-        self.heap.edit_table(ptr).shift_prefix(from, to, count)?;
-        Ok(())
+        let mut table = self.heap.edit_table(ptr);
+        // A live position survives any trimming at the border, so the
+        // full rotation can fail only on the first insert write. At a
+        // hole, separate the copies from a potentially fallible final
+        // store. On removal this also extends the window only at the copy
+        // that needs it. Either way the old value at a hole is nil.
+        let split = copies > 0 && table.get_number(pos as f64).is_nil();
+        let result = if admitted < writes || split {
+            // At most the append key, so this never saturates.
+            let count = crate::saturate::saturating_cast::<usize, u64>(admitted).min(copies);
+            table.shift_prefix(from, to, count).map(|()| Val::NIL)
+        } else if let Some(value) = insert {
+            table
+                .array_insert_at_len(pos, len, value)
+                .map(|()| Val::NIL)
+        } else {
+            table.array_remove_at_len(pos, len)
+        };
+        let attempted = match (&result, insert) {
+            (Ok(_), _) => admitted,
+            (Err(_), Some(_)) => 1,
+            (Err(_), None) => self.refused_removal_writes(ptr, pos, len),
+        };
+        self.charge_run(Charge::TableWrite, attempted);
+        let value = result?;
+        if admitted < writes {
+            return Err(self.budget_exceeded_error());
+        }
+        if split {
+            let (key, last) = insert.map_or((len, Val::NIL), |v| (pos, v));
+            self.heap
+                .edit_table(ptr)
+                .insert(Val::num(key as f64), last)?;
+        }
+        Ok(value)
+    }
+
+    /// Only copying the first live slot below the window can fail. Its
+    /// preceding nil-to-nil copies count too. A refused reservation leaves
+    /// the array unchanged and next visits array keys first, skipping the
+    /// implicit gap. For a first key k the failing destination is k - 1.
+    fn refused_removal_writes(&self, ptr: super::object::TablePtr, pos: usize, len: usize) -> u64 {
+        let TableNext::Pair(first, _) = self.heap.table(ptr).next(&Val::NIL) else {
+            unreachable!("downward growth requires a live array slot");
+        };
+        let key = first.as_num().expect("the first live slot is an array key");
+        let index = super::table::integer_index(key, len)
+            .expect("the first live slot is at or below the border");
+        (index - pos) as u64
     }
 
     /// The body of [`State::pack_arguments`] for the `count` values from
@@ -1061,7 +1119,10 @@ impl State {
         len: usize,
     ) -> Result<()> {
         let idx = self.convert_idx(table_idx)?;
-        self.insert_top_at_len(idx, pos, len)
+        let ptr = self.stack[idx].as_table_ptr().expect("validated sequence");
+        let value = self.stack[self.stack.len() - 1];
+        self.raw_shift(ptr, pos, len, Some(value))?;
+        Ok(())
     }
 
     fn insert_top_at_len(&mut self, idx: usize, pos: usize, len: usize) -> Result<()> {
@@ -1106,7 +1167,11 @@ impl State {
         len: usize,
     ) -> Result<()> {
         let idx = self.convert_idx(table_idx)?;
-        self.remove_push_at_len(idx, pos, len)
+        let ptr = self.stack[idx].as_table_ptr().expect("validated sequence");
+        self.check_stack_space(1)?;
+        let removed = self.raw_shift(ptr, pos, len, None)?;
+        self.push_unchecked(removed);
+        Ok(())
     }
 
     fn remove_push_at_len(&mut self, idx: usize, pos: usize, len: usize) -> Result<()> {
@@ -1124,8 +1189,8 @@ impl State {
 
     /// Sorts the sequence `t[1..=#t]` of the table at `table_idx` in place.
     /// If `has_comp` is true, the function at frame index 2 is the comparator.
-    /// Charges `max(n, 1)` itself, before the comparator runs or the table is
-    /// mutated, and returns `n`; callers must not charge again.
+    /// Charges `max(n, 1)` before copying the range and returns `n`.
+    /// Callers must not charge again.
     ///
     /// The comparator slot follows `table.sort`'s argument layout, a stdlib
     /// calling convention a host has no reason to mirror.
@@ -1145,7 +1210,7 @@ impl State {
         let array_len = self.heap.table(table_ptr).array_len();
         // The array part is bounded far below i64::MAX; saturate rather than panic.
         let len: i64 = crate::saturate::saturating_cast(array_len);
-        let n = self.checked_table_sort_len(len)?;
+        let n = self.admit_table_sort(len)?;
 
         // Heap sort remains bounded and deterministic even when a Lua
         // comparator is inconsistent. Unlike reference quicksort, it does not
@@ -1173,10 +1238,6 @@ impl State {
                     .heap
                     .table(table_ptr)
                     .append_array_to(&mut state.in_flight.rooted_values)?;
-                // Charged after the copy, as the default path charges after
-                // its detached copy, and before the comparator runs or the
-                // table is mutated, so an exhausted budget blocks the sort.
-                state.charge(Charge::TableSort, n.max(1) as u64)?;
                 if n == 0 {
                     return Ok(0);
                 }
@@ -1199,12 +1260,6 @@ impl State {
         }
 
         let mut arr = self.heap.table(table_ptr).get_array()?;
-
-        // Charge cost BEFORE mutating the table, so an exhausted budget
-        // blocks the sort rather than letting it complete and only then
-        // failing the charge. `arr` is a detached copy here, so nothing has
-        // been mutated yet. Empty sorts still cost 1.
-        self.charge(Charge::TableSort, n.max(1) as u64)?;
 
         // The default comparison only reads numbers and already-interned
         // string bytes: it cannot call Lua or trigger GC (its failure
@@ -1304,59 +1359,34 @@ impl State {
     /// three run the same heap sort with the same comparison results, so the
     /// permutation does not depend on which one ran.
     ///
-    /// The keys are sorted detached, not on the table's storage: an
-    /// interrupt or comparison error then leaves the table untouched, as on
-    /// every other sort path. Sorting the storage in place would save only
-    /// the linear copy, which is not where the time goes.
+    /// Use the detached values themselves as the key buffer. This keeps
+    /// one full copy even for homogeneous inputs. Only write it back after
+    /// every comparison and interrupt poll succeeds.
     fn table_sort_default(&mut self, values: &mut [Val]) -> Result<()> {
         let n = values.len();
-        if n >= 2 && values.iter().all(|v| matches!(v.kind(), ValKind::Num(_))) {
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(n)
-                .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
-            keys.extend(values.iter().map(|v| match v.kind() {
-                ValKind::Num(x) => x,
-                _ => unreachable!("the range was checked to hold only numbers"),
-            }));
-            crate::native_call!(
+        if n >= 2 && values.iter().all(|v| v.as_num().is_some()) {
+            return crate::native_call!(
                 "table_sort_default->table_sort_heap:numbers",
                 table_sort_heap(
                     &mut NumSortOps {
                         state: self,
-                        keys: &mut keys
+                        keys: values
                     },
                     n
                 )
-            )?;
-            // bounded: one copy per element of a range below `TABLE_SORT_MAX_LEN`.
-            for (slot, key) in values.iter_mut().zip(keys) {
-                *slot = Val::num(key);
-            }
-            return Ok(());
+            );
         }
-        if n >= 2 && values.iter().all(|v| matches!(v.kind(), ValKind::Str(_))) {
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(n)
-                .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
-            keys.extend(values.iter().map(|v| match v.kind() {
-                ValKind::Str(s) => (self.heap.get_string(s), *v),
-                _ => unreachable!("the range was checked to hold only strings"),
-            }));
-            crate::native_call!(
+        if n >= 2 && values.iter().all(|v| v.is_string()) {
+            return crate::native_call!(
                 "table_sort_default->table_sort_heap:strings",
                 table_sort_heap(
                     &mut StrSortOps {
                         state: self,
-                        keys: &mut keys
+                        keys: values
                     },
                     n
                 )
-            )?;
-            // bounded: one copy per element of a range below `TABLE_SORT_MAX_LEN`.
-            for (slot, (_, value)) in values.iter_mut().zip(keys) {
-                *slot = value;
-            }
-            return Ok(());
+            );
         }
         crate::native_call!(
             "table_sort_default->table_sort_values",
@@ -1364,14 +1394,15 @@ impl State {
         )
     }
 
-    pub(crate) fn checked_table_sort_len(&self, len: i64) -> Result<usize> {
+    /// Size errors precede the charge. An exhausted budget wins over any
+    /// buffer reservation, source read or comparison on every sort path.
+    pub(crate) fn admit_table_sort(&mut self, len: i64) -> Result<usize> {
         if len >= crate::limits::TABLE_SORT_MAX_LEN {
-            Err(self.table_sort_too_big_error())
-        } else if len < 0 {
-            Ok(0)
-        } else {
-            usize::try_from(len).map_err(|_| self.table_sort_too_big_error())
+            return Err(self.table_sort_too_big_error());
         }
+        let n = usize::try_from(len.max(0)).map_err(|_| self.table_sort_too_big_error())?;
+        self.charge(Charge::TableSort, n.max(1) as u64)?;
+        Ok(n)
     }
 
     fn table_sort_too_big_error(&self) -> crate::error::Error {
@@ -1685,7 +1716,7 @@ impl State {
 
 #[cfg(test)]
 mod sort_root_tests {
-    use super::{LuaSortOps, NumSortOps, StrSortOps, Val, VecSortAccess, table_sort_heap};
+    use super::{LuaSortOps, Val, VecSortAccess, table_sort_heap};
     use crate::vm::State;
 
     /// The permutation the generic backend's default comparison produces.
@@ -1734,17 +1765,9 @@ mod sort_root_tests {
                 })
                 .collect();
             let expected = generic_order(&mut state, &numbers);
-            let mut keys: Vec<f64> = bits(&numbers).into_iter().map(f64::from_bits).collect();
-            table_sort_heap(
-                &mut NumSortOps {
-                    state: &state,
-                    keys: &mut keys,
-                },
-                n,
-            )
-            .expect("number sort");
-            let got: Vec<u64> = keys.iter().map(|k| k.to_bits()).collect();
-            assert_eq!(got, bits(&expected), "numbers, n = {n}");
+            let mut keys = numbers;
+            state.table_sort_default(&mut keys).expect("number sort");
+            assert_eq!(bits(&keys), bits(&expected), "numbers, n = {n}");
 
             let strings: Vec<Val> = (0..n)
                 .map(|_| {
@@ -1753,25 +1776,157 @@ mod sort_root_tests {
                 })
                 .collect();
             let expected = generic_order(&mut state, &strings);
-            let mut keys: Vec<(&[u8], Val)> = strings
-                .iter()
-                .map(|v| {
-                    (
-                        v.as_string(&state.heap).expect("test values are strings"),
-                        *v,
-                    )
-                })
-                .collect();
-            table_sort_heap(
-                &mut StrSortOps {
-                    state: &state,
-                    keys: &mut keys,
-                },
-                n,
-            )
-            .expect("string sort");
-            let got: Vec<Val> = keys.into_iter().map(|(_, v)| v).collect();
+            let mut got = strings;
+            state.table_sort_default(&mut got).expect("string sort");
             assert_eq!(got, expected, "strings, n = {n}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod table_charge_tests {
+    use crate::error::ErrorKind;
+    use crate::{ArgCount, Program, RetCount, State};
+
+    #[test]
+    fn spent_sort_never_grows_the_rooted_copy() {
+        let mut state = State::new();
+        let setup = Program::compile(
+            "t = {} for i = 1, 100 do t[i] = i end; cmp = function(a,b) return a < b end",
+            None,
+        )
+        .unwrap();
+        state.load(&setup).unwrap();
+        state.call(ArgCount::Fixed(0), RetCount::Fixed(0)).unwrap();
+        state.get_global("t").unwrap();
+        state.get_global("cmp").unwrap();
+        state.set_cost_budget(0).unwrap();
+        state.in_flight.rooted_values = Vec::new();
+        for comparator in [false, true] {
+            let error = state.table_sort(1, comparator).unwrap_err();
+            assert!(matches!(error.kind(), ErrorKind::BudgetExceeded { .. }));
+            assert_eq!(state.in_flight.rooted_values.capacity(), 0);
+            assert_eq!(state.cost_used(), 0);
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    fn sparse_sequence(state: &mut State, len: usize) -> crate::vm::object::TablePtr {
+        use crate::vm::Val;
+
+        state.new_table().unwrap();
+        let ptr = state.stack[0].as_table_ptr().unwrap();
+        state
+            .heap
+            .edit_table(ptr)
+            .rebuild_from_snapshot(len, 1, vec![(Val::num(len as f64), Val::boolean(true))])
+            .unwrap();
+        state.set_global("t").unwrap();
+        ptr
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn sparse_removal_counts_the_gap_before_the_fallible_copy() {
+        use crate::vm::Val;
+        use crate::{Charge, CostModel, Costing};
+
+        for (budget, used, copied, cleared) in [
+            (5, 6, false, false),
+            (7, 9, true, false),
+            (10, 12, true, true),
+        ] {
+            let model = CostModel::zero().with(Charge::TableWrite, 3);
+            let mut state = State::builder().costing(Costing::Metered(model)).build();
+            let ptr = sparse_sequence(&mut state, 5);
+            // The allocator need not actually fail to pin the refusal point.
+            assert_eq!(state.refused_removal_writes(ptr, 2, 5), 3);
+            state.set_cost_budget(budget).unwrap();
+            let result = state.raw_shift(ptr, 2, 5, None);
+            if cleared {
+                assert_eq!(result.unwrap(), Val::NIL);
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::BudgetExceeded { .. }
+                ));
+            }
+            assert_eq!(state.cost_used(), used);
+            assert_eq!(state.cost_remaining(), budget - used as i64);
+            let table = state.heap.table(ptr);
+            let expected = if copied { Val::boolean(true) } else { Val::NIL };
+            assert_eq!(table.get_number(4.0), expected);
+            assert_eq!(table.get_number(5.0).is_nil(), cleared);
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn failed_final_insert_keeps_the_completed_shift() {
+        use crate::vm::Val;
+        use crate::vm::table::MAX_ARRAY_LEN;
+
+        let mut state = State::new();
+        let len = MAX_ARRAY_LEN / 2;
+        let ptr = sparse_sequence(&mut state, len);
+        let before = state.cost_used();
+        let error = state
+            .raw_shift(ptr, 1, len, Some(Val::boolean(false)))
+            .unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::TableGrowthFailed));
+        assert_eq!(state.cost_used() - before, len as u64 + 1);
+        let table = state.heap.table(ptr);
+        assert_eq!(table.get_number((len + 1) as f64), Val::boolean(true));
+        assert!(table.get_number(len as f64).is_nil());
+        assert!(table.get_number(1.0).is_nil());
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn failed_growth_pays_through_the_first_refused_write() {
+        use crate::vm::Val;
+        use crate::vm::table::MAX_ARRAY_LEN;
+        use crate::{Charge, CostModel, Costing};
+
+        let m = MAX_ARRAY_LEN;
+        let _hits = crate::vm::caches::HitMode::required();
+        for (call, attempted) in [
+            (format!("table.insert(t, {}, false)", m - 1), 1),
+            (format!("table.move(s, 1, 2, {}, t)", m + 1), 1),
+            (format!("table.move(s, 1, 3, {m}, t)"), 2),
+        ] {
+            for setup in [
+                "s = {false, true, true}",
+                "s = {false, true, true}; setmetatable(t, {__index = {}})",
+            ] {
+                for budget in [None, Some(5), Some(20)] {
+                    let model = CostModel::zero().with(Charge::TableWrite, 3);
+                    let mut state = State::builder().costing(Costing::Metered(model)).build();
+                    let ptr = sparse_sequence(&mut state, m);
+                    state.load(&Program::compile(setup, None).unwrap()).unwrap();
+                    state.call(ArgCount::Fixed(0), RetCount::Fixed(0)).unwrap();
+                    state.load(&Program::compile(&call, None).unwrap()).unwrap();
+                    if let Some(limit) = budget {
+                        state.set_cost_budget(limit).unwrap();
+                    }
+                    let before = state.cost_used();
+                    let error = state
+                        .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+                        .unwrap_err();
+                    assert!(
+                        matches!(error.kind(), ErrorKind::TableGrowthFailed),
+                        "{call}: {error}"
+                    );
+                    let cost = attempted * 3;
+                    assert_eq!(state.cost_used() - before, cost, "{call}");
+                    let remaining = budget.map_or(i64::MAX, |limit| limit - cost as i64);
+                    assert_eq!(state.cost_remaining(), remaining);
+                    let table = state.heap.table(ptr);
+                    assert_eq!(table.array_len(), m);
+                    assert_eq!(table.get_number(m as f64), Val::boolean(attempted == 1));
+                    assert!(table.get_number((m + 1) as f64).is_nil());
+                }
+            }
         }
     }
 }

@@ -55,6 +55,23 @@ selected frame is absent. A direct host call of the built-in `error` has
 neither a traceback nor a location, so the omitted level and explicit level 1
 render alike in that case.
 
+## Compiler locations
+
+Token origins carry a one-based line and a byte span. The parser cursor
+is the end of the last consumed token, independent of lookahead. Errors
+about a particular token use its start, including invalid characters and
+invalid bytes. A jump whose absolute offset exceeds 8388607 instructions
+reports the branch's origin, retained until patching. The offset counts
+from the instruction after the branch.
+
+Bytecode retains the line of each operation. A separate assignment store
+uses its own target's name or closing `]`, including a literal string index
+lowered to a field. Multiple stores run from right to left. Receiver reads,
+key expressions and right-hand side operations keep their own locations.
+A closure uses the `function` keyword even when its store is on another
+line. A producer writing directly to a local keeps the producer's line.
+Snapshots preserve the emitted lines.
+
 ## Error locations across callbacks
 
 The first execution report fixes the location, traceback and instruction

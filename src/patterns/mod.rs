@@ -51,9 +51,10 @@ pub(crate) fn is_plain_for_find(pattern: &[u8]) -> bool {
 /// itself (`luapat::MatchState::captures` states the rule).
 ///
 /// An `Arc`, not an `Rc`, although the clones are then atomic: the State
-/// that holds these is `Send` (`src/lib.rs` asserts it). Cache hits are
-/// borrowed by index and `gmatch` borrows its iterator's program, so a
-/// clone is made only where a holder outlives a scan that can run Lua.
+/// that holds these is `Send` (`src/lib.rs` asserts it). Scans borrow cache
+/// entries by index. Dynamic `gsub` clones a cached handle across replacement
+/// calls. A general `gmatch` iterator also takes its own handle at creation
+/// or snapshot load, then borrows that program on each step.
 #[derive(Clone)]
 pub(crate) struct SharedPattern(Arc<CompiledPattern>);
 

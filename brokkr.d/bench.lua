@@ -21,8 +21,8 @@
 -- an older binary's missing KV or `count` and refuses anything else.
 
 -- A workload whose registration carries `since = "<sha>"` needs a harness
--- from that commit on: an older one runs the file's fallback path and
--- reports a valid-looking result. The preflight refuses such an arm before
+-- from that commit on: an older one can run a different callback or fallback and
+-- report a valid-looking result. The preflight refuses such an arm before
 -- anything builds, so it never stores a run that could pair.
 function preflight(params)
     local floor = params.workload.since
@@ -38,9 +38,9 @@ function bench(params, keys)
     local stdout = report.run(file, params.meter)
     -- One round over the 64 records sums to 13024. Both kernels run 20
     -- rounds and the seconds-scale wrapper repeats the kernel 700 times.
-    if keys.workload == "host_records" and record.cold_result then
+    if keys.workload == "host_records" and record.post_setup_result then
         local repeats = string.match(file.path, "/bench/host_records%.lua$") and 700 or 1
-        if tonumber(record.cold_result) ~= 13024 * 20 * repeats then
+        if tonumber(record.post_setup_result) ~= 13024 * 20 * repeats then
             fail("wrong host record aggregate")
         end
     end

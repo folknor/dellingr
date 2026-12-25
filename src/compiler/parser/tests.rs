@@ -904,6 +904,56 @@ fn line_info_reports_correct_line() {
 }
 
 #[test]
+fn failing_stores_report_their_own_target() {
+    for (source, line) in [
+        ("local t\nt.x = function()\nend", 2),
+        ("local t\nt[\n1\n] =\n42", 4),
+        ("local t\nt['x'] =\n1, 2", 2),
+        ("local t, u = nil, {}\nt.x,\nu[1] =\n1, 2", 2),
+        ("local t, u\nt.x,\nu[1] =\n1, 2", 3),
+        ("local t\nfunction t.\nx()\nend", 3),
+        ("local t\nfunction t:\nx()\nend", 3),
+        ("local t = {}\nfunction t.a:\nx()\nend", 3),
+        // A failing RHS read keeps its line even if the store would fail too.
+        ("local t\nt.x =\nt.y", 3),
+        // The receiver read fails before either the RHS or the store.
+        ("local t\nt.x\n.y =\n1", 2),
+    ] {
+        let mut state = State::new();
+        crate::Program::compile(source, None)
+            .and_then(|program| state.load(&program))
+            .expect("assignment fixture compiles");
+        let error = state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+            .expect_err("indexing nil must fail");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::TypeError(TypeError::TableIndex(LuaType::Nil))
+        ));
+        assert_eq!(error.line_num(), line, "{source}");
+        assert_eq!(error.stack_trace()[0].line, line, "{source}");
+    }
+}
+
+#[test]
+fn assignment_stores_preserve_producer_and_padding_lines() {
+    let chunk = parse_unfinalized("g,\nprint =\nfunction()\nend")
+        .expect("two targets with one value compile");
+    let lines: Vec<_> = chunk
+        .code
+        .iter()
+        .zip(&chunk.line_info)
+        .map(|(instr, line)| (instr.opcode(), *line))
+        .collect();
+    assert!(lines.starts_with(&[
+        (Instr::OP_CLOSURE, 3),
+        (Instr::OP_LOAD_NIL, 4),
+        (Instr::OP_SET_BUILTIN, 2),
+        (Instr::OP_SET_GLOBAL, 1),
+    ]));
+}
+
+#[test]
 fn recursive_line_info_keeps_multiline_token_and_call_lines() {
     for newline in ["\n", "\r", "\r\n", "\n\r"] {
         let source = format!(
@@ -957,7 +1007,7 @@ fn parser_error_positions_stay_pinned_after_comments_and_newlines() {
             err.kind(),
             ErrorKind::SyntaxError(SyntaxError::InvalidCharacter('@'))
         ));
-        assert_eq!((err.line_num(), err.column()), (2, 2), "{newline:?}");
+        assert_eq!((err.line_num(), err.column()), (2, 1), "{newline:?}");
     }
 }
 
@@ -1304,6 +1354,13 @@ fn expression_limit_matches_its_error_message() {
 
 #[test]
 fn fixed_result_limit_matches_its_error_message() {
+    // The first rejected count is a distinct fixed operand, even though
+    // the compiler never requests that many results from a call.
+    let rejected = u8::try_from(MAX_FIXED_RESULTS + 1).expect("the count fits in a byte");
+    let results = RetCount::Fixed(rejected);
+    assert_ne!(results.to_operand(), RetCount::All.to_operand());
+    assert_eq!(RetCount::from_operand(results.to_operand()), results);
+
     let source = format!("{} = f()", identifier_list("v", MAX_FIXED_RESULTS));
     parse_unfinalized(&source).expect("MAX_FIXED_RESULTS values must compile");
 

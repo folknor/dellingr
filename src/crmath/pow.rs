@@ -808,18 +808,8 @@ macro_rules! kernel {
                 // its logarithm-product bits to rounding tests or exact detection.
                 return s * f64::INFINITY;
             }
-            let rd = if r.ex < -1022 {
-                // Subnormal: 2^-1075 <= R < 2^-1022.
-                let ex = (-(1022 + r.ex)) as u64; // 1 <= ex <= 53
-                let m = (r.lo >> (10 + ex)) | (r.hi << (54 - ex));
-                m.wrapping_add(14) > 2 * 14
-            } else {
-                const ERR_BND_2: u64 = 28;
-                let lo = (r.lo >> 10) | (r.hi << 54);
-                lo.wrapping_add(ERR_BND_2) > 2 * ERR_BND_2
-            };
             r.sgn = u64::from(s == -1.0);
-            if rd {
+            if phase_two_certified(&r) {
                 return dint_tod(&r);
             }
             if let Some(e) = exact_pow(x0, y, &r) {
@@ -833,13 +823,8 @@ macro_rules! kernel {
             let q_r = log_3(&q_x);
             let q_r = mul_qint_41(&q_r, &q_y);
             let mut q_z = exp_3(&q_r);
-            const ERR_BND_3: u64 = 60;
-            let r1 = (q_z.hh << 54) | (q_z.hl >> 10);
-            let r2 = (q_z.hl << 54) | (q_z.lh >> 10);
-            let r3 = (q_z.lh << 54) | (q_z.ll >> 10);
-            let near_boundary = near_rounding_boundary(r1, r2, r3, ERR_BND_3);
             q_z.sgn = u64::from(s == -1.0);
-            if !near_boundary {
+            if phase_three_certified(&q_z) {
                 q_z.ll &= !0u64 << 10;
                 return qint_tod(&q_z);
             }
@@ -861,6 +846,56 @@ macro_rules! kernel {
             qint_tod(&q_z)
         }
 
+        // Keep the window extraction with its decision. Test builds
+        // independently check both on actual kernel intermediates as well
+        // as on the constructed tails in kernel_unit_tests.
+        $(#[$feature])*
+        fn phase_two_certified(r: &Dint) -> bool {
+            let near_boundary = if r.ex < -1022 {
+                // Subnormal: 2^-1075 <= R < 2^-1022.
+                let ex = (-(1022 + r.ex)) as u64; // 1 <= ex <= 53
+                let m = (r.lo >> (10 + ex)) | (r.hi << (54 - ex));
+                m.wrapping_add(14) <= 2 * 14
+            } else {
+                const ERR_BND_2: u64 = 28;
+                let lo = (r.lo >> 10) | (r.hi << 54);
+                lo.wrapping_add(ERR_BND_2) <= 2 * ERR_BND_2
+            };
+            #[cfg(test)]
+            {
+                // Distance on the half-ulp grid, in the original 128-bit
+                // integer. Truncation includes the whole last bucket above
+                // a boundary and only its edge below the next one.
+                let shift = 10 + (-1022 - r.ex).max(0);
+                let period = 1u128 << (64 + shift);
+                let tail = r.r() % period;
+                let radius = if r.ex < -1022 { 14u128 } else { 28 };
+                let clear = tail >= (radius + 1) << shift && period - tail > radius << shift;
+                assert_eq!(!near_boundary, clear, "{r:?}");
+            }
+            !near_boundary
+        }
+
+        $(#[$feature])*
+        fn phase_three_certified(q_z: &Qint) -> bool {
+            const ERR_BND_3: u64 = 60;
+            let r1 = (q_z.hh << 54) | (q_z.hl >> 10);
+            let r2 = (q_z.hl << 54) | (q_z.lh >> 10);
+            let r3 = (q_z.lh << 54) | (q_z.ll >> 10);
+            let near_boundary = near_rounding_boundary(r1, r2, r3, ERR_BND_3);
+            #[cfg(test)]
+            {
+                // The unshifted tail is 202 bits. Compare its two halves
+                // directly against the endpoints of the inclusive window.
+                let high = (u128::from(q_z.hh & 1023) << 64) | u128::from(q_z.hl);
+                let low = (u128::from(q_z.lh) << 64) | u128::from(q_z.ll);
+                let above = high == 0 && low < 61 * 1024;
+                let below = high == (1 << 74) - 1 && u128::MAX - low < 60 * 1024;
+                assert_eq!(near_boundary, above || below, "{q_z:?}");
+            }
+            !near_boundary
+        }
+
         /// Whether the three-limb tail lies within `error` units of a boundary.
         $(#[$feature])*
         fn near_rounding_boundary(r1: u64, r2: u64, r3: u64, error: u64) -> bool {
@@ -872,6 +907,38 @@ macro_rules! kernel {
         mod kernel_unit_tests {
             use super::*;
             use crate::crmath::pow::pow;
+
+            #[test]
+            fn certification_across_limb_boundaries() {
+                // One unit on either side of each window endpoint and
+                // the boundary itself, including carry into the high limb.
+                for ex in (-1075..=-1022).chain([0, 1023]) {
+                    let shift = 10 + (-1022_i64 - ex).max(0);
+                    let radius = if ex < -1022 { 14u128 } else { 28 };
+                    for offset in [0, (radius + 1) << shift, (radius << shift).wrapping_neg()] {
+                        for delta in [u128::MAX, 0, 1] {
+                            let mut r = Dint { hi: 0, lo: 0, ex, sgn: 0 };
+                            r.set_r((1 << 127) | offset.wrapping_add(delta));
+                            let _ = phase_two_certified(&r);
+                        }
+                    }
+                }
+                for bucket in [-61_i64, -60, -1, 0, 1, 60, 61] {
+                    for delta in [-1, 0, 1, 1023] {
+                        let offset = bucket * 1024 + delta;
+                        let fill = if offset < 0 { u64::MAX } else { 0 };
+                        let q = Qint {
+                            hh: (1 << 63) | (fill & 1023),
+                            hl: fill,
+                            lh: fill,
+                            ll: offset as u64,
+                            ex: 0,
+                            sgn: 0,
+                        };
+                        let _ = phase_three_certified(&q);
+                    }
+                }
+            }
 
             #[test]
             fn rounding_boundary_window() {

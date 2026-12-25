@@ -2,6 +2,7 @@ use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use crate::LuaType;
+use crate::instr::MAX_JUMP_OFFSET;
 use crate::limits::{
     MAX_EXPRESSIONS, MAX_FIXED_ARGS, MAX_FIXED_RESULTS, MAX_LITERALS, MAX_LOCALS, MAX_NESTED,
     MAX_UPVALUES,
@@ -1075,24 +1076,25 @@ pub enum SyntaxError {
         /// Target count at the first rejected target.
         count: usize,
     },
-    /// A function needs more temporary registers than bytecode can encode.
+    /// A function needs more registers, including temporaries, than the compiler accepts.
     TooManyRegisters {
         /// Number of registers requested.
         count: usize,
     },
-    /// More fixed assignment results than a result-count operand can encode.
+    /// An assignment needs more fixed results from its final call or vararg
+    /// than the compiler accepts.
     TooManyFixedResults,
     /// Function body has more locals than the VM accepts.
     TooManyLocals,
-    /// Function has more upvalues than the bytecode can encode.
+    /// A function has more upvalues than the compiler accepts.
     TooManyUpvalues,
     /// Source exceeds the parser's bounded syntax nesting depth.
     TooManySyntaxLevels,
     /// A fixed-arity call exceeds the compiler's supported argument count.
     TooManyArguments,
-    /// A control-flow target cannot be represented by a jump instruction.
+    /// A jump exceeds the compiler's absolute offset limit in instructions.
     JumpTooFar,
-    /// A chunk has more direct child functions than the bytecode can index.
+    /// A chunk has more direct child functions than the compiler accepts.
     TooManyNestedFunctions,
     /// More numeric literals in a chunk than the literal pool accepts.
     TooManyNumbers,
@@ -2066,7 +2068,7 @@ impl fmt::Display for SyntaxError {
             ),
             JumpTooFar => write!(
                 f,
-                "control-flow jump is too far (exceeds signed 24-bit range)"
+                "control-flow jump is too far (maximum absolute offset {MAX_JUMP_OFFSET} instructions)"
             ),
             TooManyNestedFunctions => {
                 write!(f, "too many direct child functions (limit {MAX_NESTED})")

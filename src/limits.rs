@@ -166,7 +166,8 @@ pub const MAX_STACK_SIZE: usize = 1_000_000;
 /// Maximum active steps in an index, newindex, or non-function call chain.
 /// An `__index` or `__newindex` table that answers or stores in its own
 /// contents is not a step; one that continues to its own `__index` or
-/// `__newindex` is, as is a function handler or an `__index` string handler.
+/// `__newindex` is, as is a function handler or a string handler that
+/// continues to the string metatable's `__index`.
 /// See docs/limits.md.
 pub const MAX_METAMETHOD_DEPTH: u32 = 200;
 /// Maximum argument count accepted by the runtime call ABI. A fixed prefix

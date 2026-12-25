@@ -613,7 +613,7 @@ impl State {
             .expect("pending bytecode cache missing after the collection check");
         debug_assert_eq!(pending, identity);
         let base = frame.stack_bottom;
-        let mut own_cell = None;
+        let mut self_capture = None;
         // Built straight into the closure's list, in descriptor order: none
         // or one capture allocates nothing, more allocate the shared slice
         // once with no staging buffer. Nothing from here to the store of
@@ -630,7 +630,7 @@ impl State {
                     let slot = base + usize::from(idx);
                     let cell = self.upvalue_pool.alloc(Upvalue::Closed(self.stack[slot]));
                     if slot == dst {
-                        own_cell = Some(cell);
+                        self_capture = Some(*desc);
                     }
                     cell
                 }
@@ -640,8 +640,17 @@ impl State {
         }));
         let obj = self.heap.no_gc_allocator().alloc_lua_fn(runtime, upvalues);
         let closure = Val::lua_fn(obj);
-        if let Some(cell) = own_cell {
-            *self.upvalue_pool.get_mut(cell) = Upvalue::Closed(closure);
+        if let Some(target) = self_capture {
+            // Saved bytecode can repeat Value(dst). Each occurrence needs
+            // the new closure, but SET_UPVAL can write each independently.
+            let function = self.heap.closure(obj);
+            let descriptors = &function.runtime.bytecode.upvalues;
+            // bounded: admission caps the list at MAX_UPVALUES
+            for (desc, &cell) in descriptors.iter().zip(function.upvalues.as_slice()) {
+                if *desc == target {
+                    *self.upvalue_pool.get_mut(cell) = Upvalue::Closed(closure);
+                }
+            }
         }
         self.stack[dst] = closure;
         Ok(())

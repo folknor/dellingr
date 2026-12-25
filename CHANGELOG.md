@@ -21,6 +21,17 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
   before charging, and a number `table.concat` or `string.gsub` renders is
   charged even when appending it exceeds the string size limit. Failed calls
   cost, and report, what `docs/budget.md` says.
+- **Replay-visible:** a raw `table.insert`, `table.remove` or `table.move`
+  that fails partway pays for the writes it reached, not for the ones after.
+  `table.concat` checks its indices before charging for a numeric separator,
+  and `table.sort` is charged before it copies the array.
+- **Replay-visible (saves):** a failed assignment names the line of its
+  target, not the end of the right-hand side. An invalid character is reported
+  at its first byte, and a jump that is too far at its own branch. Saved line
+  tables change with multiline assignments.
+- **Replay-visible (saves):** loading a save no longer revives the `%p` id of
+  a string the original had already collected, through setup code the load
+  discards. Rendered ids, collection timing and later save bytes can change.
 - `State::open_libs` is refused while the setup of a raw save runs
   (`ErrorKind::OpenLibsInRawLoadSetup`): the save decides which environment is
   restored. It works as before once the load has returned.
@@ -49,6 +60,14 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
   second time keeps the context of its first report.
 - A corrupt save's error names the table field, runtime record or chunk cycle
   that is wrong.
+- **Replay-visible (edited saves only):** a closure that captures its own
+  destination more than once gets itself in every such capture.
+- A string `__index` handler whose strings cannot be indexed reports the type
+  error at the metamethod depth limit too, not the depth error.
+- A plain substring search notices an `Interrupt` before each stretch it
+  skips, not only at a possible match.
+- Loading a save whose table array cannot be allocated returns
+  `TableRestoreFailure::GrowthFailed` instead of aborting.
 - Marking anchors scales with the anchors held, not the most ever held, and
   handles that outlive their `State` no longer keep its release buffer.
 - Compiling a source with an oversized name list, concatenation or table

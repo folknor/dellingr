@@ -9,9 +9,10 @@ use dellingr::{Program, State};
 
 #[test]
 fn source_names_accept_the_limit_and_reject_one_more_byte() {
-    let name = vec![b's'; MAX_SOURCE_NAME_BYTES];
-    let program =
-        Program::compile("return 1", Some(&name)).expect("source name at the limit compiles");
+    let mut name = vec![b's'; MAX_SOURCE_NAME_BYTES];
+    name[MAX_SOURCE_NAME_BYTES - 1] = 0xff;
+    let program = Program::compile("error('boundary')", Some(&name))
+        .expect("source name at the limit compiles");
     assert_eq!(program.source_name(), Some(name.as_slice()));
     let mut too_long = name.clone();
     too_long.push(b's');
@@ -38,9 +39,16 @@ fn source_names_accept_the_limit_and_reject_one_more_byte() {
     // A boundary-length source name must also survive saving.
     #[cfg(feature = "snapshot")]
     {
-        // Saving requires an empty stack, so drop the loaded chunk.
-        state.pop(1).expect("loaded chunk is on the stack");
-        state.save_state().expect("boundary source name saves");
+        // Only a reachable closure carries its chunk into the snapshot.
+        state
+            .set_global("boundary")
+            .expect("loaded chunk is rooted");
+        let error = restored_call_error(&state, "boundary");
+        assert_eq!(error.source_name(), Some(name.as_slice()));
+        assert_eq!(
+            error.stack_trace()[0].source.as_deref(),
+            Some(name.as_slice())
+        );
     }
 }
 
@@ -121,15 +129,36 @@ fn an_oversized_global_name_registers_nothing() {
 }
 
 #[cfg(feature = "snapshot")]
+fn restored_call_error(state: &State, name: &str) -> dellingr::error::Error {
+    let mut restored = crate::support::reload(state);
+    restored.get_global(name).expect("global lookup succeeds");
+    let error = restored
+        .call(dellingr::ArgCount::Fixed(0), dellingr::RetCount::Fixed(0))
+        .expect_err("the restored function raises");
+    assert!(matches!(error.kind(), ErrorKind::ScriptError { .. }));
+    error
+}
+
+#[cfg(feature = "snapshot")]
 #[test]
 fn long_function_identifiers_remain_executable_and_savable() {
-    let name = "f".repeat(dellingr::limits::MAX_CHUNK_NAME_BYTES + 1);
-    let source = format!("function {name}() return 7 end; return {name}()");
+    let prefix = "f".repeat(dellingr::limits::MAX_CHUNK_NAME_BYTES);
+    let name = format!("{prefix}g");
+    let source = format!(
+        "function {name}(ok) if ok then return 7 end error('boundary') end; return {name}(true)"
+    );
     let mut state = State::new();
     crate::support::eval(&mut state, source, 1);
-    // Saving requires an empty stack, so drop the call result.
+    assert_eq!(
+        state.to_number(-1).expect("function returned a number"),
+        7.0
+    );
     state.pop(1).expect("call result is on the stack");
-    state
-        .save_state()
-        .expect("long diagnostic function name saves");
+
+    // Lookup needs the whole identifier. Only the diagnostic name is cut.
+    let error = restored_call_error(&state, &name);
+    assert_eq!(
+        error.stack_trace()[0].function_name.as_deref(),
+        Some(prefix.as_str())
+    );
 }

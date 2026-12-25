@@ -1,0 +1,19 @@
+# Oracle cases shared between the manual driver (scripts/test_manual_tools.py)
+# and the corpus test (tests/integration/corpus/run_examples.rs).
+# Escapes keep source bytes independent of this file's line endings.
+[valid]
+"-- DIFF: r\n-- EXPECT: A\u0000B\n" = "A\u0000B\n"
+"-- DIFF: \u000b\r\n-- EXPECT:\r\n-- EXPECT:  a \t\r\n" = "\n a \t\n"
+"-- DIFF: r\n-- EXPECT: -- EXPECT: x\r" = "-- EXPECT: x\n"
+
+# No marker at all, so the references judge the file. U+001C is whitespace to
+# Python's str.lstrip but not to Rust's str::trim_start.
+[unmarked]
+separator = "\u001c-- EXPECT: ordinary\n"
+
+[invalid]
+indent = "\u00a0-- EXPECT: x\n"
+reason = "-- DIFF: \t\f\r\n-- EXPECT: x\n"
+split = "-- DIFF: r\n-- EXPECT: a\n-- gap\n-- EXPECT: b\n"
+block = "-- DIFF: r\n--[[\n-- EXPECT: a\n]]\n"
+missing_space = "-- DIFF: r\n-- EXPECT:x\n"

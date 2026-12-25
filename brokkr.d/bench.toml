@@ -387,13 +387,15 @@ xxhash = "82f0aa5ae49f9c10f7d8eeb7756a4c95"
 file = "bench/handler_plain.lua"
 xxhash = "5d3f336106673b2d1e9790acc9dfefd1"
 
-# `since`: the first commit whose harness installs `_host_decode`. Before
-# it the file runs its Lua fallback and reports a valid-looking wall, so
-# bench.lua's preflight refuses an older arm instead of letting it pair.
+# Both host_records pins include the operation version. Change it and
+# both floors together when the Rust caller changes. The directive stays
+# compatible with 8db1c49, the first batch harness. Earlier binaries run
+# eight scalar reads or the Lua fallback with the same result. A floor
+# alone cannot separate stored runs because it is outside the pairing key.
 [data.workloads.bench.host_records]
 file = "bench/host_records.lua"
-xxhash = "7a1d35f5ba905be00f80aaca3e1bad90"
-since = "221a609"
+xxhash = "411fdfa73765361d22bbde5128051125"
+since = "8db1c49"
 
 [data.workloads.bench.method_step]
 file = "bench/method_step.lua"
@@ -690,8 +692,8 @@ xxhash = "2f066e17b0ad05d27cfd931e03233d2b"
 
 [data.workloads.hotpath.host_records]
 file = "examples/calls/host_records.lua"
-xxhash = "6d707a7823d6642d3cc7b270ceec4322"
-since = "221a609"
+xxhash = "0d1e63bc11d5b1db28bb0fa83a7123c9"
+since = "8db1c49"
 
 [data.workloads.hotpath.method_step]
 file = "examples/calls/method_step.lua"
@@ -805,6 +807,8 @@ xxhash = "63c1b2d8c9867088843a7ed9918a91f2"
 # scenario harness fails these files instead of mis-measuring them. The v2
 # names also exclude binaries with different SETUP and WARM boundaries,
 # even for the host kinds whose loop operations stayed the same.
+# Snapshot reports must also name the logical source. The earliest v2
+# binaries serialized checkout paths and cannot supply that field.
 
 [data.scenarios.bench.records_v2]
 file = "bench/host/records_v2.lua"

@@ -119,6 +119,14 @@ rendering").
     it, which misrounds and can wrap an all-ones operand to zero. In unit
     test builds every such addition is checked against exact integer
     arithmetic.
+  - Subtraction across adjacent binades can expose the bit lost to
+    alignment. The high-limb sum in `pow` restores it when cancellation
+    requires a left shift. The full 128-bit sum shared by `pow` and
+    tangent and the 256-bit sum in `pow` also handle a provisional
+    difference of exactly one leading bit with a discarded half unit.
+    The exact difference is then in the binade below. This includes
+    subtracting half of an all-ones significand from itself, where
+    Sterbenz's lemma guarantees exact subtraction.
   - Bit-identical simplification: pow's exactness predicate (upstream
     `is_exact`) is narrowed to the one case its only reader, `exact_pow`,
     consults (positive non-integer y, x not a power of two) and evaluated
@@ -176,6 +184,14 @@ rendering").
 - `crmath::tests::fma`: `soft_fma` against the hardware instruction and
   against exact big-float arithmetic, including the tie and overflow shapes
   that broke compiler-builtins.
+- `crmath::tests::limbs` and the kernel unit tests compare wide sums,
+  products and conversions with exact dyadic arithmetic. They check each
+  operation at its own precision and error bound. Synthetic operands
+  exercise the helpers' domains, including cancellation that the small
+  arguments of the `pow` polynomials exclude from their high-limb sums.
+  They establish no claim about which operands a binary64 input reaches.
+  In test builds both FMA backends also check each wide `pow` certification
+  decision they reach against the unshifted integer tail.
 - `crmath::tests::rng` supplies two distributions. `finite` rejects
   nonfinite bit patterns from uniform 64-bit draws. `in_range` scales and
   offsets a uniform 53-bit fraction in [0, 1). Rounding can include the

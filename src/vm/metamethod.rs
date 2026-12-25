@@ -64,7 +64,7 @@ impl State {
     ///
     /// Every step that nests takes one: a handler table that continues to
     /// its own `__index` or `__newindex`, a function handler, or an
-    /// `__index` string handler. A terminal table step, which answers or
+    /// indexable string handler. A terminal table step, which answers or
     /// stores in the table's raw contents, takes none
     /// (`State::resolve_index`, `State::resolve_newindex`). Function
     /// handlers count even though they are calls, so a memoising `__index`
@@ -116,8 +116,8 @@ impl State {
     /// This is where the depth rule for `__index` lives. A table step is
     /// terminal when the table holds the key raw or has no `__index` of its
     /// own to continue to: it calls nothing and recurses nowhere, so it takes
-    /// no unit. A table step that continues takes one, and so does a string
-    /// or function handler; a handler that can be neither indexed nor called
+    /// no unit. A table or string handler that continues takes one, as does
+    /// a function handler. A handler that can be neither indexed nor called
     /// is rejected without one. The receiver's own lookup is not a step. The
     /// caches only skip lookups, never change the answer (the method cache
     /// holds proven hits only, and answers only after the receiver's raw
@@ -171,8 +171,8 @@ impl State {
     ) -> Result<Option<Val>> {
         let index_key = self.meta_names.get(MetaName::Index);
         // The receiver's metatable and the slot of its `__index`, while the
-        // first handler table may still fill the method cache. Only that
-        // first table step fills anything: a cached route through further
+        // first handler may still fill the method cache. It must be the
+        // table named directly by that slot. A route through further
         // tables re-checked on every hit did not pay (see
         // `MethodLookupCacheEntry`); a deeper raw hit fills the epoch-guarded
         // route entry instead (`RouteLookupCacheEntry`), keyed by the
@@ -329,13 +329,16 @@ impl State {
                 ValKind::Obj(ptr) => ptr.typ() == LuaType::Function,
                 ValKind::RustFn(_) => true,
                 ValKind::Str(_) => {
-                    // Routes run through tables only.
+                    // Neither a direct method nor a table-only route can
+                    // cross a string, even if its library holds the key raw.
+                    method_fill = None;
                     route_fill = None;
+                    // A missing string __index is a type error even at the
+                    // limit. Only a string that continues needs a unit.
+                    let step = self.string_index_step(key, None)?;
                     self.take_metamethod_unit()?;
                     *units += 1;
-                    // A string handler is indexed as a string receiver
-                    // would be, without the site's cache.
-                    match self.string_index_step(key, None)? {
+                    match step {
                         StringStep::Done(val) => return Ok(Some(val)),
                         StringStep::Next(next) => {
                             receiver = handler;
@@ -665,6 +668,73 @@ impl State {
             self.push_unchecked(key);
             self.push_unchecked(val);
             return Ok(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexOutcome, IndexStart, LuaType, MAX_METAMETHOD_DEPTH, State};
+    use crate::error::{ErrorKind, TypeError};
+    use crate::vm::caches::{FieldLookupCacheSlot, HitMode, METHOD_ENTRIES};
+    use crate::{ArgCount, Program, RetCount};
+
+    #[test]
+    fn a_string_handler_without_a_metatable_fails_before_taking_depth() -> crate::Result<()> {
+        let mut state = State::raw();
+        state.new_table()?;
+        state.new_table()?;
+        state.push_string("__index")?;
+        state.push_string("x")?;
+        state.set_table(2)?;
+        state.set_metatable_of(1)?;
+        state.push_string("upper")?;
+        // Model the depth held by an enclosing call inside the resolver.
+        state.in_flight.metamethod_depth = MAX_METAMETHOD_DEPTH;
+        let receiver = state.stack[0];
+        let key = state.stack[1];
+        let result = state.resolve_index(receiver, IndexStart::Receiver, key, None);
+        assert_eq!(state.in_flight.metamethod_depth, MAX_METAMETHOD_DEPTH);
+        state.in_flight.metamethod_depth = 0;
+        let Err(error) = result else {
+            panic!("raw strings have no __index");
+        };
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::TypeError(TypeError::TableIndex(LuaType::String))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_string_handler_cannot_fill_a_table_method_or_route() {
+        let _hits = HitMode::required();
+        let mut state = State::new();
+        let source = r#"
+            local direct = setmetatable({}, {__index = string})
+            local indirect = setmetatable({}, {__index = "x"})
+            return direct, indirect, "upper", string.upper
+        "#;
+        Program::compile(source, None)
+            .and_then(|program| state.load(&program))
+            .and_then(|()| state.call(ArgCount::Fixed(0), RetCount::Fixed(4)))
+            .expect("both receivers and the library method are available");
+        let cache = FieldLookupCacheSlot::default();
+        let key = state.stack[2];
+        let expected = state.stack[3];
+        for receiver in [state.stack[0], state.stack[1]] {
+            let answer = state
+                .resolve_index(receiver, IndexStart::Receiver, key, Some(&cache))
+                .expect("both paths reach the library");
+            assert!(matches!(answer, IndexOutcome::Value(val) if val == expected));
+            assert_eq!(
+                (0..METHOD_ENTRIES)
+                    .filter_map(|position| cache.get_method(position))
+                    .count(),
+                1,
+                "only the direct method belongs in the cache"
+            );
+            assert!(cache.get_route().is_none());
         }
     }
 }

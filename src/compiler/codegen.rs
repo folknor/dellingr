@@ -35,8 +35,8 @@
 
 use super::Bytecode;
 use super::ast::{
-    Block, CallSuffix, Expr, ExprKind, FunctionBody, LocalDecl, LocalId, MethodSuffix, Place, Stmt,
-    Suffix, TableAlloc, TableExpr, TableItem,
+    Block, CallSuffix, Expr, ExprKind, FunctionBody, LocalDecl, LocalId, MethodSuffix, Place,
+    PlaceKind, Stmt, Suffix, TableAlloc, TableExpr, TableItem,
 };
 use super::token::Origin;
 use crate::error::ParserFault;
@@ -48,8 +48,8 @@ use crate::instr::{
 #[derive(Debug)]
 pub(super) enum CodegenError {
     /// A jump spans `2^23` instructions or more.
-    JumpTooFar,
-    /// A function needs `count` registers, more than an operand can name.
+    JumpTooFar(Origin),
+    /// A function needs `count` registers, more than the compiler accepts.
     TooManyRegisters { count: usize, origin: Origin },
     /// Boxed so the variants stay within `variant_size_differences`.
     Internal(Box<ParserFault>),
@@ -122,8 +122,16 @@ enum ValKind {
     Vararg(usize),
 }
 
+/// Keep a branch token through patching. The finished chunk keeps just
+/// the line of each instruction.
+#[derive(Clone, Copy)]
+struct PendingJump {
+    pc: usize,
+    origin: Origin,
+}
+
 struct LoopGen {
-    breaks: Vec<usize>,
+    breaks: Vec<PendingJump>,
     break_close: Option<u8>,
 }
 
@@ -357,17 +365,24 @@ impl Generator<'_> {
 
     // Jumps
 
-    fn jump(&mut self, origin: Origin) -> usize {
-        self.emit_at(Instr::jump(0), origin)
+    fn emit_jump(&mut self, instr: Instr, origin: Origin) -> PendingJump {
+        PendingJump {
+            pc: self.emit_at(instr, origin),
+            origin,
+        }
     }
 
-    fn test_jump(&mut self, reg: u16, jump_if: bool, origin: Origin) -> usize {
+    fn jump(&mut self, origin: Origin) -> PendingJump {
+        self.emit_jump(Instr::jump(0), origin)
+    }
+
+    fn test_jump(&mut self, reg: u16, jump_if: bool, origin: Origin) -> PendingJump {
         let test = if jump_if {
             Instr::test_true(reg, 0)
         } else {
             Instr::test_false(reg, 0)
         };
-        self.emit_at(test, origin)
+        self.emit_jump(test, origin)
     }
 
     /// Mark the next instruction's address as a jump target and return it.
@@ -379,30 +394,32 @@ impl Generator<'_> {
         self.label
     }
 
-    fn patch(&mut self, pc: usize, target: usize) -> Result<()> {
+    fn patch(&mut self, jump: PendingJump, target: usize) -> Result<()> {
         // Every target is at or below the next address when it is patched.
         self.label = self.label.max(target);
-        let offset = Self::checked_jump_offset(pc, target)?;
+        let pc = jump.pc;
+        let offset =
+            Self::checked_jump_offset(pc, target).ok_or(CodegenError::JumpTooFar(jump.origin))?;
         self.code[pc] = self.code[pc].with_offset(offset);
         Ok(())
     }
 
-    fn patch_here(&mut self, pcs: &[usize]) -> Result<()> {
+    fn patch_here(&mut self, jumps: &[PendingJump]) -> Result<()> {
         let here = self.code.len();
-        for &pc in pcs {
-            self.patch(pc, here)?;
+        for &jump in jumps {
+            self.patch(jump, here)?;
         }
         Ok(())
     }
 
-    fn checked_jump_offset(pc: usize, target: usize) -> Result<i32> {
+    fn checked_jump_offset(pc: usize, target: usize) -> Option<i32> {
         let offset = target as i64 - (pc as i64 + 1);
         // The compiler contract is symmetric, even though signed 24-bit
         // encoding has one additional negative value.
         if offset > i64::from(MAX_JUMP_OFFSET) || offset < -i64::from(MAX_JUMP_OFFSET) {
-            return Err(CodegenError::JumpTooFar);
+            return None;
         }
-        Ok(offset as i32)
+        Some(offset as i32)
     }
 
     // Statements
@@ -460,12 +477,12 @@ impl Generator<'_> {
             Stmt::Assign {
                 targets,
                 values,
-                origin,
+                values_end,
             } => {
                 if let ([target], [value]) = (targets.as_slice(), values.as_slice()) {
-                    self.single_assign(target, value, *origin)?;
+                    self.single_assign(target, value)?;
                 } else {
-                    self.multi_assign(targets, values, *origin)?;
+                    self.multi_assign(targets, values, *values_end)?;
                 }
             }
             Stmt::Call(expr) => {
@@ -527,8 +544,8 @@ impl Generator<'_> {
                 } else {
                     self.cond_false(cond)?
                 };
-                for pc in back {
-                    self.patch(pc, start)?;
+                for jump in back {
+                    self.patch(jump, start)?;
                 }
                 self.finish_loop()?;
                 self.drop_locals(saved);
@@ -555,7 +572,7 @@ impl Generator<'_> {
                 }
                 self.reserve(1, *prep_origin)?;
                 self.nactive = self.freereg;
-                let prep = self.emit_at(Instr::for_prep(base, 0), *prep_origin);
+                let prep = self.emit_jump(Instr::for_prep(base, 0), *prep_origin);
                 self.label();
                 self.loops.push(LoopGen {
                     breaks: Vec::new(),
@@ -565,9 +582,9 @@ impl Generator<'_> {
                 if *body_close {
                     self.emit_at(Instr::close(base + 3), *loop_origin);
                 }
-                let lp = self.emit_at(Instr::for_loop(base, 0), *loop_origin);
-                self.patch(lp, prep + 1)?;
-                self.patch(prep, lp + 1)?;
+                let lp = self.emit_jump(Instr::for_loop(base, 0), *loop_origin);
+                self.patch(lp, prep.pc + 1)?;
+                self.patch(prep, lp.pc + 1)?;
                 self.finish_loop()?;
                 self.drop_locals(saved);
             }
@@ -605,7 +622,7 @@ impl Generator<'_> {
                 }
                 self.patch_here(&[entry])?;
                 self.emit_at(Instr::tfor_call(base, *vars, None), *call_origin);
-                let back = self.emit_at(Instr::tfor_loop(base, 0), *call_origin);
+                let back = self.emit_jump(Instr::tfor_loop(base, 0), *call_origin);
                 self.patch(back, body_start)?;
                 self.finish_loop()?;
                 self.drop_locals(saved);
@@ -623,9 +640,9 @@ impl Generator<'_> {
                 if let Some(slot) = close {
                     self.emit_at(Instr::close(u16::from(slot)), *origin);
                 }
-                let pc = self.jump(*origin);
+                let jump = self.jump(*origin);
                 if let Some(lp) = self.loops.last_mut() {
-                    lp.breaks.push(pc);
+                    lp.breaks.push(jump);
                 }
             }
         }
@@ -696,33 +713,53 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn single_assign(&mut self, target: &Place, value: &Expr, origin: Origin) -> Result<()> {
-        match target {
-            Place::Local(reg) => {
+    /// A separate store belongs to its target, even when the value came
+    /// from a later line. A producer writing directly into a local keeps
+    /// its own origin since there is no separate store in that case.
+    fn store(
+        &mut self,
+        target: &Place,
+        src: u16,
+        object: Option<u16>,
+        key: Option<u16>,
+    ) -> Result<()> {
+        let missing = || Self::internal(ParserFault::AssignmentPlaceRegistersMissing);
+        let instr = match target.kind {
+            PlaceKind::Local(reg) => {
+                if u16::from(reg) == src {
+                    return Ok(());
+                }
+                Instr::mov(u16::from(reg), src)
+            }
+            PlaceKind::Upval(index) => Instr::set_upval(src, u16::from(index)),
+            PlaceKind::Global(name) => Instr::set_global(src, name, None),
+            PlaceKind::Builtin(builtin) => Instr::set_builtin(src, builtin),
+            PlaceKind::Field { name, .. } => {
+                Instr::set_field(object.ok_or_else(missing)?, name, src, None)
+            }
+            PlaceKind::Index { .. } => {
+                Instr::set_table(object.ok_or_else(missing)?, key.ok_or_else(missing)?, src)
+            }
+        };
+        self.emit_at(instr, target.origin);
+        Ok(())
+    }
+
+    fn single_assign(&mut self, target: &Place, value: &Expr) -> Result<()> {
+        match &target.kind {
+            PlaceKind::Local(reg) => {
                 let val = self.expr(value)?;
                 let val = self.discharge(val);
                 self.free_val(val);
                 self.discharge_into(val, u16::from(*reg));
             }
-            Place::Upval(index) => {
+            PlaceKind::Upval(_) | PlaceKind::Global(_) | PlaceKind::Builtin(_) => {
                 let val = self.expr(value)?;
                 let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_upval(reg, u16::from(*index)), origin);
+                self.store(target, reg, None, None)?;
                 self.free_reg(reg);
             }
-            Place::Global(name) => {
-                let val = self.expr(value)?;
-                let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_global(reg, *name, None), origin);
-                self.free_reg(reg);
-            }
-            Place::Builtin(builtin) => {
-                let val = self.expr(value)?;
-                let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_builtin(reg, *builtin), origin);
-                self.free_reg(reg);
-            }
-            Place::Field { object, name } => {
+            PlaceKind::Field { object, .. } => {
                 // `t.k = t.k + n` is not fused into one field-update opcode
                 // (weighed and refused 2026-11-25). Only adjacent
                 // `GET_FIELD; ARITH; SET_FIELD` on one receiver and key would
@@ -739,11 +776,11 @@ impl Generator<'_> {
                 let (obj_reg, obj) = self.operand_reg(obj)?;
                 let val = self.expr(value)?;
                 let src = self.any_reg(val)?;
-                self.emit_at(Instr::set_field(obj_reg, *name, src, None), origin);
+                self.store(target, src, Some(obj_reg), None)?;
                 self.free_reg(src);
                 self.free_val(obj);
             }
-            Place::Index { object, key } => {
+            PlaceKind::Index { object, key } => {
                 let obj = self.expr(object)?;
                 let obj = self.operand_before(obj, key.may_execute || value.may_execute)?;
                 let (obj_reg, obj) = self.operand_reg(obj)?;
@@ -752,7 +789,7 @@ impl Generator<'_> {
                 let (key_reg, k) = self.operand_reg(k)?;
                 let val = self.expr(value)?;
                 let src = self.any_reg(val)?;
-                self.emit_at(Instr::set_table(obj_reg, key_reg, src), origin);
+                self.store(target, src, Some(obj_reg), Some(key_reg))?;
                 self.free_reg(src);
                 self.free_two(obj.kind, k.kind);
             }
@@ -774,16 +811,21 @@ impl Generator<'_> {
     /// point on every path, which is the dataflow this generator does not do.
     /// Fusing the trailing moves while doing the same writes in order is the
     /// shape that keeps roots unchanged.
-    fn multi_assign(&mut self, targets: &[Place], values: &[Expr], origin: Origin) -> Result<()> {
+    fn multi_assign(
+        &mut self,
+        targets: &[Place],
+        values: &[Expr],
+        values_end: Origin,
+    ) -> Result<()> {
         let operands_base = self.freereg;
         let mut place_regs = Vec::with_capacity(targets.len());
         for target in targets {
-            place_regs.push(match target {
-                Place::Field { object, .. } => {
+            place_regs.push(match &target.kind {
+                PlaceKind::Field { object, .. } => {
                     let obj = self.expr(object)?;
                     (Some(self.next_reg(obj)?), None)
                 }
-                Place::Index { object, key } => {
+                PlaceKind::Index { object, key } => {
                     let obj = self.expr(object)?;
                     let obj = self.next_reg(obj)?;
                     let k = self.expr(key)?;
@@ -793,76 +835,39 @@ impl Generator<'_> {
             });
         }
         let values_base = self.freereg;
-        self.explist_to_regs(values, targets.len(), origin)?;
+        self.explist_to_regs(values, targets.len(), values_end)?;
         for (index, (target, (obj, key))) in targets.iter().zip(&place_regs).enumerate().rev() {
+            let origin = target.origin;
             let count = usize::from(values_base).saturating_add(index);
             let src = u16::try_from(count)
                 .map_err(|_| CodegenError::TooManyRegisters { count, origin })?;
-            match target {
-                Place::Local(reg) => {
-                    if u16::from(*reg) != src {
-                        self.emit_at(Instr::mov(u16::from(*reg), src), origin);
-                    }
-                }
-                Place::Upval(upvalue) => {
-                    self.emit_at(Instr::set_upval(src, u16::from(*upvalue)), origin);
-                }
-                Place::Global(name) => {
-                    self.emit_at(Instr::set_global(src, *name, None), origin);
-                }
-                Place::Builtin(builtin) => {
-                    self.emit_at(Instr::set_builtin(src, *builtin), origin);
-                }
-                Place::Field { name, .. } => {
-                    let obj = obj.ok_or_else(|| {
-                        Self::internal(ParserFault::AssignmentPlaceRegistersMissing)
-                    })?;
-                    self.emit_at(Instr::set_field(obj, *name, src, None), origin);
-                }
-                Place::Index { .. } => {
-                    let (Some(obj), Some(key)) = (*obj, *key) else {
-                        return Err(Self::internal(ParserFault::AssignmentPlaceRegistersMissing));
-                    };
-                    self.emit_at(Instr::set_table(obj, key, src), origin);
-                }
-            }
+            self.store(target, src, *obj, *key)?;
         }
         self.freereg = operands_base;
         Ok(())
     }
 
     fn function_stmt(&mut self, target: &Place, nested: u8, origin: Origin) -> Result<()> {
-        match target {
-            Place::Local(reg) => {
+        match &target.kind {
+            PlaceKind::Local(reg) => {
                 self.emit_at(Instr::closure(u16::from(*reg), u16::from(nested)), origin);
             }
-            Place::Field { object, name } => {
+            PlaceKind::Field { object, .. } => {
                 let obj = self.expr(object)?;
                 let obj = self.any_reg(obj)?;
                 let closure = self.reserve(1, origin)?;
                 self.emit_at(Instr::closure(closure, u16::from(nested)), origin);
-                self.emit_at(Instr::set_field(obj, *name, closure, None), origin);
+                self.store(target, closure, Some(obj), None)?;
                 self.free_reg(closure);
                 self.free_reg(obj);
             }
-            Place::Upval(_) | Place::Global(_) | Place::Builtin(_) => {
+            PlaceKind::Upval(_) | PlaceKind::Global(_) | PlaceKind::Builtin(_) => {
                 let closure = self.reserve(1, origin)?;
                 self.emit_at(Instr::closure(closure, u16::from(nested)), origin);
-                match target {
-                    Place::Upval(index) => {
-                        self.emit_at(Instr::set_upval(closure, u16::from(*index)), origin);
-                    }
-                    Place::Global(name) => {
-                        self.emit_at(Instr::set_global(closure, *name, None), origin);
-                    }
-                    Place::Builtin(builtin) => {
-                        self.emit_at(Instr::set_builtin(closure, *builtin), origin);
-                    }
-                    _ => {}
-                }
+                self.store(target, closure, None, None)?;
                 self.free_reg(closure);
             }
-            Place::Index { .. } => {
+            PlaceKind::Index { .. } => {
                 return Err(Self::internal(ParserFault::NamedFunctionTargetNotVariable));
             }
         }
@@ -923,7 +928,7 @@ impl Generator<'_> {
     // Conditions
 
     /// Generate a condition and return the jumps taken when it is false.
-    fn cond_false(&mut self, cond: &Expr) -> Result<Vec<usize>> {
+    fn cond_false(&mut self, cond: &Expr) -> Result<Vec<PendingJump>> {
         self.cond_jump(cond, false)
     }
 
@@ -933,7 +938,7 @@ impl Generator<'_> {
     /// lowered to jumps, so the operands are tested where they are, and a
     /// `not` swaps which outcome jumps, never the comparison it wraps
     /// (`not (a < b)` is not `a >= b` when either side is NaN).
-    fn cond_jump(&mut self, cond: &Expr, jump_if: bool) -> Result<Vec<usize>> {
+    fn cond_jump(&mut self, cond: &Expr, jump_if: bool) -> Result<Vec<PendingJump>> {
         match &cond.kind {
             ExprKind::True | ExprKind::Num(_) | ExprKind::Str(_) => Ok(if jump_if {
                 vec![self.jump(cond.origin)]
@@ -1010,13 +1015,13 @@ impl Generator<'_> {
                         Instr::branch_compare(op, lhs_reg, rhs_reg, 0)
                     }
                 };
-                let pc = self.emit_at(branch, last.origin);
+                let branch = self.emit_jump(branch, last.origin);
                 if over {
                     let jump = self.jump(last.origin);
-                    self.patch(pc, jump + 1)?;
+                    self.patch(branch, jump.pc + 1)?;
                     Ok(vec![jump])
                 } else {
-                    Ok(vec![pc])
+                    Ok(vec![branch])
                 }
             }
             _ => {
@@ -1030,7 +1035,12 @@ impl Generator<'_> {
 
     /// `a and b and ...` (`or` when `or` is set) as a condition jumping
     /// when its truth value is `jump_if`.
-    fn cond_logical(&mut self, operands: &[Expr], or: bool, jump_if: bool) -> Result<Vec<usize>> {
+    fn cond_logical(
+        &mut self,
+        operands: &[Expr],
+        or: bool,
+        jump_if: bool,
+    ) -> Result<Vec<PendingJump>> {
         // The outcome any operand decides alone: false for `and`, true for
         // `or`. The last operand decides the other one.
         let short = or;
@@ -1431,6 +1441,7 @@ mod tests {
         Origin {
             line,
             start: line * 10,
+            len: 1,
         }
     }
 
@@ -1673,21 +1684,20 @@ mod tests {
     }
 
     /// A jump reaches exactly `MAX_JUMP_OFFSET` instructions forward; one
-    /// further fails compilation rather than wrapping. No source this test
-    /// could compile reaches that far without gigabytes of tree, so the
-    /// patch is driven directly.
+    /// further fails at the branch token. Drive patching directly to avoid
+    /// constructing millions of instructions.
     #[test]
     fn jump_patching_rejects_offsets_past_the_encoding() {
         let mut generator = generator(0);
-        let pc = generator.jump(at(1));
+        let jump = generator.jump(at(7));
         let farthest = usize::try_from(MAX_JUMP_OFFSET).expect("the offset is positive") + 1;
         generator
-            .patch(pc, farthest)
+            .patch(jump, farthest)
             .expect("the farthest encodable target patches");
-        assert_eq!(generator.code[pc].sj(), MAX_JUMP_OFFSET);
+        assert_eq!(generator.code[jump.pc].sj(), MAX_JUMP_OFFSET);
         assert!(matches!(
-            generator.patch(pc, farthest + 1),
-            Err(CodegenError::JumpTooFar)
+            generator.patch(jump, farthest + 1),
+            Err(CodegenError::JumpTooFar(origin)) if origin.start == 70
         ));
     }
 
@@ -1695,21 +1705,19 @@ mod tests {
     fn jump_offset_limit_is_symmetric() {
         let max = usize::try_from(MAX_JUMP_OFFSET).expect("the offset is positive");
 
-        assert!(matches!(
+        assert_eq!(
             Generator::checked_jump_offset(0, max + 1),
-            Ok(offset) if offset == MAX_JUMP_OFFSET
-        ));
-        assert!(matches!(
+            Some(MAX_JUMP_OFFSET)
+        );
+        assert_eq!(
             Generator::checked_jump_offset(max - 1, 0),
-            Ok(offset) if offset == -MAX_JUMP_OFFSET
-        ));
-        assert!(matches!(
-            Generator::checked_jump_offset(0, max + 2),
-            Err(CodegenError::JumpTooFar)
-        ));
-        assert!(matches!(
-            Generator::checked_jump_offset(max, 0),
-            Err(CodegenError::JumpTooFar)
-        ));
+            Some(-MAX_JUMP_OFFSET)
+        );
+        assert_eq!(Generator::checked_jump_offset(0, max + 2), None);
+        assert_eq!(Generator::checked_jump_offset(max, 0), None);
+        assert_eq!(
+            crate::error::SyntaxError::JumpTooFar.to_string(),
+            "control-flow jump is too far (maximum absolute offset 8388607 instructions)"
+        );
     }
 }

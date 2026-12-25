@@ -35,7 +35,7 @@ pub(crate) enum UpvalueDesc {
     /// the cell: the cell is an ordinary one afterwards, and nothing relies
     /// on it staying unwritten. A slot equal to the `CLOSURE`'s destination
     /// register (a `local function` capturing its own name) is filled with
-    /// the new closure itself.
+    /// the new closure itself, in every descriptor that names it.
     Value(u8),
 }
 

@@ -6,7 +6,9 @@ Usage: scripts/asm_diff.py [--slots] <before.asm> <after.asm> [max_lines]
 Jump offsets inside the function and RIP-relative data offsets change with
 every rebuild; they are blanked so the diff shows only instructions that
 changed: spills, reloads, moved stores. Prints a unified diff with two lines
-of context, capped at max_lines (default 400).
+of context, capped at max_lines (default 400). --slots inventories textual
+%rsp displacements, including indexed operands. Different indices or stack
+adjustments can give the same displacement different effective addresses.
 """
 
 import difflib
@@ -16,11 +18,13 @@ import sys
 
 def normalize(line: str) -> str:
     line = re.sub(r"\+0x[0-9a-f]+>", "+OFF>", line)
-    line = re.sub(r"-?(?:0x[0-9a-f]+|\d+)\(%rip\)", "RIPREL", line)
+    if "(%rip)" in line:
+        line = re.sub(r"\s*#.*$", "", line)
+        line = re.sub(r"(?:-?(?:0x[0-9a-f]+|\d+))?\(%rip\)", "RIPREL", line)
     return line
 
 
-SLOT = re.compile(r"(-?0x[0-9a-f]+)?\(%rsp\)")
+SLOT = re.compile(r"(-?(?:0x[0-9a-f]+|\d+))?\(%rsp(?:,[^)]*)?\)")
 
 
 def slots(lines: list[str]) -> dict[int, list[str]]:
@@ -28,7 +32,7 @@ def slots(lines: list[str]) -> dict[int, list[str]]:
     found: dict[int, list[str]] = {}
     for line in lines:
         for m in SLOT.finditer(line):
-            off = int(m.group(1), 16) if m.group(1) else 0
+            off = int(m.group(1), 0) if m.group(1) else 0
             found.setdefault(off, []).append(line)
     return found
 
@@ -48,12 +52,10 @@ def main() -> int:
     with open(args[1], encoding="utf-8") as f:
         after = [normalize(l) for l in f.read().splitlines()]
     if slot_mode:
-        # Per slot: how many instructions touch it, and the first few, so a
-        # slot present in only one build (after undoing a uniform shift)
-        # stands out.
         for label, lines in (("before", before), ("after", after)):
-            print(f"== {label}: {len(slots(lines))} distinct rsp slots")
-            for off, uses in sorted(slots(lines).items()):
+            inventory = slots(lines)
+            print(f"== {label}: {len(inventory)} distinct rsp displacements")
+            for off, uses in sorted(inventory.items()):
                 sample = "; ".join(uses[:2])
                 print(f"{off:#06x}\t{len(uses)}\t{sample}")
         return 0

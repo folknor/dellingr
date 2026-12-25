@@ -135,7 +135,9 @@ does.
   `__tostring` renders as `tostring` would (`table: 0x1`, `nil`, `true`),
   where the reference interpreter prints `(error object is a table value)`.
   The host gets the typed value either way (`ErrorValue`).
-- Syntax errors carry a column, `chunk:line:column:`.
+- Syntax errors carry a one-based byte column, `chunk:line:column:`.
+  An invalid character points at its first byte, including when it spans
+  several UTF-8 bytes. An undecodable byte points at itself.
 - When the parser reaches the end of the source where it needed a token, the
   error is `unexpected <eof>` (`SyntaxError::UnexpectedEof`, which
   `Error::is_recoverable` reports), where reference Lua names what it

@@ -8,29 +8,39 @@ Prints every disassembly line whose sample percentage is at least
 (default 2), and a `--` separator between non-adjacent runs.
 """
 
+import math
 import sys
 
 
-def percent(line: str) -> float:
-    head = line.split(":", 1)[0].strip()
+def percent(line: str) -> float | None:
+    head, _, body = line.partition(":")
+    if not body.strip():
+        return None
     try:
-        return float(head)
+        value = float(head)
     except ValueError:
-        return 0.0
+        return None
+    return value if 0 <= value <= 100 else None
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
+    if not 2 <= len(sys.argv) <= 4:
         print(__doc__, file=sys.stderr)
         return 2
     path = sys.argv[1]
-    threshold = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
-    context = int(sys.argv[3]) if len(sys.argv) > 3 else 2
+    try:
+        threshold = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
+        context = int(sys.argv[3]) if len(sys.argv) > 3 else 2
+        if not math.isfinite(threshold) or threshold < 0 or context < 0:
+            raise ValueError("min-percent and context must be finite and nonnegative")
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.read().splitlines()
     keep = set()
     for i, line in enumerate(lines):
-        if percent(line) >= threshold:
+        if (value := percent(line)) is not None and value >= threshold:
             keep.update(range(max(0, i - context), min(len(lines), i + context + 1)))
     last = None
     for i in sorted(keep):

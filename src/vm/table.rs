@@ -501,7 +501,7 @@ impl Default for TableStorage {
 // bytecode verifier proves for every cached operand, saved ones included.
 
 /// A slot that held a live value for some key when [`Table::find_slot`]
-/// minted it. While the version is unchanged it names that key's slot
+/// minted it. On that same table an unchanged version names that key's slot
 /// (which may since have died); after a change, [`Table::renew_slot`]
 /// re-checks the key at the same position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1401,7 +1401,8 @@ impl Table {
     /// key is the one it was minted for, so the key is not read.
     #[inline]
     pub(super) fn slot_value(&self, slot: SlotRef) -> Option<Option<Val>> {
-        (slot.version == self.version()).then(|| self.get_index_value(slot.index))
+        self.slot_version_matches(slot)
+            .then(|| self.get_index_value(slot.index))
     }
 
     /// The live value of a current `slot`; `None` for a stale or dead one,
@@ -1411,9 +1412,10 @@ impl Table {
         self.slot_value(slot).flatten()
     }
 
-    /// After the version moved: if the slot still holds `key` live, a token
-    /// for it at the current version, and its value. Forced inline: a typed
-    /// loop region's record sites renew on every record, and the runner,
+    /// After a version or receiver change, check the position against
+    /// `key` on this table and return this table's live token and value.
+    /// Even equal versions on different tables need this check. Forced inline:
+    /// a typed loop region's record sites renew on every record, and the runner,
     /// instantiated for several body shapes, stopped inlining it.
     #[inline(always)]
     pub(super) fn renew_slot(&self, slot: SlotRef, key: Val) -> Option<(SlotRef, Val)> {
@@ -1427,19 +1429,19 @@ impl Table {
         ))
     }
 
-    /// Whether `slot` is current, so it still names its key's slot without
-    /// a key read; a store validates this way before [`Self::store_slot`],
-    /// under a shared borrow, and renews on a moved version. Forced inline:
-    /// SET_FIELD's steady state is this comparison, and a hinted validation
+    /// Compare versions only. The caller must already have established
+    /// table identity and the site's key before skipping a key read.
+    /// Forced inline: SET_FIELD's steady state is this comparison, and a hinted validation
     /// returning the token measured slower on a method-call workload.
     #[inline(always)]
-    pub(super) fn slot_is_current(&self, slot: SlotRef) -> bool {
+    pub(super) fn slot_version_matches(&self, slot: SlotRef) -> bool {
         slot.version == self.version()
     }
 
-    /// Overwrite a live slot through a token just found or validated
-    /// ([`Self::find_slot`], [`Self::slot_is_current`],
-    /// [`Self::renew_slot`]), with no mutation between them. False,
+    /// Overwrite a live slot just found or validated on this table, with
+    /// no intervening layout change. A grouped edit must resolve each
+    /// foreign hint with [`Self::renew_slot`] under the destination borrow.
+    /// The version assertion below cannot detect a foreign token. False,
     /// changing nothing, if the slot has died: reviving it is a new key's
     /// store, whose `__newindex` the keyed path must consult. `value` must
     /// not be nil (assigning nil removes, which is the keyed path's job).
@@ -1799,7 +1801,20 @@ impl Table {
             capacity
         });
         let mut entries = entries.into_iter();
-        let mut array = Vec::with_capacity(array_slots);
+        let mut array = Vec::new();
+        // Only the stored window needs backing. Keep the old table in place
+        // if the additional allocation fails while the decoded pairs are live.
+        let window_capacity = array_slots;
+        #[cfg(test)]
+        let window_capacity = if window_capacity != 0 && tests::REFUSE_RESTORE_ARRAY.replace(false)
+        {
+            usize::MAX
+        } else {
+            window_capacity
+        };
+        array
+            .try_reserve_exact(window_capacity)
+            .map_err(|_| TableError::GrowthFailed)?;
         for (position, (key, value)) in entries.by_ref().take(array_slots).enumerate() {
             if !matches!(key.kind(), ValKind::Num(n) if array_index(n, vlen) == Some(base + position))
             {
@@ -3618,7 +3633,7 @@ impl TableEditor<'_> {
         index: usize,
         value: &Val,
     ) {
-        let neutral = slot.is_none_or(|slot| table.slot_is_current(slot))
+        let neutral = slot.is_none_or(|slot| table.slot_version_matches(slot))
             && !value.is_nil()
             && table
                 .get_index(index)
@@ -3744,6 +3759,77 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Force a real TryReserveError at the next nonempty snapshot array on
+    // this thread, without disturbing decoding or other heap allocations.
+    #[cfg(feature = "snapshot")]
+    std::thread_local! {
+        pub(super) static REFUSE_RESTORE_ARRAY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn restore_array_reservation_failure_identifies_the_table() {
+        use crate::snapshot::{LoadError, SnapshotError, TableLoadLocation, TableRestoreFailure};
+        use crate::{ArgCount, DefaultCallbacks, Program, RetCount, State};
+
+        let failure_location = |source: &str| {
+            let mut state = State::new();
+            state
+                .load(&Program::compile(source, None).unwrap())
+                .unwrap();
+            state.call(ArgCount::Fixed(0), RetCount::Fixed(0)).unwrap();
+            let save = state.save_state().unwrap();
+            let load =
+                || State::load_state::<()>(&save.bytes, Box::new(DefaultCallbacks), |_| Ok(()));
+            REFUSE_RESTORE_ARRAY.set(true);
+            let Err(LoadError::Snapshot(SnapshotError::InvalidTable {
+                location,
+                failure: TableRestoreFailure::GrowthFailed,
+            })) = load()
+            else {
+                panic!("expected a table growth failure for {source}");
+            };
+            load().unwrap();
+            location
+        };
+        assert!(matches!(
+            failure_location("t = {42}"),
+            TableLoadLocation::Object(_)
+        ));
+        assert_eq!(failure_location("_G[1] = 42"), TableLoadLocation::Globals);
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn refused_restore_array_leaves_the_old_table_intact() {
+        let mut table = Table::default();
+        table.insert(n(1), n(2)).unwrap();
+        table.insert(h(1), n(3)).unwrap();
+        let before = (table.version(), table.snapshot_entries());
+        REFUSE_RESTORE_ARRAY.set(true);
+        assert!(matches!(
+            table.rebuild_from_snapshot(1, 1, vec![(n(1), n(4))]),
+            Err(TableError::GrowthFailed)
+        ));
+        assert_eq!((table.version(), table.snapshot_entries()), before);
+    }
+
+    #[test]
+    fn equal_slot_versions_on_different_tables_still_require_a_key_check() {
+        let mut source = Table::default();
+        let mut target = Table::default();
+        source.insert(h(1), n(1)).unwrap();
+        target.insert(h(2), n(2)).unwrap();
+        let (hint, _) = source.find_slot(&h(1)).unwrap();
+        assert_eq!(target.find_slot(&h(2)).unwrap().0, hint);
+        assert!(target.slot_version_matches(hint));
+        assert!(target.renew_slot(hint, h(1)).is_none());
+        let (slot, value) = target.renew_slot(hint, h(2)).unwrap();
+        assert_eq!(value, n(2));
+        assert!(target.store_slot(slot, n(3)));
+        assert_eq!(target.get(&h(2)), n(3));
+    }
 
     fn n(x: usize) -> Val {
         Val::num(x as f64)

@@ -1749,8 +1749,10 @@ tree at `221a609` with the harness callback switched between eight
 
 About 44 ns per decode over about 46 million decodes. The arms are separate
 harness builds, so code layout is not excluded, but the gap is well beyond
-the layout spread `AGENTS.md` records. The harness callback now uses the
-batch.
+the layout spread `AGENTS.md` records. Both scales of `host_records` now
+pin `records_batch_v1` and require the batch harness from `8db1c49` on.
+The new file digests keep automatic comparisons separate from the older
+history, which used one identity for both callers.
 
 ## Tier-specialized register dispatch, 2026-11-25
 

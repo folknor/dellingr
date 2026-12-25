@@ -722,7 +722,71 @@ macro_rules! kernel {
         #[cfg($test_cfg)]
         mod kernel_unit_tests {
             use super::*;
+            use crate::crmath::tests::limbs::{Wide, products, sums};
             use crate::crmath::tests::take_uncertified_rounding;
+
+            #[test]
+            fn wide_arithmetic() {
+                sums(3, add_tint, false);
+                products(3, 3, 3, 10, mul_tint);
+            }
+
+            #[test]
+            fn shifts_move_each_bit_or_discard_it() {
+                // Number bits from the least significant end. Single-bit
+                // inputs make a misplaced bit visible even across two limbs.
+                let bit = |i: i32| match i {
+                    0..=63 => (0, 1u64 << i),
+                    64..=191 => (1u128 << (i - 64), 0),
+                    _ => (0, 0),
+                };
+                for i in 0..192 {
+                    let (hi, l) = bit(i);
+                    let mut a = Tint { l, ..ZERO };
+                    a.set_hi(hi);
+                    for k in 0..=193 {
+                        assert_eq!(lshift(hi, l, k), bit(i + k as i32), "{i} << {k}");
+                        assert_eq!(rshift(&a, k), bit(i - k as i32), "{i} >> {k}");
+                    }
+                }
+            }
+
+            #[test]
+            fn midpoint_neighbors_across_underflow() {
+                // Unlike round_wide, tint_tod shifts three limbs and uses
+                // FMA. Compare with one rounding of the exact dyadic value.
+                let top = 1u64 << 63;
+                let max = u64::MAX;
+                // Another test on this thread may have left the flag set.
+                let _ = take_uncertified_rounding();
+                for ex in (-1075..=-1021).chain([0, 1023]) {
+                    let half = 1u64 << (10 + (-1022_i64 - ex).max(0));
+                    for h in [top | half, max - (half - 1)] {
+                        for (h, m, l) in [
+                            (h - 1, max, max),
+                            (h, 0, 0),
+                            (h, 0, 1),
+                            (h, 1, 0),
+                        ] {
+                            for sign in [0, 1] {
+                                let a = if h < top {
+                                    Tint::new([max, max, max, 0], ex - 1, sign)
+                                } else {
+                                    Tint::new([h, m, l, 0], ex, sign)
+                                };
+                                let expected = a.exact(3).to_f64(libbeef::Rounding::NearestEven);
+                                let got = tint_tod(&a, 1);
+                                // With err = 1 the window contains the
+                                // midpoint and its immediate predecessor.
+                                let flagged = take_uncertified_rounding();
+                                let near = (m == max && l == max) || (m == 0 && l == 0);
+                                assert_eq!(flagged, ex > -1075 && near, "{a:?}");
+                                assert_eq!(bits(got), bits(expected), "{a:?}");
+                            }
+                        }
+                    }
+                }
+            }
 
             fn rounds_uncertified(h: u64, m: u64, l: u64, err: u64) -> bool {
                 let _ = take_uncertified_rounding();

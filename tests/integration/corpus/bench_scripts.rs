@@ -473,6 +473,17 @@ fn registered_workload_file_digests_match_brokkr_pins() {
             });
             let actual = format!("{:032x}", xxh3_128(&bytes));
             assert_eq!(scenario_kind(&bytes), Ok(None), "{file} must be a workload");
+            let records = workload_name == "host_records";
+            assert_eq!(scenario::wants_host_records(&bytes), records, "{file}");
+            if records {
+                assert!(
+                    bytes.split(|&b| b == b'\n').any(|line| {
+                        line.trim_ascii_end()
+                            == b"-- Host operation: records_batch_v1 (one State::raw_fields call)"
+                    }),
+                    "{file} must pin the batch callback version"
+                );
+            }
             if actual != expected {
                 drifted.push(format!(
                     "[data.workloads.{scale}.{workload_name}] {file}: expected {expected}, actual {actual}"

@@ -50,12 +50,10 @@ impl dellingr::HostCallbacks for Discard {
 /// The `cost_used` of one CLI-equivalent run. The corpus gate passes the
 /// absolute path to the CLI, which uses it as the chunk name.
 #[cfg(not(test))]
-fn cost_of(example: &corpus::Example) -> u64 {
+fn cost_of(example: &corpus::Example, source: &[u8]) -> u64 {
     use dellingr::{ArgCount, Program, RetCount, State};
 
-    let source = std::fs::read(example.path)
-        .unwrap_or_else(|error| panic!("{} should be readable: {error}", example.relative));
-    let program = Program::compile(&source, Some(example.path.as_bytes()))
+    let program = Program::compile(source, Some(example.path.as_bytes()))
         .unwrap_or_else(|error| panic!("{}: {error}", example.relative));
     let mut state = State::builder().callbacks(Box::new(Discard)).build();
     state
@@ -68,21 +66,24 @@ fn cost_of(example: &corpus::Example) -> u64 {
 #[cfg(not(test))]
 fn main() {
     let output = output::destination("regenerate_corpus_cost");
+    let models = corpus_cost::changelog_cost_models(include_str!("../CHANGELOG.md"))
+        .unwrap_or_else(|error| panic!("CHANGELOG.md: {error}"));
     let replacement = corpus_cost::Fixture {
         cost_model: dellingr::COST_MODEL_VERSION,
         rows: corpus::EXAMPLES
             .iter()
-            .map(|example| corpus_cost::Row {
-                path: example.relative.to_owned(),
-                source: corpus_cost::source_digest(&std::fs::read(example.path).unwrap_or_else(
-                    |error| panic!("{} should be readable: {error}", example.relative),
-                )),
-                cost: cost_of(example),
+            .map(|example| {
+                let source = std::fs::read(example.path).unwrap_or_else(|error| {
+                    panic!("{} should be readable: {error}", example.relative)
+                });
+                corpus_cost::Row {
+                    path: example.relative.to_owned(),
+                    source: corpus_cost::source_digest(&source),
+                    cost: cost_of(example, &source),
+                }
             })
             .collect(),
     };
-    let models = corpus_cost::changelog_cost_models(include_str!("../CHANGELOG.md"))
-        .unwrap_or_else(|error| panic!("CHANGELOG.md: {error}"));
     if !models.released.contains(&replacement.cost_model) {
         output::write_changed(&output, corpus_cost::render(&replacement).as_bytes());
         return;

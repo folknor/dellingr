@@ -46,6 +46,7 @@ fn charge_call(state: &mut State, charge: Charge) -> Result<()> {
 /// the borrowed balance, each run of comparisons as `Fuel::charge_run`.
 fn find_subslice(
     state: &mut State,
+    function: StringPatternFunction,
     haystack: &StringArg,
     from: usize,
     needle: &StringArg,
@@ -59,7 +60,7 @@ fn find_subslice(
                 scan_subslice(fuel, compare, interrupt, &haystack[from..], needle)
             },
         )?
-        .map_err(|err| match_error(state, StringPatternFunction::Find, err))
+        .map_err(|err| match_error(state, function, err))
 }
 
 /// The bill is the naive scan's comparison count: per candidate, its shared
@@ -76,9 +77,9 @@ fn find_subslice(
 /// candidate order, and cut that host work; it was considered and not
 /// taken. With a positive weight every recompared byte is a billed
 /// comparison, so the host work is in proportion to the charge, and both
-/// the skip and the prefix read only what the balance admits. With a zero
-/// weight the search is unpriced by the model's choice and still polls per
-/// candidate, each candidate one pass of at most the needle. A needle table
+/// the skip and the prefix stop at or before the first refused comparison.
+/// With a zero weight the search still polls before each first-byte
+/// scan and each prefix comparison, each at most one pass. A needle table
 /// built per call would tax the common short or early-matching needle to
 /// serve a shape no workload has; build it when one does.
 fn scan_subslice(
@@ -88,6 +89,13 @@ fn scan_subslice(
     haystack: &[u8],
     needle: &[u8],
 ) -> std::result::Result<Option<usize>, MatchError> {
+    let poll = || {
+        if crate::vm::interrupt_requested(interrupt) {
+            Err(MatchError::Interrupted)
+        } else {
+            Ok(())
+        }
+    };
     let charge = |fuel: &mut Fuel, units: usize| {
         let units = units as u64;
         if fuel.charge_run(units, compare) == units {
@@ -108,9 +116,12 @@ fn scan_subslice(
     let first = needle[0];
     let last_start = haystack.len() - needle.len();
     let mut start = 0usize;
-    // safepoint: polls the interrupt flag once per candidate, below.
+    // safepoint: poll before each skip window and each prefix comparison.
     while start <= last_start {
-        // The skip reads only the starts the budget can bill: `admissible`
+        // A gsub replacement can request an interrupt. Observe it before
+        // scanning or billing even a window with no first-byte hit.
+        poll()?;
+        // The skip includes the first start the budget can refuse: `admissible`
         // misses complete (the crossing one included), so a hit at offset
         // `admissible` still polls before its candidate charge is refused,
         // and a miss across the whole window is refused at the same event,
@@ -132,12 +143,8 @@ fn scan_subslice(
             continue;
         };
         charge(fuel, offset)?;
-        // A safepoint per candidate: each prefix comparison is one bounded
-        // pass, but a needle sharing a long prefix with every candidate
-        // repeats it once per subject byte.
-        if crate::vm::interrupt_requested(interrupt) {
-            return Err(MatchError::Interrupted);
-        }
+        // Comparing the prefix can take another full pass.
+        poll()?;
         let cand = start + offset;
         // The comparisons the budget admits, at most the needle's. The full
         // needle price is an upper bound a mismatch cuts short, so once the
@@ -600,8 +607,8 @@ impl<'r> Template<'r> {
         let mut i = 0usize;
         let mut pieces = 0u64;
         // bounded: one pass over the replacement's bytes. The scans that apply
-        // it repeatedly poll once per application (the empty-pattern position
-        // loop, the matcher, `scan_subslice`).
+        // it repeatedly poll at least once per application (the empty-pattern
+        // position loop, the matcher, `scan_subslice`).
         while i < repl.len() {
             pieces += 1;
             if repl[i] != b'%' || repl.get(i + 1) == Some(&b'%') {
@@ -931,8 +938,7 @@ fn gsub_empty_with_string(
     })
 }
 
-/// A plain pattern: `scan_subslice` per match, charged and polled per
-/// candidate exactly as `find_subslice` does.
+/// A plain pattern uses the same scan, charges and polls as `find_subslice`.
 ///
 /// Streaming a one-byte separator's hits from a scan window ahead of the
 /// replacements was considered and not taken: the window could only be
@@ -958,7 +964,7 @@ fn gsub_plain_with_string(
     let mut pieces = GsubPieces::default();
     let mut template = Template::new(repl, 1);
     // safepoint: every iteration searches with `scan_subslice`, which polls
-    // once per candidate, and a match advances past a non-empty needle.
+    // before each window, and a match advances past a non-empty needle.
     while pos < subject.len() {
         if max_replacements.is_some_and(|max| count >= max) {
             break;
@@ -1221,7 +1227,9 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 charge_empty_match(state)?;
                 Some((init + 1, init))
             } else {
-                find_subslice(state, &subject, init, &pattern)?.map(|pos| {
+                let offset =
+                    find_subslice(state, StringPatternFunction::Find, &subject, init, &pattern)?;
+                offset.map(|pos| {
                     let start = init + pos + 1;
                     (start, start + pattern_len - 1)
                 })
@@ -1535,13 +1543,14 @@ fn gsub_plain_pattern(
     let mut pieces = GsubPieces::default();
 
     // safepoint: every iteration searches with `find_subslice`, which polls
-    // once per candidate, and a match advances past a non-empty pattern.
+    // before each window, and a match advances past a non-empty pattern.
     while pos < s_len {
         if max_replacements.is_some_and(|max| count >= max) {
             break;
         }
 
-        let Some(match_start) = find_subslice(state, s, pos, pattern)? else {
+        let Some(match_start) = find_subslice(state, StringPatternFunction::Gsub, s, pos, pattern)?
+        else {
             break;
         };
 
@@ -2011,7 +2020,13 @@ mod tests {
         state.set_top(0)?;
         state.push_bytes(haystack)?;
         state.push_bytes(needle)?;
-        find_subslice(state, &StringArg::Slot(1), 0, &StringArg::Slot(2))
+        find_subslice(
+            state,
+            StringPatternFunction::Find,
+            &StringArg::Slot(1),
+            0,
+            &StringArg::Slot(2),
+        )
     }
 
     #[test]
@@ -2213,31 +2228,24 @@ mod tests {
         }
     }
 
-    /// The clipped skip window reaches one start past the misses the budget
-    /// bills: a first-byte hit there is a candidate whose interrupt poll
-    /// precedes its refused charge, while a hit one start later is refused
-    /// inside the skip, before any poll. Both leave the same balance.
+    /// A hit at the first refused start and a hit just beyond the window
+    /// both stop before the skip if interrupted, even on a spent balance.
+    /// Otherwise the skip bills as many misses as the budget admits.
     #[test]
-    fn clipped_skip_window_keeps_the_poll_before_the_refusal() {
-        let interrupt = AtomicBool::new(true);
-        let cases: [(&[u8], bool); 2] = [(b"xxxabxxxxxxx", true), (b"xxxxabxxxxxx", false)];
-        for (haystack, interrupted) in cases {
-            let mut fuel = Fuel::finite(3);
-            let outcome = scan_subslice(&mut fuel, 1, &interrupt, haystack, b"ab");
-            let expected = if interrupted {
-                MatchError::Interrupted
-            } else {
-                MatchError::BudgetExceeded
-            };
-            assert!(
-                matches!(
-                    (&outcome, &expected),
-                    (Err(MatchError::Interrupted), MatchError::Interrupted)
-                        | (Err(MatchError::BudgetExceeded), MatchError::BudgetExceeded)
-                ),
-                "{haystack:?}: {outcome:?}"
-            );
-            assert_eq!(fuel.used(), 3, "{haystack:?}");
+    fn clipped_skip_window_polls_before_charging_misses() {
+        for haystack in [b"xxxabxxxxxxx", b"xxxxabxxxxxx"] {
+            for (budget, pending, error, used) in [
+                (3, true, MatchError::Interrupted, 0),
+                (3, false, MatchError::BudgetExceeded, 3),
+                (0, true, MatchError::Interrupted, 0),
+                (0, false, MatchError::BudgetExceeded, 0),
+            ] {
+                let interrupt = AtomicBool::new(pending);
+                let mut fuel = Fuel::finite(budget);
+                let outcome = scan_subslice(&mut fuel, 1, &interrupt, haystack, b"ab");
+                assert_eq!(outcome, Err(error), "{haystack:?}");
+                assert_eq!(fuel.used(), used, "{haystack:?}");
+            }
         }
     }
 }

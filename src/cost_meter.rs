@@ -56,6 +56,9 @@ use crate::cost_model::{Charge, CostModel, Costing};
 /// invalid key still costs a write. Numeric elements of `table.concat` and
 /// numeric replacement results and position captures of `string.gsub` pay
 /// their rendering even when the append exceeds the string size cap.
+/// `table.concat` validates indices before rendering a numeric separator.
+/// Raw table shifts and moves pay through a failed store, excluding later
+/// writes. Sort pays before reserving its copy, including on growth failure.
 pub const COST_MODEL_VERSION: u16 = 10;
 
 /// Debug-only fold cap and charged-site observations.
@@ -303,16 +306,9 @@ impl Fuel {
         if self.off || n == 0 || w == 0 {
             return n;
         }
-        if self.limit.is_none() {
-            // Count-only never refuses; a total past the counter saturates.
-            self.charge(n.saturating_mul(w));
-            return n;
-        }
-        if self.fuel == 0 {
-            return 0;
-        }
-        // Events that start with budget left: ceil(fuel / w).
-        let allowed = n.min(self.fuel.div_ceil(w));
+        // Use the same prefix calculation as kernels that must plan
+        // before a fallible operation. Count-only totals can saturate.
+        let allowed = n.min(self.admissible(w));
         self.charge(allowed.saturating_mul(w));
         allowed
     }

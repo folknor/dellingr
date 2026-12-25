@@ -2,6 +2,7 @@
 -- each tick, in the same proportions in both workload files. Under
 -- dellingr-bench `_host_decode` is a Rust function; elsewhere the Lua
 -- fallback computes the same sum.
+-- Host operation: records_batch_v1 (one State::raw_fields call)
 -- Harness host: records
 local decode = _host_decode or function(e)
     local s = e.x + e.y + e.vx + e.vy + e.hp + e.player + #e.kind

@@ -1,11 +1,12 @@
 use std::ops::Range;
 
-/// A token retained by the tree. Emission needs the line on every
+/// A token span retained by the tree. Emission needs the line on every
 /// instruction, while diagnostics resolve the column only on failure.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Origin {
     pub(super) line: u32,
     pub(super) start: u32,
+    pub(super) len: u32,
 }
 
 /// A lexical unit in the source code.
@@ -181,6 +182,7 @@ impl Token {
             line: self.line,
             // MAX_SOURCE_BYTES bounds every token offset below u32::MAX.
             start: self.start as u32,
+            len: self.len,
         }
     }
 

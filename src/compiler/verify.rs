@@ -291,7 +291,9 @@ pub(crate) fn validate_child(
         let valid = match child.upvalue(index) {
             // A value capture reads the same register a local capture
             // opens; it carries no write rule, since nothing relies on its
-            // cell staying unwritten (`UpvalueDesc::Value`).
+            // cell staying unwritten (`UpvalueDesc::Value`). Descriptors may
+            // repeat a source. The compiler never does, but each is well
+            // defined on its own: a repeated value gets a cell of its own.
             UpvalueDesc::Local(slot) | UpvalueDesc::Value(slot) => {
                 usize::from(slot)
                     < usize::from(parent.num_params()) + usize::from(parent.num_locals())

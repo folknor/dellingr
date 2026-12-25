@@ -37,23 +37,6 @@ is worth a conscious decision because the README gives "a free spelling of
 arithmetic" as the reason `string.rep`, `byte` and `char` are absent, and
 this pair is one.
 
-## LAT-002 - A raw table.sort copies the array before its charge is admitted
-
-Scopes: `cost-and-errors`, `tables`.
-
-### Account from `cost-and-errors`
-
-**Host work before the refusal in a raw `table.sort`.** At a spent budget the
-call copies the whole array part and only then charges `TableSort`
-(`State::table_sort`). The length is known before the copy, and the
-metamethod path charges before reading. Charging first would make a refused
-sort cost no host work. Observable only if the copy itself fails with
-`TableGrowthFailed`, which currently wins over the budget error.
-
-### Account from `tables`
-
-A raw sort copies the full logical range before asking the meter to admit TableSort. On a compact snapshot with only key 100000000 live, a spent budget still permits allocation and filling of 100000000 detached values before refusal. A proxy pays before reading. A failed reservation can even win over the budget error. Check whether the charge is admissible before materializing the raw range, explicitly deciding the error precedence. For homogeneous inputs table_sort_default then builds a second full vector of keys. Building the specialized buffer directly from the window would avoid simultaneous full copies. Preserve failure-before-writeback, heap comparison order and the generic path's first error.
-
 ## LAT-006 - Separate the execution contracts in the numeric plan types
 
 Scopes: `fast-paths`; in the performance hunt, `loop-regions`.
@@ -83,6 +66,8 @@ Scope: `frontend`.
 Scope: `math`, `fast-paths`.
 
 The math library's callbacks and its library leaves now share one validate, price and evaluate definition (`Operation::evaluate` in `src/lua_std/math.rs`). Each leaf used to be a direct, force-inlined call; it now goes through a second dispatch, and through a function pointer for the one-argument functions. Two readers flagged this as a possible slowdown and neither measured it. A matched A/B between the commit that introduced the shared definition and its parent, on a registered workload heavy in `math.floor` or `math.sqrt` and with `--meter finite` as well, settles it. If it costs, keep the one definition and make the leaf resolve its operation at compile time.
+
+Three later changes to the table library are unmeasured in the same way, all in the commit after 0b48ebb. A raw `table.move` charges each copy as it makes it. A sort of strings keeps one value buffer and looks up the interned bytes in every comparison, where it used to build a second buffer of keys. The raw positional shifts go through one shared admission function.
 
 ## LAT-018 - Two recipes build the same bytecode runtime
 

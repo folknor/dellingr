@@ -11,9 +11,12 @@
 //! The tree's nesting mirrors the parser's recursion. Everything the parser
 //! iterates is a flat list here (operator chains of one precedence level,
 //! comparison, and/or and concat chains, suffix chains, elseif chains,
-//! statement lists). The expression parser also contributes a fixed set of
-//! uncharged precedence layers, so a recursive walk can be a few levels
-//! deeper than the charged syntax-depth count.
+//! statement lists). Precedence levels are not charged against the syntax
+//! depth: one nested expression can add a tree layer per level its operators
+//! use, so `a or b and c < d .. e + f * (...)` adds six for each parenthesis
+//! pair. A recursive walk, dropping the tree included, can therefore go
+//! deeper than the charged syntax depth by a factor that depends on the
+//! operators in each wrapper, not by a constant.
 
 use super::token::Origin;
 use crate::instr::{ArithOp, Builtin, CompareOp};
@@ -279,7 +282,14 @@ pub(super) enum TableItem {
 
 /// An assignment target.
 #[derive(Debug)]
-pub(super) enum Place {
+pub(super) struct Place {
+    pub(super) kind: PlaceKind,
+    /// The name or closing bracket that identifies this store.
+    pub(super) origin: Origin,
+}
+
+#[derive(Debug)]
+pub(super) enum PlaceKind {
     Local(u8),
     Upval(u8),
     Global(u16),
@@ -321,11 +331,12 @@ pub(super) enum Stmt {
         nested: u8,
         origin: Origin,
     },
-    /// `targets = values`, stored last target first at `origin`.
+    /// `targets = values`, stored last target first.
     Assign {
         targets: Vec<Place>,
         values: Vec<Expr>,
-        origin: Origin,
+        /// End of the value list, for implicit nil padding.
+        values_end: Origin,
     },
     /// A call statement (a suffixed expression ending in a call).
     Call(Expr),
@@ -390,7 +401,7 @@ pub(super) enum Stmt {
     Function {
         target: Place,
         nested: u8,
-        /// The store's stamp.
+        /// The `function` keyword, for closure creation.
         origin: Origin,
     },
     Return {

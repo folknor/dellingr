@@ -27,7 +27,6 @@ pub(super) struct TokenStream<'a> {
     lookahead: Option<Lexed>,
     lookahead2: Option<Lexed>,
     last_origin: Origin,
-    last_pos: usize,
 }
 
 /// A `Lexer` handles the raw conversion of bytes to tokens.
@@ -53,8 +52,11 @@ impl<'a> TokenStream<'a> {
             lexer: Lexer::new(source),
             lookahead: None,
             lookahead2: None,
-            last_origin: Origin { line: 1, start: 0 },
-            last_pos: 0,
+            last_origin: Origin {
+                line: 1,
+                start: 0,
+                len: 0,
+            },
         }
     }
 
@@ -78,7 +80,6 @@ impl<'a> TokenStream<'a> {
             None => self.lexer.next_token(),
         }?;
         self.last_origin = lexed.0.origin();
-        self.last_pos = lexed.0.range().end;
         Ok(lexed)
     }
 
@@ -147,7 +148,7 @@ impl<'a> TokenStream<'a> {
     /// Peeking ahead does not move this parser cursor.
     #[must_use]
     pub(super) fn pos(&self) -> usize {
-        self.last_pos
+        (self.last_origin.start + self.last_origin.len) as usize
     }
 
     /// Returns a range of the source bytes; token ranges are always in bounds.
@@ -213,12 +214,7 @@ impl<'a> Lexer<'a> {
                 b'<' => self.with_equals(LessEqual, Less),
                 b'>' => self.with_equals(GreaterEqual, Greater),
                 // `~` is only ever the first half of `~=`.
-                b'~' => {
-                    if !self.try_next(b'=') {
-                        return Err(self.error(SyntaxError::InvalidCharacter('~')));
-                    }
-                    NotEqual
-                }
+                b'~' if self.try_next(b'=') => NotEqual,
 
                 b'-' => {
                     if self.try_next(b'-') {
@@ -360,29 +356,24 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
-    /// The error for a byte that starts no token. The reported position is
-    /// just past the offending character: a byte that starts a valid UTF-8
-    /// character consumes the whole character first, so the column matches
-    /// a character-at-a-time scan. Only that one candidate character is
-    /// decoded, so malformed bytes after it do not matter.
+    /// Decode only the first character so later malformed bytes cannot
+    /// change the diagnostic. Its first byte owns the error regardless of
+    /// how far scanning advanced.
     fn invalid_character(&mut self, first: u8, start: usize) -> Error {
-        if first.is_ascii() {
-            return self.error(SyntaxError::InvalidCharacter(char::from(first)));
-        }
         let end = self.source.len().min(start + 4);
         let decoded = self.source[start..end]
             .utf8_chunks()
             .next()
             .and_then(|chunk| chunk.valid().chars().next());
-        match decoded {
+        let kind = match decoded {
             Some(c) => {
-                // Continuation bytes are never newlines, so this cannot record
-                // a line break.
+                // UTF-8 continuation bytes cannot contain a newline.
                 self.pos = start + c.len_utf8();
-                self.error(SyntaxError::InvalidCharacter(c))
+                SyntaxError::InvalidCharacter(c)
             }
-            None => self.error(SyntaxError::InvalidByte(first)),
-        }
+            None => SyntaxError::InvalidByte(first),
+        };
+        self.error_at(kind, start)
     }
 
     /// Consumes any whitespace bytes.
@@ -1341,11 +1332,41 @@ mod tests {
     }
 
     #[test]
+    fn invalid_input_points_at_the_first_byte() {
+        use crate::error::ErrorKind;
+
+        let cases: [(&[u8], char); 4] = [
+            (b"@", '@'),
+            (b"~", '~'),
+            (b"\xc3\xa9\xff", '\u{e9}'),
+            (b"\xf0\x9f\x98\x80", '\u{1f600}'),
+        ];
+        for (input, expected) in cases {
+            let error = Lexer::new(input)
+                .next_token()
+                .expect_err("invalid input must fail");
+            assert!(matches!(
+                error.kind(),
+                ErrorKind::SyntaxError(SyntaxError::InvalidCharacter(c)) if *c == expected
+            ));
+            assert_eq!((error.line_num(), error.column()), (1, 1));
+        }
+        let error = Lexer::new(b"\n  \xf0\x9f")
+            .next_token()
+            .expect_err("truncated UTF-8 cannot start a token");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::SyntaxError(SyntaxError::InvalidByte(0xf0))
+        ));
+        assert_eq!((error.line_num(), error.column()), (2, 3));
+    }
+
+    #[test]
     fn lexer_error_positions_stay_pinned_across_newlines() {
         let err = Lexer::new("\r\n@".as_bytes())
             .next_token()
             .expect_err("invalid character must fail");
-        assert_eq!((err.line_num(), err.column()), (2, 2));
+        assert_eq!((err.line_num(), err.column()), (2, 1));
 
         // An unclosed short string reports the newline's first byte, the end
         // of the line it broke off on, for every newline flavour; the

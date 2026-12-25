@@ -1,5 +1,4 @@
-//! `table.sort` and `table.move` charges: what they cost, and that an
-//! exhausted budget stops them before (or partway through) mutation.
+//! Table library charges and error precedence at the budget boundary.
 
 use dellingr::error::ErrorKind;
 use dellingr::{ArgCount, RetCount, State};
@@ -114,4 +113,68 @@ fn host_table_sort(state: &mut State) -> dellingr::Result<()> {
     state.remove(-2)?;
     state.push_value(1)?;
     state.call(ArgCount::Fixed(1), RetCount::Fixed(0))
+}
+
+#[test]
+fn move_scratch_failure_precedes_the_first_write() {
+    use dellingr::limits::MAX_STACK_SIZE;
+    use dellingr::{Charge, CostModel, Costing};
+
+    for table in ["{42}", "setmetatable({42}, {__index = {}})"] {
+        for budget in [None, Some(0), Some(8)] {
+            let model = CostModel::zero().with(Charge::TableWrite, 3);
+            let mut state = State::builder().costing(Costing::Metered(model)).build();
+            support::run(&mut state, format!("t = {table}; move = table.move"));
+            state.set_top((MAX_STACK_SIZE - 5) as isize).unwrap();
+            state.get_global("move").unwrap();
+            state.get_global("t").unwrap();
+            for key in [1.0, 100.0, 101.0] {
+                state.push_number(key).unwrap();
+            }
+            if let Some(limit) = budget {
+                state.set_cost_budget(limit).unwrap();
+            }
+            let before = (state.cost_used(), state.cost_remaining());
+            let error = state
+                .call(ArgCount::Fixed(4), RetCount::Fixed(0))
+                .unwrap_err();
+            assert!(
+                matches!(error.kind(), ErrorKind::StackOverflow { .. }),
+                "{error}"
+            );
+            assert_eq!((state.cost_used(), state.cost_remaining()), before);
+            state.set_top(0).unwrap();
+            state.get_global("t").unwrap();
+            state.push_number(101.0).unwrap();
+            state.get_table_raw(1).unwrap();
+            assert_eq!(state.typ(-1), dellingr::LuaType::Nil);
+        }
+    }
+}
+
+#[test]
+fn concat_validates_both_indices_before_rendering_the_separator() {
+    use dellingr::{Charge, CostModel, Costing};
+
+    for (args, index) in [("42, false", 3), ("42, 1, 1.5", 4), ("false, false", 2)] {
+        for budget in [0, 11] {
+            let model = CostModel::zero().with(Charge::NumberToText, 5);
+            let mut state = State::builder().costing(Costing::Metered(model)).build();
+            support::load(&mut state, format!("return table.concat({{}}, {args})"));
+            state.set_cost_budget(budget).unwrap();
+            let error = state
+                .call(ArgCount::Fixed(0), RetCount::Fixed(1))
+                .unwrap_err();
+            assert!(
+                matches!(error.kind(), ErrorKind::ArgError(arg) if arg.arg_number() == index),
+                "{error}"
+            );
+            assert_eq!((state.cost_used(), state.cost_remaining()), (0, budget));
+        }
+    }
+    let mut state = State::new();
+    support::run(&mut state, "t = {}");
+    state.set_cost_budget(1).unwrap();
+    support::eval(&mut state, "return table.concat(t, 42, 2, 1)", 1);
+    assert_eq!((state.cost_used(), state.cost_remaining()), (1, 0));
 }

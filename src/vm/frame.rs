@@ -1339,6 +1339,92 @@ mod tests {
             .expect("the error boundary leaves the state callable");
     }
 
+    fn admit_parent_and_child(parent: Bytecode) -> Arc<Bytecode> {
+        use crate::compiler::verify;
+
+        let [child] = parent.nested.as_slice() else {
+            panic!("the fixture must have exactly one child");
+        };
+        assert!(child.nested.is_empty());
+        verify::validate_bytecode(&parent).expect("the parent bytecode is valid");
+        verify::validate_bytecode(child.as_ref()).expect("the child bytecode is valid");
+        verify::validate_child(&parent, child.as_ref()).expect("the child captures valid slots");
+        Arc::new(parent)
+    }
+
+    #[test]
+    fn repeated_value_captures_of_the_destination_are_independent() {
+        use crate::compiler::UpvalueDesc::Value;
+
+        for (upvalues, last, replacement) in [
+            (vec![Value(0), Value(0)], 1, Instr::load_bool(2, false)),
+            // The intervening capture must retain register 1's false.
+            (
+                vec![Value(0), Value(1), Value(0)],
+                2,
+                Instr::get_upval(2, 1),
+            ),
+        ] {
+            // Return both old values, then observe the write on the next call.
+            let child = Bytecode {
+                code: vec![
+                    Instr::get_upval(0, 0),
+                    Instr::get_upval(1, last),
+                    replacement,
+                    Instr::set_upval(2, 0),
+                    Instr::ret(0, RetCount::Fixed(2)),
+                ],
+                line_info: vec![1; 5],
+                max_stack: 3,
+                upvalues,
+                ..Bytecode::default()
+            };
+            let parent = admit_parent_and_child(Bytecode {
+                code: vec![
+                    Instr::load_bool(0, true),
+                    Instr::load_bool(1, false),
+                    Instr::closure(0, 0),
+                    Instr::ret(0, RetCount::Fixed(1)),
+                ],
+                line_info: vec![1; 4],
+                num_locals: 2,
+                max_stack: 2,
+                nested: vec![Arc::new(child)],
+                ..Bytecode::default()
+            });
+            let mut state = State::raw();
+            state.push_chunk(&parent).expect("the parent fits");
+            #[cfg(feature = "snapshot")]
+            {
+                // Restore before CLOSURE so admission sees the repeated
+                // descriptors and execution must initialize both cells.
+                state
+                    .set_global("make")
+                    .expect("the parent is on the stack");
+                let save = state.save_state().expect("the state is quiescent");
+                state = State::load_state(&save.bytes, Box::new(crate::DefaultCallbacks), |_| {
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .expect("duplicate value sources are valid in a save");
+                state.get_global("make").expect("the parent was saved");
+            }
+            state
+                .call(ArgCount::Fixed(0), RetCount::Fixed(1))
+                .expect("the parent returns its child");
+            let closure = state.stack[0];
+            assert!(closure.is_lua_closure());
+            for first in [closure, Val::boolean(false)] {
+                state.gc_collect();
+                state.push_value(1).expect("the child remains on the stack");
+                state
+                    .call(ArgCount::Fixed(0), RetCount::Fixed(2))
+                    .expect("the child reads both cells");
+                assert_eq!(state.stack, [closure, first, closure]);
+                state.pop(2).expect("the child returned two values");
+            }
+        }
+    }
+
     /// Admission does not prove that a call, tail call or open vararg window
     /// starts above every captured local (see `validate_bytecode`), so
     /// `check_window` refuses it at run time. Each case captures register
@@ -1385,21 +1471,20 @@ mod tests {
         ];
         code.extend_from_slice(window);
         code.push(Instr::ret(0, RetCount::Fixed(0)));
-        let bytecode = Bytecode {
+        let bytecode = admit_parent_and_child(Bytecode {
             line_info: vec![1; code.len()],
             code,
             number_literals: vec![7.0],
             string_literals: vec![b"f".to_vec()],
+            num_locals: 2,
             max_stack: 4,
             is_vararg: true,
             nested: vec![Arc::new(child)],
             ..Bytecode::default()
-        };
-        crate::compiler::verify::validate_bytecode(&bytecode)
-            .expect("admission does not prove windows start above captured locals");
+        });
         let mut state = State::new();
         state
-            .push_chunk(&Arc::new(bytecode))
+            .push_chunk(&bytecode)
             .expect("the admitted chunk fits in the state");
         let error = state
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
@@ -1438,7 +1523,7 @@ mod tests {
     }
 
     fn check_refused_ipairs_step(vars: u8, source: &str, region: bool) {
-        use crate::compiler::{UpvalueDesc, verify};
+        use crate::compiler::UpvalueDesc;
         use crate::{CostModel, Costing, LuaType, Program};
 
         let child = Bytecode {
@@ -1467,7 +1552,7 @@ mod tests {
             Instr::tfor_loop(0, -3),
             Instr::ret(0, RetCount::Fixed(0)),
         ];
-        let parent = Arc::new(Bytecode {
+        let parent = admit_parent_and_child(Bytecode {
             line_info: vec![1; code.len()],
             code,
             num_params: 3,
@@ -1477,10 +1562,6 @@ mod tests {
             nested: vec![Arc::new(child)],
             ..Bytecode::default()
         });
-        let child = parent.nested[0].as_ref();
-        verify::validate_bytecode(parent.as_ref()).expect("the iterator loop is valid");
-        verify::validate_bytecode(child).expect("the capture reader is valid");
-        verify::validate_child(parent.as_ref(), child).expect("both captures name locals");
 
         let model = CostModel::zero().with(Charge::Add, 2);
         let mut state = State::builder().costing(Costing::Metered(model)).build();

@@ -35,9 +35,9 @@ fn main() {
         .map(PathBuf::from)
         .expect("the current directory should be inside the dellingr repository");
     let fixture = root.join(save_golden_program::GOLDEN_FIXTURE);
-    output::write_changed(&fixture, &bytes);
+    output::write_changed(&output::Destination::new(fixture.clone()), &bytes);
     output::write_changed(
-        &fixture.with_extension("txt"),
+        &output::Destination::new(fixture.with_extension("txt")),
         save_golden_program::golden_text(&bytes).as_bytes(),
     );
 }

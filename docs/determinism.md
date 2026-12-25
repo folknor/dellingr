@@ -206,8 +206,14 @@ build, even when the optimizer or linker merges identical functions. See
 
 Identities are never reused, short of a load whose setup differs from the
 saving State's initialization. Strings are interned and also get a `%p`
-identity, so a string that is dropped and later rebuilt with the same bytes
-keeps its id only if no collection ran in between. The metamethod event names
+identity. Rebuilding the same bytes in a continuous State finds the old id
+until a collection frees the string. A snapshot omits weak entries for
+otherwise unreachable strings. Rebuilding one after load can therefore
+advance the id counter where uninterrupted execution would reuse the live
+entry, even with automatic collection disabled. Keep the bytes reachable
+from saved values for replay (see [Byte stability](save-state.md#byte-stability)).
+The final load collection gives discarded setup code no extra cycle to
+keep its literals alive. The metamethod event names
 (`__index`, `__newindex`, `__call`, `__len`, `__tostring`, `__metatable`) are
 never collected, so their ids are stable for the State's lifetime and across a
 snapshot round trip.
@@ -217,9 +223,8 @@ snapshot round trip.
 Lookup sites cache what they found, but the caches are an acceleration
 only: whether an instruction succeeds, what it returns and costs, how much
 value stack it needs and how much metamethod depth it uses never depend on
-which values the site saw before. Snapshots do not save caches, so a State
-resumed from a snapshot starts them cold and continues exactly as the State
-that saved it would have.
+which values the site saw before. Snapshots do not save inline caches.
+Starting them cold after load does not change lookup results or costs.
 
 ## Garbage collection timing
 

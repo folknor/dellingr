@@ -1,6 +1,6 @@
 use super::super::ast::{
     ArithChain, ArithLink, CallSuffix, CompareChain, CompareLink, Expr, ExprKind, MethodSuffix,
-    Place, Suffix, Suffixed,
+    Place, PlaceKind, Suffix, Suffixed,
 };
 use super::GlobalRef;
 use super::Literal;
@@ -63,33 +63,45 @@ impl Prefix {
     pub(super) fn into_place(mut self) -> Option<(Place, Option<GlobalRef>)> {
         match self.suffixes.pop() {
             None => match self.base {
-                PrefixBase::Var(variable, _, global) => Some((
-                    match variable {
-                        Variable::Local { reg, .. } => Place::Local(reg),
-                        Variable::Upval(index) => Place::Upval(index),
-                        Variable::Global(name) => Place::Global(name),
-                        Variable::Builtin(builtin) => Place::Builtin(builtin),
-                    },
-                    global,
-                )),
+                PrefixBase::Var(variable, origin, global) => {
+                    Some((variable.into_place(origin), global))
+                }
                 PrefixBase::Paren(_) => None,
             },
-            Some(Suffix::Field { name, .. }) => Some((
-                Place::Field {
-                    object: self.into_expr(),
-                    name,
+            Some(Suffix::Field { name, origin }) => Some((
+                Place {
+                    kind: PlaceKind::Field {
+                        object: self.into_expr(),
+                        name,
+                    },
+                    origin,
                 },
                 None,
             )),
-            Some(Suffix::Index { key, .. }) => Some((
-                Place::Index {
-                    object: self.into_expr(),
-                    key,
+            Some(Suffix::Index { key, origin }) => Some((
+                Place {
+                    kind: PlaceKind::Index {
+                        object: self.into_expr(),
+                        key,
+                    },
+                    origin,
                 },
                 None,
             )),
             Some(Suffix::Call(_) | Suffix::Method(_)) => None,
         }
+    }
+}
+
+impl Variable {
+    pub(super) fn into_place(self, origin: Origin) -> Place {
+        let kind = match self {
+            Self::Local { reg, .. } => PlaceKind::Local(reg),
+            Self::Upval(index) => PlaceKind::Upval(index),
+            Self::Global(name) => PlaceKind::Global(name),
+            Self::Builtin(builtin) => PlaceKind::Builtin(builtin),
+        };
+        Place { kind, origin }
     }
 }
 

@@ -94,6 +94,16 @@ pub(crate) struct Occupancy {
 }
 
 impl Occupancy {
+    /// Cover the arena's future slot count, including its sentinel. Leave
+    /// lengths alone so sweeps still see only words reached by insertions.
+    fn reserve_slots(&mut self, slots: usize) {
+        let words = slots.div_ceil(64);
+        let summaries = words.div_ceil(64);
+        self.occupied.reserve(words - self.occupied.len());
+        self.reachable.reserve(words - self.reachable.len());
+        self.summary.reserve(summaries - self.summary.len());
+    }
+
     /// Record `idx` as occupied and unmarked, growing the bitmaps if needed.
     #[inline]
     pub(crate) fn occupy(&mut self, idx: usize) {
@@ -303,8 +313,11 @@ impl<K: ArenaKey, V> Arena<K, V> {
     /// Room for `additional` more values without reallocating, counting
     /// vacant slots as room (as `SlotMap::reserve` does).
     pub(crate) fn reserve(&mut self, additional: usize) {
-        let needed = (self.len + additional).saturating_sub(self.slots.len() - 1);
-        self.slots.reserve(needed);
+        let needed = additional.saturating_sub(self.free.len());
+        if needed > 0 {
+            self.slots.reserve(needed);
+            self.bits.reserve_slots(self.slots.len() + needed);
+        }
     }
 
     #[inline]
@@ -473,6 +486,30 @@ mod tests {
 
     fn ffi(key: SlotKey) -> u64 {
         (u64::from(key.version.get()) << 32) | u64::from(key.idx)
+    }
+
+    #[test]
+    fn reserve_covers_payload_and_all_bitmap_levels() {
+        let mut arena = Arena::<TestKey, ()>::new();
+        let capacities = |arena: &Arena<TestKey, ()>| {
+            (
+                arena.slots.capacity(),
+                arena.bits.occupied.capacity(),
+                arena.bits.reachable.capacity(),
+                arena.bits.summary.capacity(),
+            )
+        };
+        // The last insertion lands on a new word or summary word because
+        // slot zero is the sentinel. Each later batch reuses vacancies first.
+        for count in [64, 4096, 16384] {
+            arena.reserve(count);
+            let reserved = capacities(&arena);
+            for _ in 0..count {
+                arena.insert(());
+            }
+            assert_eq!(capacities(&arena), reserved);
+            arena.sweep(|_, _| {});
+        }
     }
 
     /// A slotmap key projected onto the arena's 16-bit version.

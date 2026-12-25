@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Apply a virtual-memory limit before running a command.
-# The limit is TEST_LIMIT_KB in lib.sh. This is a transparent exec wrapper, so
-# it does not change the caller's working directory.
-. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-if ! ulimit -v "$TEST_LIMIT_KB" 2>/dev/null; then
-    echo "cannot set virtual-memory limit to: $TEST_LIMIT_KB KiB" >&2
+# Apply the smaller of TEST_LIMIT_KB and the inherited hard address-space
+# cap before exec, leaving the caller's working directory unchanged.
+. "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh" || exit 2
+if [ "$#" -eq 0 ]; then
+    echo "usage: test_limited.sh COMMAND [ARG...]" >&2
     exit 2
 fi
-exec "$@"
+hard="$(ulimit -Hv)" || exit 2
+limit="$TEST_LIMIT_KB"
+if [ "$hard" != unlimited ] && [ "$hard" -lt "$limit" ]; then
+    limit="$hard"
+fi
+if ! ulimit -v "$limit"; then
+    echo "cannot set virtual-memory limit to: $limit KiB" >&2
+    exit 2
+fi
+exec -- "$@"

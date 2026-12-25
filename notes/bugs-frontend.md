@@ -38,18 +38,6 @@ The first becomes inequality, the second a fractional literal, the third the roo
 
 This is a gap in the broad public description. The documented specific cases for exponents, short strings and comments do have dedicated handling. Decide whether the API promises a lexical continuation check or a narrower list of recognized cases. For the former, distinguish EOF after a partial operator and use expression context for dot prefixes. Test actual concatenation of the two inputs and permanent errors with an intervening space. For the latter, document the false negatives explicitly. The existing exceptions for earlier invalid syntax still apply.
 
-## FRONT-004 - JumpTooFar describes a wider limit than the compiler enforces
-
-Scope: `frontend`.
-
-**Jump distance.** `Generator::checked_jump_offset` deliberately rejects -8388608 under the symmetric compiler limit. `SyntaxError::JumpTooFar` says the offset exceeds the signed 24-bit range, which includes -8388608. The existing `jump_offset_limit_is_symmetric` test covers this exact refusal. A source construction is `while true do a = -x+x+...+x end` with 4,194,303 occurrences of global x. The true condition emits nothing. There are n loads, one negation, n-1 adds and one store, or 8,388,607 instructions before the jump to zero. The displacement from the next instruction is -8,388,608. The source uses roughly 8 MiB. Use the small unit test to check wording. Name the compiler's absolute offset limit and retain the published accepted set.
-
-## FRONT-005 - TooManyFixedResults blames operand capacity for a policy limit
-
-Scope: `frontend`.
-
-**Fixed results.** The public comment for `SyntaxError::TooManyFixedResults` blames result operand capacity. With 255 targets and a sole call RHS, `check_multi_assign` refuses 255 under the 254 policy. The operand can represent 255 and open is 65535. `docs/limits.md` correctly describes this as an accepted-program policy. Likewise the public comments about how many children or upvalues bytecode can index conflate the count caps with available index values. Describe the compiler limits directly.
-
 ## FRONT-006 - MAX_EXPRESSIONS and MAX_FRAME_SLOTS are described too broadly
 
 Scopes: `frontend`, `bytecode`.
@@ -61,12 +49,6 @@ Scopes: `frontend`, `bytecode`.
 ### Account from `bytecode`
 
 MAX_EXPRESSIONS is described as the maximum expressions in one source construct. It bounds comma-separated expression lists and flattened concat operands. A single logical chain of 256 comparisons, a 256-term sum and a 256-entry constructor all compile under the relevant parser loops. Name the limited lists explicitly. Likewise MAX_FRAME_SLOTS bounds parameters plus simultaneous locals. The actual register frame can exceed 255, as a table plus 255 positional registers already demonstrates. The verifier deliberately checks max_stack separately.
-
-## FRONT-008 - Some error locations point past or away from the failing token
-
-Scope: `frontend`.
-
-**Location representation.** Invalid characters are intentionally reported just past their bytes. A lone @ at column 1 is reported at 2, and a multibyte character can point several bytes later. Tests pin this convention. It is surprising next to the start columns for numerals and reserved names. Another case is a multiline assignment to nil whose RHS ends on a different line. `Prefix::into_place` discards the final field or index stamp, and all stores get the final RHS token's line. An error can therefore point at the closing `end` of an anonymous function instead of the failing receiver. Carry byte spans for places, syntax errors and control flow through lowering. Distinguish the chosen operation location from the parser cursor. These are diagnostic conventions, with no claim that an alternative Lua implementation defines the right line.
 
 ## FRONT-009 - Program::compile documents constant folding that does not exist
 

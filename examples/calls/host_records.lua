@@ -1,8 +1,9 @@
 -- Probe: a host callback decoding eight scalar fields of persistent entity
 -- records (map-stored: more fields than the inline capacity) each tick.
 -- Under dellingr-bench `_host_decode` is a Rust function reading the fields
--- with `State::raw_field`; elsewhere (the corpus, reference Lua) the Lua
+-- with `State::raw_fields`; elsewhere (the corpus, reference Lua) the Lua
 -- fallback below computes the same sum, so the result is the same.
+-- Host operation: records_batch_v1 (one State::raw_fields call)
 -- Harness host: records
 local decode = _host_decode or function(e)
     local s = e.x + e.y + e.vx + e.vy + e.hp + e.player + #e.kind

@@ -17,7 +17,8 @@ stored history).
   and record_tables among them; check each partner's first line).
 - `examples/strings/patterns.lua`: the comment above
   `string.gsub(log, "%d+", "<NUM>")` calls it a function replacement; it is
-  a string replacement. Its header also calls `replace` "pattern escaping
+  a string replacement. The kv-flip comment speaks of backreferences; its
+  replacement string uses capture references. Its header also calls `replace` "pattern escaping
   + plain gsub", but the escaped needle carries `%`, so every call runs the
   matcher, never the plain substring scan.
 - `examples/fields/polymorphic.lua` (which `bench/polymorphic.lua` defers

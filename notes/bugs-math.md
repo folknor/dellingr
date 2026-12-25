@@ -52,9 +52,3 @@ Scope: `math`.
 Scope: `math`.
 
 **Coverage wording.** The broad statement in `docs/determinism.md` about every sweep and golden running optimized and unoptimized overstates the configured gate. `brokkr.toml` enables the long math sweeps for linting and selects only `golden_matches_oracle` in the release oracle test shape. The forced and production golden tests do have dev and release coverage. The detailed distinction in `reference/deterministic-math.md` is useful. The symbol check also only sees names retained in the CLI, as that reference already explains.
-
-## MATH-011 - No direct exact-arithmetic tests cover the limb operations that decide rounding
-
-Scope: `math`.
-
-The largest testing opportunity is to complement the end-to-end oracle with direct exact-arithmetic checks of the small number of limb operations that decide rounding and certification. Generate inputs around carries, borrows, exact cancellation, limb-width shifts, and every normal/subnormal transition. Distinguish tests over the helper's declared domain from instrumented evidence that a real kernel reaches a combination. The current final-bit checks and uncertified-rounding flags cannot establish the validity of the arithmetic used to decide whether to raise the flag. Preserve the independent oracle and both FMA paths when revising those internals.

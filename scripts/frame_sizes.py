@@ -7,7 +7,7 @@ Usage: scripts/frame_sizes.py [--calls | --body] <binary> <substring>...
 Frame size is read from straight-line prologue `sub $N, %rsp` instructions
 (x86-64 only), plus pushes, up to the first control transfer. This includes
 unrolled stack probes, but cannot measure looped probes or dynamic frames.
-A function with no `sub rsp` prints its push count only. Symbols are
+A function with no `sub rsp` reports only the bytes pushed. Symbols are
 demangled by objdump; the match is a plain substring test against the
 demangled name, so `call_unguarded` matches every monomorphization and
 closure containing it. Functions that were inlined into their callers do not
@@ -23,6 +23,37 @@ builds' bodies can be diffed to find where spills or live ranges changed.
 import re
 import subprocess
 import sys
+
+
+PREFIX = re.compile(
+    r"(?:(?:rep(?:e|z|ne|nz)?|bnd|notrack|lock|data16|addr32|[cdefgs]s|rex(?:\.[WRXB]+)?)\s+)*"
+)
+TRANSFER = re.compile(r"(?:l?call|l?ret|iret|l?j|loop|syscall|sysenter|sysexit|sysret|int|ud2|hlt|xbegin)")
+WORD_REGISTER = re.compile(r"%(?:[abcd]x|[sb]p|[sd]i|r(?:[89]|1[0-5])w)$")
+
+
+def instruction(body):
+    """Separate objdump prefixes from the mnemonic and operands."""
+    prefix = PREFIX.match(body).group()
+    parts = body[len(prefix):].split(None, 1)
+    return prefix, parts[0] if parts else "", parts[1] if len(parts) > 1 else ""
+
+
+def push_size(prefix, mnemonic, operands):
+    if mnemonic not in {"push", "pushq", "pushw", "pushf", "pushfq", "pushfw"}:
+        return 0
+    if mnemonic.endswith("w") or "data16" in prefix or WORD_REGISTER.fullmatch(operands):
+        return 2
+    return 8
+
+
+def blank_addresses(body):
+    # Only target operands and objdump comments contain bare addresses.
+    # Hex-only symbol names and mnemonics such as fadd must survive.
+    _, mnemonic, operands = instruction(body)
+    if TRANSFER.match(mnemonic) and re.match(r"[0-9a-f]+\b", operands):
+        body = body[:-len(operands)] + re.sub(r"^[0-9a-f]+", "ADDR", operands)
+    return re.sub(r"(#\s*)[0-9a-f]+\b", r"\1ADDR", body)
 
 
 def main() -> int:
@@ -63,10 +94,10 @@ def main() -> int:
         text=True,
     ).stdout
     header = re.compile(r"^[0-9a-f]+ <(.*)>:$")
-    call = re.compile(r"call\s+[0-9a-f]+ <(.*)>$")
+    call = re.compile(r"[0-9a-f]+ <(.*)>$")
     name = None
     matched = False
-    pushes = 0
+    pushes = push_bytes = 0
     allocation = 0
     prologue = True
     targets: list[str] = []
@@ -74,7 +105,7 @@ def main() -> int:
 
     def flush() -> None:
         if matched and not body_dump:
-            print(f"{allocation + 8 * pushes}\tsub={allocation}\tpushes={pushes}\t{name}")
+            print(f"{allocation + push_bytes}\tsub={allocation}\tpushes={pushes}\t{name}")
         if calls and matched:
             for target in targets:
                 print(f"\t{target}")
@@ -87,7 +118,7 @@ def main() -> int:
             matched = any(n in name for n in needles)
             if matched:
                 matched_symbols += 1
-            pushes = 0
+            pushes = push_bytes = 0
             allocation = 0
             prologue = True
             targets = []
@@ -98,22 +129,24 @@ def main() -> int:
             continue
         body = line.split("\t", 1)[1].strip() if "\t" in line else ""
         if body_dump:
-            # Addresses stripped so two builds diff on instructions alone.
-            print(re.sub(r"\b(?=[0-9a-f]*[0-9])[0-9a-f]{4,}\b", "ADDR", body))
+            print(blank_addresses(body))
             continue
-        c = call.search(body)
-        if c and c.group(1) not in targets:
-            targets.append(c.group(1))
+        prefix, mnemonic, operands = instruction(body)
+        if calls and mnemonic in {"call", "callq"}:
+            target = call.fullmatch(operands)
+            if target and target.group(1) not in targets:
+                targets.append(target.group(1))
         if not prologue:
             continue
-        if body.startswith("push"):
-            pushes += 1
-            continue
-        sub = re.match(r"sub\s+\$0x([0-9a-f]+),%rsp", body)
-        if sub:
-            allocation += int(sub.group(1), 16)
-        elif body.startswith(("call", "ret", "j")):
+        if TRANSFER.match(mnemonic):
             prologue = False
+        elif size := push_size(prefix, mnemonic, operands):
+            pushes += 1
+            push_bytes += size
+        elif mnemonic in {"sub", "subq"}:
+            sub = re.fullmatch(r"\$(0x[0-9a-f]+|\d+),\s*%rsp", operands)
+            if sub:
+                allocation += int(sub.group(1), 0)
     flush()
     if matched_symbols == 0:
         print(f"{binary}: no symbols matched: {', '.join(needles)}", file=sys.stderr)

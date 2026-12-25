@@ -12,8 +12,6 @@ readonly DEFAULT_DIFF_TIMEOUT=5s
 # runner reads this exact line (tests/integration/support/process.rs), so keep
 # it a bare `readonly TEST_LIMIT_KB=<integer>` assignment.
 readonly TEST_LIMIT_KB=2097152
-REFERENCE_LUAS=("lua5.2" "lua5.4")
-REFERENCE_LUA_LABELS=("Lua 5.2" "Lua 5.4")
 
 brokkr_artifact() {
     if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
@@ -71,16 +69,4 @@ dellingr_bin_built() {
         return 2
     fi
     brokkr_artifact "$1" dellingr bin
-}
-
-# Regular files only, in C-locale byte order. For the directories
-# diff_test.sh is given; the corpus itself is listed in
-# tests/common/examples.rs.
-sorted_lua_files() {
-    if [ "$#" -ne 1 ]; then
-        echo "usage: sorted_lua_files <directory>" >&2
-        return 2
-    fi
-
-    find "$1" -type f -name '*.lua' -print | LC_ALL=C sort
 }

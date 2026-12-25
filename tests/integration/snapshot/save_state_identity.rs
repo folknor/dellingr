@@ -36,6 +36,155 @@ fn nan_sign_does_not_reach_snapshot_bytes() {
 }
 
 #[test]
+fn replaying_setup_does_not_revive_a_collected_literal_id() {
+    let setup = |state: &mut State| {
+        state.gc_disable_auto();
+        support::run(
+            state,
+            "first = string.format('%p', 'setup-only-unique-482')",
+        );
+        Ok::<(), std::convert::Infallible>(())
+    };
+    for after_collection in [
+        "",
+        "held = 'setup-only-unique-482'",
+        "function held() return 'setup-only-unique-482' end held()",
+    ] {
+        let mut original = State::new();
+        setup(&mut original).unwrap();
+        // The first ordinary collection discards the runtime, the second
+        // retires its literal. Even if the same bytes are interned again,
+        // neither a saved value nor a saved literal has the retired id.
+        original.gc_collect();
+        original.gc_collect();
+        if !after_collection.is_empty() {
+            support::run(&mut original, after_collection);
+        }
+        let save = original.save_state().unwrap();
+        let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), setup).unwrap();
+        assert_eq!(loaded.save_state().unwrap().bytes, save.bytes);
+        for state in [&mut original, &mut loaded] {
+            support::run(
+                state,
+                "again = string.format('%p', 'setup-only-unique-482')",
+            );
+            assert_ne!(
+                support::global_string(state, "again"),
+                support::global_string(state, "first"),
+                "{after_collection}"
+            );
+        }
+        assert_eq!(
+            loaded.save_state().unwrap().bytes,
+            original.save_state().unwrap().bytes
+        );
+    }
+}
+
+#[test]
+fn discarding_a_setup_string_id_preserves_conflict_order() {
+    let mut original = State::new();
+    support::run(
+        &mut original,
+        "s = 'saved-unrendered'; t = {{}, {}, {}}; for i = 1, 3 do tostring(t[i]) end",
+    );
+    let save = original.save_state().unwrap();
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        // Removing the first id by swapping in the last reverses the two
+        // remaining conflicts in storage, but setup rendered a before b.
+        support::run(
+            state,
+            "string.format('%p', 'saved-unrendered'); a = {}; b = {}; tostring(a); tostring(b)",
+        );
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    support::run(
+        &mut loaded,
+        "a_id = tostring(a); b_id = tostring(b); s_id = string.format('%p', s)",
+    );
+    assert_eq!(support::global_string(&mut loaded, "a_id"), "table: 0x4");
+    assert_eq!(support::global_string(&mut loaded, "b_id"), "table: 0x5");
+    assert_eq!(support::global_string(&mut loaded, "s_id"), "0x6");
+}
+
+#[test]
+fn setup_anchor_keeps_the_id_of_a_nested_literal() {
+    // The returned closure keeps its instantiated child runtime alive.
+    // Neither closure is in the saved graph. Only the printed id is global.
+    let initialize = |state: &mut State| {
+        state.gc_disable_auto();
+        support::eval(
+            state,
+            r#"
+                local function parent()
+                    local function child()
+                        return string.format("%p", "anchor-child-482")
+                    end
+                    return child()
+                end
+                first = parent()
+                return parent
+            "#,
+            1,
+        );
+        state.anchor().unwrap()
+    };
+    let mut original = State::new();
+    let _original_anchor = initialize(&mut original);
+    original.gc_collect();
+    original.gc_collect();
+    let save = original.save_state().unwrap();
+    let mut loaded_anchor = None;
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        loaded_anchor = Some(initialize(state));
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    let _loaded_anchor = loaded_anchor.expect("load ran setup");
+    for state in [&mut original, &mut loaded] {
+        support::run(state, "again = string.format('%p', 'anchor-child-482')");
+        assert_eq!(
+            support::global_string(state, "again"),
+            support::global_string(state, "first")
+        );
+    }
+}
+
+#[test]
+fn weak_string_id_is_outside_the_saved_graph() {
+    // The lowercase bytes occur in no literal. Only the rendered text
+    // survives in globals. No ordinary collection runs on either side.
+    let mut original = State::new();
+    original.gc_disable_auto();
+    support::run(
+        &mut original,
+        "first = string.format('%p', string.lower('UNIQUE-WEAK-592'))",
+    );
+    let save = original.save_state().unwrap();
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        state.gc_disable_auto();
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    assert_eq!(loaded.save_state().unwrap().bytes, save.bytes);
+    let render = |state: &mut State| {
+        support::run(
+            state,
+            "again = string.format('%p', string.lower('UNIQUE-WEAK-592'))",
+        );
+        support::global_string(state, "again")
+    };
+    let first = support::global_string(&mut original, "first");
+    assert_eq!(render(&mut original), first);
+    assert_ne!(render(&mut loaded), first);
+    assert_ne!(
+        loaded.save_state().unwrap().bytes,
+        original.save_state().unwrap().bytes
+    );
+}
+
+#[test]
 fn rust_function_held_only_by_host_keeps_its_identity() {
     let mut state = State::new();
     state

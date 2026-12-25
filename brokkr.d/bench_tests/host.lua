@@ -103,3 +103,26 @@ test("compile requires the driver-specific source size", function()
         error(r.reason or r.outcome)
     end
 end)
+
+test("snapshot drivers require a stable saved source name", function()
+    for _, kind in ipairs({"snapshot_save_v2", "snapshot_load_v2"}) do
+        local path = project_root .. "/bench/host/small/" .. kind .. ".lua"
+        local report = "target=" .. path .. "\nscenario=" .. kind .. "\ncount=20\n"
+            .. "setup_us=0\nmeasured_us=1\nper_op_ns=50.0\nsave_bytes=1000\n"
+        local function snapshot(source)
+            return run {
+                bench = "snapshot_kernel",
+                params = {"--scenario", kind},
+                calls = {{stdout = "host/" .. kind .. ": 20: true", stderr = report .. source}},
+            }
+        end
+        for _, source in ipairs({"", "snapshot_source=" .. path .. "\n"}) do
+            local r = snapshot(source)
+            if not string.find(r.reason or "", "harness field snapshot_source", 1, true) then
+                error(r.reason or r.outcome)
+            end
+        end
+        local r = snapshot("snapshot_source=snapshot fixture\n")
+        if r.outcome ~= "completed" then error(r.reason or r.outcome) end
+    end
+end)

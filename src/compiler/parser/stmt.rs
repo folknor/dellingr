@@ -54,14 +54,8 @@ impl<'a> Parser<'a> {
         if !assigning {
             return Err(self.malformed_statement());
         }
-        match prefix.into_place() {
-            Some((place, global)) => {
-                self.mark_global_write(global)?;
-                self.mark_written(&place);
-                self.parse_assign(place)
-            }
-            None => Err(self.malformed_statement()),
-        }
+        let place = self.assignment_target(prefix)?;
+        self.parse_assign(place)
     }
 
     /// A [`SyntaxError::MalformedStatement`] near the next token.
@@ -81,7 +75,8 @@ impl<'a> Parser<'a> {
                     count: targets.len() + 1,
                 }));
             }
-            targets.push(self.parse_place_exp()?);
+            let prefix = self.parse_prefix_exp()?;
+            targets.push(self.assignment_target(prefix)?);
         }
 
         self.expect(TokenKind::Assign)?;
@@ -91,13 +86,13 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Assign {
             targets,
             values,
-            origin: self.input.last_origin(),
+            values_end: self.input.last_origin(),
         })
     }
 
-    /// Parses an expression which can appear on the left side of an assignment.
-    fn parse_place_exp(&mut self) -> Result<Place> {
-        let prefix: Prefix = self.parse_prefix_exp()?;
+    /// Keep the target's origin and record writes before parsing the next
+    /// target or any right-hand side expression.
+    fn assignment_target(&mut self, prefix: Prefix) -> Result<Place> {
         match prefix.into_place() {
             Some((place, global)) => {
                 self.mark_global_write(global)?;
@@ -329,9 +324,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Checks that an expression list adjusted to `num_targets` values can
-    /// encode its expandable tail: a final call or vararg that has to supply
-    /// more than one value has a fixed result width.
+    /// Enforce the compiler's fixed-result limit on the expandable tail.
+    /// A request for 255 results fits the operand but exceeds this limit.
     fn check_multi_assign(&self, num_targets: usize, values: &[Expr]) -> Result<()> {
         let fixed_prefix = values.len().saturating_sub(1);
         let tail_needed = num_targets.saturating_sub(fixed_prefix);

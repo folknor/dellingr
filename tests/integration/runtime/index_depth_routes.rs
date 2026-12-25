@@ -4,10 +4,10 @@
 //! The rule at the metamethod depth limit: a terminal `__index` table step
 //! (the handler table holds the key raw, or has no `__index` of its own) takes
 //! no depth unit; every step that nests (a handler table that dispatches its
-//! own `__index`, a function handler, a string handler) takes one. It holds for
-//! `t.k`, `t["k"]` and `t:m()`, for table and string receivers, with a cold
-//! inline cache, a warm one, and after a snapshot round trip (which rebuilds
-//! every cache cold).
+//! own `__index`, a function handler, an indexable string handler) takes one.
+//! It holds for `t.k`, `t["k"]` and `t:m()`, for table and string receivers,
+//! with a cold inline cache, a warm one, and after a snapshot round trip
+//! (which rebuilds every cache cold).
 //!
 //! The depth is saturated without native recursion: a call through a
 //! non-function `__call` step holds one unit for as long as the callee runs, so
@@ -113,7 +113,7 @@ fn state_with(source: &str) -> Box<State> {
 enum Outcome {
     Value(String),
     DepthExceeded,
-    TypeError,
+    TypeError(LuaType),
     StackOverflow,
 }
 
@@ -132,7 +132,7 @@ fn outcome(result: dellingr::Result<()>, state: &mut State) -> Outcome {
                 );
                 Outcome::DepthExceeded
             }
-            ErrorKind::TypeError(TypeError::TableIndex(_)) => Outcome::TypeError,
+            ErrorKind::TypeError(TypeError::TableIndex(typ)) => Outcome::TypeError(*typ),
             ErrorKind::StackOverflow { .. } => Outcome::StackOverflow,
             other => panic!("unexpected error {other:?}"),
         },
@@ -261,7 +261,43 @@ fn a_handler_that_cannot_be_indexed_is_a_type_error_at_any_depth() {
         for depth in [0, MAX_METAMETHOD_DEPTH] {
             assert_eq!(
                 probe(&mut state, depth, expr),
-                Outcome::TypeError,
+                Outcome::TypeError(LuaType::Boolean),
+                "{expr} at {depth}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_string_handler_needs_a_unit_only_when_it_can_continue() {
+    let mut state = state_with(
+        r#"proxy = setmetatable({}, {__index = "x"})
+           getmetatable("").__index = One"#,
+    );
+    let cases = [
+        ("field_site(proxy)", "one"),
+        ("key_site(proxy, 'greet')", "one"),
+        ("method_site(proxy)", "one!"),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(
+            probe(&mut state, MAX_METAMETHOD_DEPTH - 1, expr),
+            value(expected),
+            "{expr}"
+        );
+        assert_eq!(
+            probe(&mut state, MAX_METAMETHOD_DEPTH, expr),
+            Outcome::DepthExceeded,
+            "{expr}"
+        );
+    }
+
+    support::run(&mut state, r#"getmetatable("").__index = nil"#);
+    for (expr, _) in cases {
+        for depth in [0, MAX_METAMETHOD_DEPTH] {
+            assert_eq!(
+                probe(&mut state, depth, expr),
+                Outcome::TypeError(LuaType::String),
                 "{expr} at {depth}"
             );
         }
@@ -275,7 +311,11 @@ fn an_invalid_handler_behind_tables_fails_after_their_units() {
     let mut state = state_with("");
     for expr in ["field_site(bad_chain)", "key_site(bad_chain, 'greet')"] {
         let fits = MAX_METAMETHOD_DEPTH - 2;
-        assert_eq!(probe(&mut state, fits, expr), Outcome::TypeError, "{expr}");
+        assert_eq!(
+            probe(&mut state, fits, expr),
+            Outcome::TypeError(LuaType::Boolean),
+            "{expr}"
+        );
         assert_eq!(
             probe(&mut state, fits + 1, expr),
             Outcome::DepthExceeded,
@@ -314,7 +354,7 @@ fn a_failed_lookup_returns_every_unit_it_took() {
         assert!(
             matches!(
                 call_near_cap(&mut state, "cap_field", receiver, 0),
-                Outcome::DepthExceeded | Outcome::TypeError | Outcome::StackOverflow
+                Outcome::DepthExceeded | Outcome::TypeError(_) | Outcome::StackOverflow
             ),
             "{receiver}: lookup succeeded at the stack cap"
         );

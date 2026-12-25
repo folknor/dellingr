@@ -168,7 +168,8 @@ pub(super) enum GcRoot<'a> {
     /// tables `open_libs` built, kept even when user code reaches none of
     /// them, with their pins.
     Globals(&'a GlobalEnv),
-    /// The interned literals of one runtime-cache entry.
+    /// The interned literals of one runtime-cache entry. At the final
+    /// load collection this root is deferred until the runtime sweep.
     ChunkLiterals(&'a [Val]),
     /// Metamethod event names, interned for the State's life.
     MetaNames(&'a MetaNames),
@@ -183,9 +184,11 @@ pub(super) enum GcRoot<'a> {
     SuspendedEnv(&'a SuspendedEnv),
     /// Extra arguments of active Lua functions (the live length only).
     Varargs(&'a [Val]),
-    /// An open upvalue's pool slot: it may not yet be held by any closure
-    /// (mid-capture in `reg_closure`), so it is a root for the pool sweep
-    /// even though it holds no heap reference.
+    /// An open upvalue's pool slot. The open list names it until it is
+    /// closed, for later captures of the same register and for the close
+    /// itself, even when every closure holding it is unreachable. It is a
+    /// root for the pool sweep, which would otherwise recycle the slot,
+    /// although an open upvalue holds no heap reference.
     OpenUpvalue(UpvalueRef),
     /// The bytecode of an active activation: its runtime-cache entry, and
     /// those of its nested prototypes, must survive the sweep.
@@ -290,6 +293,8 @@ impl State {
             in_flight: _,
             heap,
             bytecode_caches: _,
+            #[cfg(feature = "snapshot")]
+                defer_chunk_literals: _,
             suspended_envs: _,
             upvalue_pool,
             cost: _,
@@ -326,6 +331,15 @@ impl State {
         ));
     }
 
+    /// The runtimes that root literals. During the final load collection
+    /// `sweep_bytecode_caches` visits these after pruning discarded code.
+    pub(super) fn chunk_runtimes(&self) -> impl Iterator<Item = &super::BytecodeRuntime> {
+        self.bytecode_caches.iter().map(|(identity, runtime)| {
+            debug_assert_eq!(*identity, Arc::as_ptr(&runtime.bytecode) as usize);
+            runtime.as_ref()
+        })
+    }
+
     /// Visit every State-owned GC root. A new State or [`InFlight`] field
     /// fails to compile here until it is either visited or bound to `_` with
     /// the reason it roots nothing.
@@ -340,6 +354,8 @@ impl State {
             stack,
             heap: _, // The graph itself: roots point into it.
             bytecode_caches,
+            #[cfg(feature = "snapshot")]
+            defer_chunk_literals,
             suspended_envs,
             upvalue_pool: _, // Slots are marked through closures and OpenUpvalue.
             cost: _,         // Counters only.
@@ -376,9 +392,12 @@ impl State {
 
         visit(GcRoot::Stack(stack));
         visit(GcRoot::Globals(global_env));
-        for (identity, runtime) in bytecode_caches {
-            debug_assert_eq!(*identity, Arc::as_ptr(&runtime.bytecode) as usize);
-            visit(GcRoot::ChunkLiterals(&runtime.literals));
+        #[cfg(not(feature = "snapshot"))]
+        let defer_chunk_literals = &false;
+        if !*defer_chunk_literals {
+            for runtime in self.chunk_runtimes() {
+                visit(GcRoot::ChunkLiterals(&runtime.literals));
+            }
         }
         visit(GcRoot::MetaNames(meta_names));
         if let Some(mt) = string_metatable {
@@ -419,6 +438,8 @@ impl State {
             stack,
             heap: _,
             bytecode_caches: _,
+            #[cfg(feature = "snapshot")]
+                defer_chunk_literals: _,
             suspended_envs,
             upvalue_pool: _,
             cost: _,

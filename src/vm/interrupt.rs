@@ -46,8 +46,9 @@
 //!   pattern-matcher step or batch of steps (a matcher kernel that scans a
 //!   class run, a run of single atoms, skipped start positions, a balance or
 //!   a backreference polls once before its scan, which is at most one pass
-//!   over the subject), each candidate of a plain substring search, each
-//!   heap-sort step, each iteration of the library loops whose trip count
+//!   over the subject), each first-byte scan window and each candidate
+//!   prefix comparison in a plain substring search, each heap-sort step,
+//!   each iteration of the library loops whose trip count
 //!   a script chooses by a number (`table.concat`, `table.move`, the
 //!   metamethod paths of `table.insert`, `table.remove` and `table.sort`),
 //!   each subject position of the empty-pattern `string.gsub`, each

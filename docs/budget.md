@@ -342,8 +342,9 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   dispatch loop executes directly without a callback, such as `math.floor` or
   `type`), and the library work that could
   otherwise run without bound: pattern-matcher steps (a run of steps the
-  matcher scans in one pass over the subject polls once), plain substring search
-  candidates, heap-sort steps, `string.format` directives and `%%` escapes,
+  matcher scans in one pass over the subject polls once), each stretch a plain
+  substring search scans for the needle's first byte and each candidate it then
+  compares, heap-sort steps, `string.format` directives and `%%` escapes,
   and the iterations of `table.concat`, `table.move`, the metamethod paths of `table.insert`,
   `table.remove` and `table.sort`, the empty-pattern `string.gsub`, and each
   rejected draw of an integer `math.random` (an interrupted draw leaves the
@@ -379,11 +380,11 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   replaces it at any time, for example in a `load_state` setup. Snapshots do
   not save it.
 - **Cost.** An interrupted operation has charged what it charged before the
-  safepoint. Raw `table.move` prepays its whole range, so after an
-  interruption `cost_used` can count copies it never made; `table.concat`
-  and `string.format` charge their joins once their result is built, so an
-  interrupted call has paid none. Interrupted runs are not replayable, so
-  this never reaches a replay.
+  safepoint, with one exception. A raw `table.move` interrupted during
+  copying pays for the whole prefix its budget admitted, including copies
+  it never made. `table.concat` and `string.format` charge their joins once
+  their result is built, so an interrupted call has paid none. Interrupted
+  runs are not replayable, so this never reaches a replay.
 
 ## Native charges
 
@@ -471,16 +472,24 @@ Table library:
 - `move`: one `TableWrite` per element copied; an empty range copies, and
   charges, nothing.
 - `concat`: one `NumberToText` per number element (and once for a number
-  separator), then its joins once the result is built. An argument error, or
-  an invalid element, costs no join.
-- `sort`: the length of the original range (at least 1), charged before any
-  comparator runs. A Lua comparator also incurs its normal execution cost, as
-  do sequence-library metamethod handlers.
+  separator), then its joins once the result is built. After the length
+  lookup it validates the separator and both indices before rendering the
+  separator, even at a spent budget. A valid numeric separator still pays
+  once for an empty range. An argument error or invalid element costs no join.
+- `sort`: the length of the original range (at least 1), charged after the
+  size check and before reserving or copying the range. A spent budget
+  wins over a copy allocation failure. An admitted sort keeps its charge
+  if allocation fails. A Lua comparator also incurs its normal execution
+  cost, as do sequence-library metamethod handlers.
 
-Every library write is admitted before it is made, after its source read on
-the metamethod paths. A raw shift whose writes the budget admits only in
-part makes the admitted ones, in shift order, and fails, as the hand-written
-loop and raw `table.move` do. The metamethod paths for `insert` and `remove`
+Every library write is admitted before it is made. A failed source read
+or a stack failure preparing a copy costs no write for that copy. A storage
+refusal costs the attempted write and leaves earlier copies in place.
+Later writes cost nothing. This includes shifts across implicit nil slots
+and an insert whose final store needs to grow the array downward.
+A raw shift whose writes the budget admits only in part makes the admitted
+ones, in shift order, and fails, as the hand-written loop and raw
+`table.move` do. The metamethod paths for `insert` and `remove`
 reject a shift distance at or above `TABLE_SORT_MAX_LEN` with
 `SequenceShiftTooLarge` before any `__index` or `__newindex` shift access.
 

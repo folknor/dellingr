@@ -8,6 +8,17 @@ pub(super) fn chunk_name(script_path: &Path) -> &[u8] {
     script_path.as_os_str().as_encoded_bytes()
 }
 
+/// The line a workload carries to have the harness install its host
+/// functions before the chunk runs. Workloads without it see the plain
+/// `State::new()` environment, so their globals and costs are unchanged.
+const HOST_RECORDS_DIRECTIVE: &[u8] = b"-- Harness host: records";
+
+pub(super) fn wants_host_records(source: &[u8]) -> bool {
+    source
+        .split(|&b| b == b'\n')
+        .any(|line| line.trim_ascii_end() == HOST_RECORDS_DIRECTIVE)
+}
+
 /// The line prefix that makes a file a Rust-driven scenario rather than a
 /// `_bench` workload: `-- Harness scenario: <kind>`, exactly one whole line.
 const SCENARIO_DIRECTIVE: &[u8] = b"-- Harness scenario:";
@@ -172,10 +183,11 @@ fn update(state: &mut State) -> dellingr::Result<u8> {
     Ok(1)
 }
 
+pub(super) const SNAPSHOT_SOURCE: &str = "snapshot fixture";
+
 /// Runs the chunk's top level: the scenario's fixture.
-fn run_scenario_setup(state: &mut State, source: &[u8], script_path: &Path) -> Result<(), String> {
-    let program = Program::compile(source, Some(chunk_name(script_path)))
-        .map_err(|e| format!("parse error: {e}"))?;
+fn run_scenario_setup(state: &mut State, source: &[u8], name: &[u8]) -> Result<(), String> {
+    let program = Program::compile(source, Some(name)).map_err(|e| format!("parse error: {e}"))?;
     state.load(&program).map_err(|e| e.to_string())?;
     state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
@@ -199,7 +211,14 @@ pub(super) fn preflight(
         state.push_rust_fn(handle).map_err(|e| e.to_string())?;
         state.set_global("_update").map_err(|e| e.to_string())?;
     }
-    run_scenario_setup(state, source, path)?;
+    // Saved closures retain the chunk name. Give both snapshot drivers
+    // the same source identity regardless of checkout root or scale.
+    let name = if kind.needs_snapshot() {
+        SNAPSHOT_SOURCE.as_bytes()
+    } else {
+        chunk_name(path)
+    };
+    run_scenario_setup(state, source, name)?;
     let count = take_count(state)?;
     state.get_global("verify").map_err(|e| e.to_string())?;
     let verifier_type = state.typ(-1);

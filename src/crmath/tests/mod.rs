@@ -1,8 +1,9 @@
 //! Tests for the deterministic math kernels.
 //!
-//! Three layers:
+//! Four layers:
 //!
 //! - `fma`: the software FMA against the hardware instruction, bit for bit.
+//! - `limbs`: wide arithmetic against exact dyadic sums and products.
 //! - `golden`: every kernel against `tests/fixtures/crmath_golden.txt`, under
 //!   each FMA path this host can run. The expected bits there were certified
 //!   by the oracle below; the same file must pass on every target, which is
@@ -17,6 +18,7 @@ use std::cell::Cell;
 
 mod fma;
 mod golden;
+pub(super) mod limbs;
 pub(super) mod oracle;
 mod rng;
 

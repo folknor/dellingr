@@ -180,6 +180,11 @@ pub(crate) fn add_qint(a: &Qint, b: &Qint) -> Qint {
         }
         // C is nonzero since |A| > |B|.
         let mut ex = clz256(ch, cl);
+        // As in add_dint, a discarded half unit can put the exact
+        // difference just below this binade even when clz is zero.
+        if k == 1 && ch == 1 << 127 && cl == 0 && b.ll & 1 != 0 {
+            ex = 1;
+        }
         if ex > 0 {
             // Shift A left by ex bits and B left by ex - k bits.
             if ex >= 128 {

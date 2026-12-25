@@ -95,7 +95,6 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // table.insert(t, value) - append at end
             let len = state.table_len(1)?;
             state.charge(Charge::Add, 1)?;
-            state.charge(Charge::TableWrite, 1)?;
             state.sequence_insert(1, len + 1, len)?;
         } else if num_args == 3 {
             // table.insert(t, pos, value)
@@ -106,12 +105,6 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
                 return Err(position_out_of_bounds(state, "insert"));
             }
             let pos = usize::try_from(pos).expect("validated insertion position is positive");
-            let writes = (len + 1 - pos) as u64 + 1;
-            let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
-            if paid < writes {
-                state.raw_sequence_shift(1, len, len + 1, paid)?;
-                return Err(state.budget_exceeded_error());
-            }
             state.sequence_insert(1, pos, len)?;
         } else {
             return Err(state.library_error(LibraryError::WrongNumberOfArguments {
@@ -155,17 +148,6 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 
         state.set_top(1)?;
         // Stack: [t]
-        let shifted = if (1..=len).contains(&pos) {
-            len - pos
-        } else {
-            0
-        };
-        let writes = shifted as u64 + 1;
-        let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
-        if paid < writes {
-            state.raw_sequence_shift(1, pos + 1, pos, paid)?;
-            return Err(state.budget_exceeded_error());
-        }
         state.sequence_remove(1, pos, len)?;
         // Stack: [t, removed_value]
         state.remove(1)?; // Remove table, leave value
@@ -176,8 +158,8 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // comp is an optional comparison function.
     // Follows Lua 5.4: a table whose metatable defines `__len`, `__index` or
     // `__newindex` is sorted through them (length, reads, then writes); any
-    // other table takes the raw in-place sort. Both paths charge the length
-    // of the original range (at least 1) before any comparator runs.
+    // other table takes the raw path. Both paths charge the length of the
+    // original range (at least 1) before copying it.
     ("table.sort", |state| {
         check_type_named(state, 1, LuaType::Table, "sort")?;
         // A non-function comparator is a script bug, so report it for short
@@ -249,23 +231,23 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // explicit "" included, as `a .. "" .. b` joins it; an omitted or
         // nil one joins the elements directly.
         let separated = !state.is_none_or_nil(2)?;
+        let numeric = separated && state.typ(2) == LuaType::Number;
+        if separated && !numeric {
+            check_type_named(state, 2, LuaType::String, "concat")?;
+        }
+        let i = opt_integer(state, 3, "concat")?.unwrap_or(1);
+        let j = opt_integer(state, 4, "concat")?.unwrap_or(len);
+
+        // Validate in argument order before paying for the one rendering.
+        if numeric {
+            state.charge(Charge::NumberToText, 1)?;
+        }
         let sep = if separated {
-            if state.typ(2) != LuaType::Number {
-                check_type_named(state, 2, LuaType::String, "concat")?;
-            }
-            let sep = BytesCopy::of_string_or_number(state, 2)?;
-            if state.typ(2) == LuaType::Number {
-                // Rendered once, here.
-                state.charge(Charge::NumberToText, 1)?;
-            }
-            sep
+            BytesCopy::of_string_or_number(state, 2)?
         } else {
             BytesCopy::new(b"")
         };
         let sep = sep.as_slice();
-
-        let i = opt_integer(state, 3, "concat")?.unwrap_or(1);
-        let j = opt_integer(state, 4, "concat")?.unwrap_or(len);
 
         state.set_top(1)?;
 
@@ -391,66 +373,53 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // must copy backwards so earlier writes do not clobber later reads.
         let same_table = count > 0 && state.raw_equal(1, dest_idx);
         let backwards = same_table && t > f && t <= e;
-        if count == 0 {
-            // No copy, no write: an empty range charges nothing, as an empty
-            // hand-written copy loop does.
-        } else if honour_meta {
-            // A handler can fail during a read or write, so each copy's
-            // `TableWrite` is admitted between its read and its store
-            // (`move_element`).
-            for step in 0..count {
+        // A handler can change the budget between copies. Raw work can
+        // plan the affordable prefix once, but a scratch push or store can
+        // still fail inside it. Even at zero budget the first read precedes
+        // the first write's admission, as it does with handlers.
+        let copies = if honour_meta || count == 0 {
+            count
+        } else {
+            let admitted = state.admitted_writes(count.cast_unsigned());
+            i64::try_from(admitted)
+                .expect("the prefix fits the move count")
+                .max(1)
+        };
+        for step in 0..copies {
+            if let Err(error) = state.poll_gc_checkpoint() {
+                if !honour_meta {
+                    // Only an interrupted raw move pays the unattempted
+                    // remainder of the affordable prefix.
+                    let remaining = (count - step).cast_unsigned();
+                    state.charge_run(Charge::TableWrite, remaining);
+                }
+                return Err(error);
+            }
+            if honour_meta {
                 let i = if backwards { count - 1 - step } else { step };
-                // Before the charge, so an interruption has paid only for
-                // the copies attempted.
-                state.poll_gc_checkpoint()?;
                 crate::native_call!(
                     "lib:table.move->move_element:metamethods",
-                    move_element(state, f + i, t + i, dest_idx, honour_meta)
+                    move_element(state, f + i, t + i, dest_idx, true)
+                )?;
+            } else if backwards {
+                let i = count - 1 - step;
+                crate::native_call!(
+                    "lib:table.move->move_element:raw-backward",
+                    move_element(state, f + i, t + i, dest_idx, false)
+                )?;
+            } else {
+                crate::native_call!(
+                    "lib:table.move->move_element:raw-forward",
+                    move_element(state, f + step, t + step, dest_idx, false)
                 )?;
             }
-        } else {
-            // Charge raw copies in one batch for both finite and unlimited
-            // budgets, with the outcome of charging one unit per copy: a
-            // budget that runs out mid-range still copies the elements it
-            // paid for (in copy order) before failing, exactly as the
-            // per-element loop would. cost_used and the partial mutation
-            // therefore do not depend on whether a budget is configured, and
-            // the hot copy loop carries no budget checks.
-            let admitted = state.charge_run(
-                Charge::TableWrite,
-                u64::try_from(count).expect("a nonempty move count is positive"),
-            );
-            let paid = i64::try_from(admitted).expect("admitted units never exceed the move count");
-            let paid_all = paid == count;
-            // The range is the script's number, so each copy is a safepoint.
-            // The whole range stays prepaid, keeping every uninterrupted
-            // outcome as before; an interruption leaves `cost_used` counting
-            // copies it paid for but never made.
-            if backwards {
-                for step in 0..paid {
-                    let i = count - 1 - step;
-                    state.poll_gc_checkpoint()?;
-                    crate::native_call!(
-                        "lib:table.move->move_element:raw-backward",
-                        move_element(state, f + i, t + i, dest_idx, false)
-                    )?;
-                    #[cfg(test)]
-                    trigger_raw_move_interrupt_after_copy(state);
-                }
-            } else {
-                for i in 0..paid {
-                    state.poll_gc_checkpoint()?;
-                    crate::native_call!(
-                        "lib:table.move->move_element:raw-forward",
-                        move_element(state, f + i, t + i, dest_idx, false)
-                    )?;
-                    #[cfg(test)]
-                    trigger_raw_move_interrupt_after_copy(state);
-                }
+            #[cfg(test)]
+            if !honour_meta {
+                trigger_raw_move_interrupt_after_copy(state);
             }
-            if !paid_all {
-                return Err(state.budget_exceeded_error());
-            }
+        }
+        if copies < count {
+            return Err(state.budget_exceeded_error());
         }
 
         // Return destination table - push it first, then clear below it
@@ -517,12 +486,14 @@ fn move_element(
             "move_element->get_table_unguarded",
             state.get_table_unguarded(1)
         )?;
-        // The copy's write, admitted after its source read and before its
-        // store, as `a2[t] = a1[f]` admits it.
-        state.charge(Charge::TableWrite, 1)?;
-        crate::native_call!("move_element->set_index", set_index(state, dest_idx))
     } else {
         state.get_table_raw(1)?;
+    }
+    // Both spellings admit the write after the scratch pushes and read.
+    state.charge(Charge::TableWrite, 1)?;
+    if honour_meta {
+        crate::native_call!("move_element->set_index", set_index(state, dest_idx))
+    } else {
         state.set_table_raw(dest_idx)
     }
 }
@@ -708,8 +679,7 @@ fn sort_through_metamethods(state: &mut State, has_comp: bool) -> Result<u8> {
         "sort_through_metamethods->sequence_len",
         sequence_len(state, 1, LibraryFunction::Sort)
     )?;
-    let n = state.checked_table_sort_len(len)?;
-    state.charge(Charge::TableSort, len.max(1).cast_unsigned())?;
+    let n = state.admit_table_sort(len)?;
     if len < 2 {
         state.set_top(0)?;
         return Ok(0);
@@ -771,7 +741,13 @@ mod tests {
     fn raw_move_polls_interrupt_after_an_exact_number_of_copies() {
         const COPY_COUNT: usize = 5;
 
-        let model = CostModel::zero().with(Charge::TableWrite, 1);
+        for (budget, expected) in [(None, 15), (Some(7), 9)] {
+            interrupted_move(COPY_COUNT, budget, expected);
+        }
+    }
+
+    fn interrupted_move(count: usize, budget: Option<i64>, expected: u64) {
+        let model = CostModel::zero().with(Charge::TableWrite, 3);
         let mut state = State::builder().costing(Costing::Metered(model)).build();
 
         let setup = Program::compile("source = {[1] = 42, [5] = 99} dest = {}", None)
@@ -781,10 +757,13 @@ mod tests {
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect("the tables are initialized");
 
-        let source = format!("table.move(source, 1, {COPY_COUNT}, 1, dest)");
+        let source = format!("table.move(source, 1, {count}, 1, dest)");
         let move_program = Program::compile(&source, None).expect("the move call compiles");
         state.load(&move_program).expect("the move call loads");
 
+        if let Some(limit) = budget {
+            state.set_cost_budget(limit).unwrap();
+        }
         let before = state.cost_used();
         trigger_raw_move_interrupt_after_copies(1);
         let result = state.call(ArgCount::Fixed(0), RetCount::Fixed(0));
@@ -792,7 +771,7 @@ mod tests {
 
         let error = result.expect_err("the raw move polls after its first copy");
         assert!(matches!(error.kind(), ErrorKind::Interrupted), "{error}");
-        assert_eq!(state.cost_used() - before, COPY_COUNT as u64);
+        assert_eq!(state.cost_used() - before, expected);
 
         state.interrupt().reset();
         let inspect = Program::compile("return dest[1], dest[5]", None)

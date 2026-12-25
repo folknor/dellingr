@@ -440,15 +440,13 @@ pub(crate) mod v2 {
         let mut ex_r = a.ex;
         let c = if a.sgn ^ b.sgn != 0 {
             let mut c = aa.wrapping_sub(bb);
-            let ch = (c >> 64) as u64;
-            // C cannot be zero here (|A| = |B| was excluded); C's clz is
-            // taken on its low 64 bits when the high half is zero, as the C
-            // source's implicit conversion does.
-            let mut ex = if ch != 0 {
-                u64::from(ch.leading_zeros())
-            } else {
-                64 + u64::from((c as u64).leading_zeros())
-            };
+            // Alignment can round the provisional difference up to a
+            // power of two. Recover the discarded half unit before
+            // normalising, including MAX - MAX/2 at the Sterbenz endpoint.
+            let mut ex = u64::from(c.leading_zeros());
+            if k == 1 && c == 1 << 127 && b.lo & 1 != 0 {
+                ex = 1;
+            }
             if ex > 0 {
                 c = if k == 1 {
                     // Sterbenz case.
@@ -480,7 +478,8 @@ pub(crate) mod v2 {
         r
     }
 
-    /// Sum of values whose low limbs are zero; error below 2 ulps (64-bit).
+    /// Sum of the high limbs, error below 2 ulps (64-bit). The next
+    /// mul_dint_11 in pow ignores the low limb left by the previous product.
     pub(crate) fn add_dint_11(a: &Dint, b: &Dint) -> Dint {
         let destination_lo = b.lo;
         if a.hi == 0 {
@@ -502,18 +501,23 @@ pub(crate) mod v2 {
             _ => (a, b),
         };
         let aa = a.hi;
-        let mut bb = b.hi;
-        if a.ex > b.ex {
-            let k = (a.ex as u64).wrapping_sub(b.ex as u64);
-            bb = if k < 64 { bb >> k } else { 0 };
-        }
+        let k = (a.ex as u64).wrapping_sub(b.ex as u64);
+        let bb = if k < 64 { b.hi >> k } else { 0 };
         let sgn = a.sgn;
         let mut ex_r = a.ex;
         let c: u64 = if a.sgn ^ b.sgn != 0 {
             let mut c = aa.wrapping_sub(bb);
             let mut ex = c.leading_zeros();
             if ex > 0 {
-                c = (aa << ex).wrapping_sub(bb << ex);
+                // Across adjacent binades cancellation can expose the bit
+                // lost to alignment. At 1 - (1 - 2^-64) it is half the
+                // provisional difference. The small arguments of p_2 and
+                // q_2 keep their products many binades below the coefficients.
+                c = if k == 1 {
+                    (aa << ex).wrapping_sub(b.hi << (ex - 1))
+                } else {
+                    c << ex
+                };
                 ex_r -= i64::from(ex);
                 ex = c.leading_zeros();
             }

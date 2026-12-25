@@ -55,9 +55,10 @@ name = "explicit"
 env = { CLIPPY_CONF_DIR = "{root}" }
 
 # `.scratch/` is gitignored and belongs to the developer; dellingr does not
-# police its contents, so every check starts by wiping it (killed manual runs
-# of scripts/diff_test.sh, the Python fixture tests' trees, old bench
-# results). The stage is the default pre-clippy one, and this entry is
+# police its contents, so every check starts by wiping it (the Python fixture
+# tests' trees, old bench results). Nothing that must outlive a concurrent
+# check may live there: scripts/diff_test.py keeps its captures beside it for
+# that reason. The stage is the default pre-clippy one, and this entry is
 # declared first: entries at a stage run in declaration order, so it finishes
 # before the Python fixture tests below (which write there) start. Tests do
 # not write files, so the test phase never touches it. A later stage
@@ -197,7 +198,8 @@ feature_unification = "workspace"
 # Run only refusal tests: the ordinary sweeps already cover the corpus, and
 # instrumentation is not a production native-stack configuration. The shape
 # also enables `crmath-sweeps` so the gated math sweeps compile and lint here;
-# the `only` filter keeps them from running.
+# the `only` filter keeps them from running. Each refusal has its own
+# filter so brokkr checks its liveness in this build.
 [[check]]
 name = "instrumentation-faults"
 profile = "dev"
@@ -208,9 +210,10 @@ lib_tests = true
 only = [
     "failures::error_boundary::error_boundary_fault_sweep",
     "library::string_bytes::gmatch_refused_push_preserves_the_next_match",
-    "vm::fault_injection::tests::",
+    "vm::fault_injection::tests::countdown_skips_ineligible_checks_and_fires_only_once",
+    "vm::fault_injection::tests::zero_target_is_rejected_before_changing_the_recording",
     "vm::leaf::tests::leaves_refuse_where_their_callbacks_do",
-    "vm::registers::tests::",
+    "vm::registers::tests::refused_open_vararg_growth_preserves_the_live_register_window",
 ]
 curated = true
 
@@ -643,6 +646,18 @@ command = "python3 -B scripts/test_example_list.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+
+# The manual tools (the reference comparison, the disassembly and profile
+# readers) and the generators' atomic writer. No gate runs the tools
+# themselves, so these fixtures are what keeps them working. Writes under
+# .scratch/ like the checker tests above.
+[[script_check]]
+name = "manual-tools-tests"
+command = "python3 -B scripts/test_manual_tools.py"
+expect = "ok"
+match = "last-line"
+stream = "stdout"
+stage = "pre-clippy"
 
 [[script_check]]
 name = "generated-large-source"

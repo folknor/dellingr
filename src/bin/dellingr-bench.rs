@@ -6,9 +6,10 @@
 //! runs phases on one `State`:
 //!   - parse   `Program::compile` plus `State::load` (parser and codegen)
 //!   - setup   top-level chunk run (registers `_bench`, builds fixtures)
-//!   - cold    first post-setup `_bench` call, including result delivery.
-//!     Its finite numeric result is validated after COLD and reported as
-//!     `cold_result` for comparison across iterations and commits.
+//!   - post_setup   one host call of `_bench`, including result delivery.
+//!     The setup footer may already have called it many times.
+//!     Its finite numeric result is validated after POST_SETUP and reported as
+//!     `post_setup_result` for comparison across iterations and commits.
 //!   - warm    N further invocations on the same State, controlled by
 //!     `--iterations N`
 //!
@@ -39,13 +40,14 @@
 //!     brokkr.d/bench.lua stores as the iteration's record.
 //!   - Optionally, the brokkr sidecar stream: when `BROKKR_MARKER_FIFO`
 //!     names a writable path, phase markers (`PARSE_START`/`PARSE_END`,
-//!     `SETUP_*`, `COLD_*`, `WARM_*`, plus batched `WARM_BLOCK_*` sub-spans)
+//!     `SETUP_*`, `POST_SETUP_*`, `WARM_*`, plus batched `WARM_BLOCK_*` sub-spans)
 //!     and `@name=value` counters are written to it. Without the env var,
 //!     every emit is a no-op. Open or write failures are reported and fail
 //!     the run so brokkr cannot record an incomplete marker stream.
 //!
 //! Wall time is the benchmarking metric. The cost KVs ride along as a
-//! workload fingerprint - cost is a deterministic property of the script,
+//! workload fingerprint. Keep warm_total_cost and warm_iterations together
+//! so calls with different costs retain the remainder. Cost is deterministic,
 //! so a cost change between runs of the "same" bench means the workload or
 //! the compiler changed, not the VM's speed.
 //!
@@ -74,7 +76,7 @@ use dellingr::{ArgCount, LuaType, Program, RetCount, State};
 mod scenario;
 #[cfg(feature = "snapshot")]
 use scenario::save_bytes;
-use scenario::{Prepared, ScenarioKind, chunk_name, preflight, scenario_kind};
+use scenario::{Prepared, ScenarioKind, chunk_name, preflight, scenario_kind, wants_host_records};
 
 // Install the counting allocator in this instrumented binary so
 // hotpath-alloc runs observe allocation traffic. Without it, allocations use
@@ -219,7 +221,7 @@ enum Meter {
     /// budget (it does not return the State to count-only), never reached:
     /// the meter's room arithmetic saturates, and every folded sequence
     /// fits as it does for a real budget far from exhaustion. A smaller "large" budget would risk running out, because
-    /// setup, cold and warm calls share the one budget.
+    /// setup, post-setup and warm calls share the one budget.
     Finite,
 }
 
@@ -327,12 +329,11 @@ struct RunMetrics<'a> {
     meter: Meter,
     state_new_us: u128,
     parse_us: u128,
-    cold_call_us: u128,
-    cold_cost: u64,
-    cold_result: f64,
+    post_setup_call_us: u128,
+    post_setup_cost: u64,
+    post_setup_result: f64,
     warm_iterations: u32,
     warm_avg_us: f64,
-    warm_avg_cost: u64,
     warm_total_cost: u64,
     cost_per_us: f64,
     setup_heap_bytes: usize,
@@ -347,9 +348,9 @@ fn run_metrics(run: &RunMetrics<'_>) -> Vec<Metric> {
         text_metric("meter", run.meter.name().to_owned()),
         integer_metric("state_new_us", run.state_new_us, None),
         integer_metric("parse_us", run.parse_us, None),
-        integer_metric("cold_call_us", run.cold_call_us, None),
-        integer_metric("cold_cost", u128::from(run.cold_cost), None),
-        text_metric("cold_result", run.cold_result.to_string()),
+        integer_metric("post_setup_call_us", run.post_setup_call_us, None),
+        integer_metric("post_setup_cost", u128::from(run.post_setup_cost), None),
+        text_metric("post_setup_result", run.post_setup_result.to_string()),
         integer_metric(
             "warm_iterations",
             u128::from(run.warm_iterations),
@@ -358,11 +359,10 @@ fn run_metrics(run: &RunMetrics<'_>) -> Vec<Metric> {
         // brokkr parses decimal key-value metrics as f64.
         text_metric("warm_avg_us", format!("{:.3}", run.warm_avg_us)),
         integer_metric(
-            "warm_avg_cost",
-            u128::from(run.warm_avg_cost),
-            Some(counter_value("warm_avg_cost", run.warm_avg_cost)),
+            "warm_total_cost",
+            u128::from(run.warm_total_cost),
+            Some(counter_value("warm_total_cost", run.warm_total_cost)),
         ),
-        integer_metric("warm_total_cost", u128::from(run.warm_total_cost), None),
         text_metric("cost_per_us", format!("{:.2}", run.cost_per_us)),
         integer_metric(
             "setup_heap_bytes",
@@ -422,17 +422,6 @@ fn emit_metrics(metrics: &[Metric]) {
             emit_counter(metric.name, value);
         }
     }
-}
-
-/// The line a workload carries to have the harness install its host
-/// functions before the chunk runs. Workloads without it see the plain
-/// `State::new()` environment, so their globals and costs are unchanged.
-const HOST_RECORDS_DIRECTIVE: &[u8] = b"-- Harness host: records";
-
-fn wants_host_records(source: &[u8]) -> bool {
-    source
-        .split(|&b| b == b'\n')
-        .any(|line| line.trim_ascii_end() == HOST_RECORDS_DIRECTIVE)
 }
 
 fn host_decode(state: &mut State) -> dellingr::Result<u8> {
@@ -704,6 +693,10 @@ fn scenario_loop(
             let mut restored = restore(bytes)?;
             run_verify(&mut restored, None, *verify).map_err(|e| format!("restored State: {e}"))?;
             extra.push(integer_metric("save_bytes", bytes.len() as u128, None));
+            extra.push(text_metric(
+                "snapshot_source",
+                scenario::SNAPSHOT_SOURCE.to_owned(),
+            ));
             return Ok(ScenarioOutcome { measured, extra });
         }
     };
@@ -890,25 +883,25 @@ fn main() {
     // Retain the result of the first post-footer call. Its round-trip
     // decimal gives scripts with constant success lines a comparable verdict
     // without another invocation or a change to the warm loop.
-    require_bench(&mut state, &args.script_path, "cold");
+    require_bench(&mut state, &args.script_path, "post-setup");
 
-    emit_marker("COLD_START");
-    let cold_start = Instant::now();
+    emit_marker("POST_SETUP_START");
+    let post_setup_start = Instant::now();
     if let Err(e) = state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
         eprintln!(
-            "Cold `{BENCH_FUNCTION}` call error in {}: {e}",
+            "Post-setup `{BENCH_FUNCTION}` call error in {}: {e}",
             args.script_path.display()
         );
         exit(1);
     }
-    let cold_call_us = cold_start.elapsed().as_micros();
-    emit_marker("COLD_END");
-    let cold_cost = state.cost_used() - setup_cost;
-    let cold_result = match take_result(&mut state) {
+    let post_setup_call_us = post_setup_start.elapsed().as_micros();
+    emit_marker("POST_SETUP_END");
+    let post_setup_cost = state.cost_used() - setup_cost;
+    let post_setup_result = match take_result(&mut state) {
         Ok(value) => value,
         Err(error) => {
             eprintln!(
-                "Invalid cold result in {}: {error}",
+                "Invalid post-setup result in {}: {error}",
                 args.script_path.display()
             );
             exit(1);
@@ -948,8 +941,7 @@ fn main() {
     }
     emit_marker("WARM_END");
     let warm_avg_us = warm_total_us / f64::from(iterations);
-    let warm_total_cost = state.cost_used() - setup_cost - cold_cost;
-    let warm_avg_cost = warm_total_cost / u64::from(iterations);
+    let warm_total_cost = state.cost_used() - setup_cost - post_setup_cost;
 
     let cost_per_us = if warm_avg_us > 0.0 {
         warm_total_cost as f64 / f64::from(iterations) / warm_avg_us
@@ -964,12 +956,11 @@ fn main() {
         meter: args.meter,
         state_new_us,
         parse_us,
-        cold_call_us,
-        cold_cost,
-        cold_result,
+        post_setup_call_us,
+        post_setup_cost,
+        post_setup_result,
         warm_iterations: iterations,
         warm_avg_us,
-        warm_avg_cost,
         warm_total_cost,
         cost_per_us,
         setup_heap_bytes,
@@ -1012,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_results_must_be_finite_numbers() {
+    fn post_setup_results_must_be_finite_numbers() {
         let mut state = State::new();
         state.push_number(-32.5).expect("empty stack");
         assert_eq!(super::take_result(&mut state).ok(), Some(-32.5));
@@ -1290,6 +1281,27 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
 
     #[cfg(feature = "snapshot")]
     #[test]
+    fn snapshot_inputs_are_identical_across_checkout_roots() {
+        for kind in [ScenarioKind::SnapshotSave, ScenarioKind::SnapshotLoad] {
+            let prepare = |path: &str| {
+                let (_, prepared) = super::preflight(
+                    kind,
+                    &mut State::new(),
+                    b"count = 1 world = {} function world.step() end function verify() end",
+                    std::path::Path::new(path),
+                )
+                .expect("the fixture has two serializable closures");
+                let super::Prepared::Snapshot { bytes, .. } = prepared else {
+                    panic!("both snapshot drivers prepare a reference save");
+                };
+                bytes
+            };
+            assert_eq!(prepare("/a/test.lua"), prepare("/longer/root/test.lua"));
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
     fn restore_cannot_lose_a_required_verifier() {
         let mut state = State::new();
         let (_, mut prepared) = super::preflight(
@@ -1361,7 +1373,8 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
     #[test]
     fn missing_bench_function_is_an_error() {
         let mut state = State::new();
-        assert!(find_bench(&mut state, std::path::Path::new("no_bench.lua"), "cold").is_err());
+        let path = std::path::Path::new("no_bench.lua");
+        assert!(find_bench(&mut state, path, "post-setup").is_err());
     }
 
     #[test]
@@ -1371,12 +1384,11 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             meter: Meter::Finite,
             state_new_us: 1,
             parse_us: 2,
-            cold_call_us: 3,
-            cold_cost: 4,
-            cold_result: -32.5,
+            post_setup_call_us: 3,
+            post_setup_cost: 4,
+            post_setup_result: -32.5,
             warm_iterations: 20,
             warm_avg_us: 5.5,
-            warm_avg_cost: 6,
             warm_total_cost: 123,
             cost_per_us: 1.12,
             setup_heap_bytes: 7,
@@ -1385,6 +1397,13 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             final_object_count: 10,
         };
         let metrics = run_metrics(&run);
+        for (name, expected) in [("warm_iterations", 20), ("warm_total_cost", 123)] {
+            let counter = metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .and_then(|metric| metric.sidecar_counter);
+            assert_eq!(counter, Some(expected), "{name}");
+        }
         let mut stderr = Vec::new();
         write_kvs(&mut stderr, &metrics).expect("metric output is writable");
         let output = String::from_utf8(stderr).expect("metric output is UTF-8");
@@ -1403,12 +1422,11 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
                 "meter",
                 "state_new_us",
                 "parse_us",
-                "cold_call_us",
-                "cold_cost",
-                "cold_result",
+                "post_setup_call_us",
+                "post_setup_cost",
+                "post_setup_result",
                 "warm_iterations",
                 "warm_avg_us",
-                "warm_avg_cost",
                 "warm_total_cost",
                 "cost_per_us",
                 "setup_heap_bytes",
@@ -1418,8 +1436,8 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             ]
         );
         assert!(output.contains("meter=finite\n"));
-        assert!(output.contains("cold_result=-32.5\n"));
-        assert!(output.contains("warm_avg_cost=6\n"));
+        assert!(output.contains("post_setup_result=-32.5\n"));
+        assert!(output.contains("warm_iterations=20\n"));
         assert!(output.contains("warm_total_cost=123\n"));
         assert!(output.contains("cost_per_us=1.12\n"));
     }

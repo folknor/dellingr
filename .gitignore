@@ -16,6 +16,9 @@ target
 __pycache__/
 
 .scratch/
+# Captures of a running scripts/diff_test.sh. Outside .scratch/, which a
+# concurrent check wipes. A killed run leaves its directory behind.
+/.diff-*/
 # Orchestration loop reports and ledgers; unlike .scratch/, the gate leaves it alone.
 .spar/
 .brokkr/

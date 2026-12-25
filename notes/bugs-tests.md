@@ -18,41 +18,6 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## TEST-001 - Most upvalue-closing tests no longer observe a close
-
-Scopes: `frontend`, `bytecode`.
-
-### Account from `frontend`
-
-In `tests/integration/compiler/upvalue_scope_closing.rs`, the block, if, numeric and generic loop and break examples capture locals never explicitly assigned after declaration. `finish_chunk` rewrites those descriptors to Value. `State::reg_closure` copies each into an already closed cell. Removing the relevant CLOSE would leave those returned numbers unchanged. The counter test uses a mutable outer variable and checks that it stays shared. The parser unit tests check some emitted opcodes, but counting CLOSE for an already closed capture does not prove that an open cell survives slot reuse correctly. The plain-if comment mentions a vanished helper and the direct-while-break comment claims a second exit close that the AST and generator explicitly omit.
-
-Keep the value cases and add writes after capture that change each expected result. For example, the following must return 9, exercising both sharing before the break and isolation after it.
-
-```lua
-while true do
-  local x = 5
-  f = function() return x end
-  x = 9
-  break
-end
-local x = 6
-return f()
-```
-
-For each loop, retain readers and mutate the captured visible variable after installing each reader. Check each result separately. A sum like the current generic test's 660 also misses a permutation. Include a repeat condition that first captures a body local, and a nested writer reached through an intermediate function. These are coverage findings. I found no incorrect capture resolution in these paths.
-
-### Account from `bytecode`
-
-The upvalue_scope_closing integration tests largely stopped testing their names when immutable captures became Value descriptors. In particular both for-loop variables, both break examples, the do block and the if-arm locals are never assigned after declaration. Their returned values would survive deletion of the relevant CLOSE. The while counter test does exercise sharing of an outer cell. Parser tests inspect emitted closes, which is useful separate coverage. The direct-while-break comment still claims a second close at loop exit even though the current exit skips the fall-through close. Add behavior tests that force a reference capture, for example `while true do local x = 5; f = function() x = x + 1; return x end; break end; local x = 8; return f()`. Expect 6. For per-iteration tests mutate the captured visible variable in each saved closure and call them after slot reuse.
-
-## TEST-002 - The GC upvalue tests exercise closed value captures
-
-Scope: `heap`.
-
-- `tests/integration/runtime/gc_upvalues.rs`, `open_upvalue_survives_gc_while_defining_frame_is_active`, never reassigns `captured`. The capture rewrite in `src/compiler/parser.rs` makes it `UpvalueDesc::Value`. `reg_closure` allocates a closed cell immediately. Rebind the local after the forced collection and require the closure to observe the replacement. Also call it after the defining frame returns.
-- In the same file, `many_closures_shared_upvalue` changes `shared.value`, never `shared`. The ten closures get ten separate closed cells containing one table handle. A test for shared cells should rebind a captured scalar or replace the table through one closure and read it through another across collections.
-- `value_capture_cells_survive_the_closure_allocation_collection` describes cells already existing when the allocation collects. `reg_closure` now checks for collection before constructing the cells and publishes through a no-GC allocator. The test still usefully protects that ordering. Its explanation should describe the ordering. Likewise the inventory's `OpenUpvalue` comment refers to mid-capture collection even though that section cannot collect.
-
 ## TEST-004 - tombstoned_keys_and_values_are_not_gc_roots asserts the opposite of its name
 
 Scopes: `heap`, `tables`.
@@ -70,24 +35,6 @@ Scopes: `heap`, `tables`.
 Scope: `tables`.
 
 **The iteration test misses both named storage forms.** filter_in_place_survives_inline_and_map_tombstones in tests/integration/library/table_iteration.rs inserts consecutive integer keys starting at 1. Both sizes use the array window with an empty hash part. No hash tombstone is created. Keep this as an array filter test and use fractional or string keys to cover four inline and five map entries.
-
-## TEST-006 - The boundary source name is dropped before the save under test
-
-Scope: `frontend`.
-
-`source_names_accept_the_limit_and_reject_one_more_byte` in `tests/integration/compiler/name_limits.rs` loads a root returning 1, then pops the only Lua closure before saving. The Rust Program and runtime cache do not root a closure in the serialized graph. Save succeeds without encoding that source name. Store the loaded function in a global before saving, restore and invoke a function that produces a traceback or print, then compare all name bytes. Include a non-UTF-8 byte. Also check the actual truncation of a diagnostic function name and the intact callable identifier. The current long identifier test checks execution and save success only.
-
-## TEST-007 - Native-stack coverage does not compose all precedence layers
-
-Scopes: `frontend`, `bytecode`.
-
-### Account from `frontend`
-
-The tests in `tests/native_stack.rs` and `src/compiler.rs` exercise individual nesting cycles well. A different shape is obtained by starting with x and repeatedly surrounding it with `a or b and c < d .. e + f * ( ... )`. Each wrapper costs two additional active syntax units. It also retains two logical nodes, comparison, concatenation and two arithmetic nodes on the recursive codegen walk. At 98 wrappers the statement list plus leaf and wrappers cost 199 units. The number of unstamped precedence layers in the tree grows with depth, beyond the small additive difference suggested by the AST module comment. Try both a return and an if condition, plus a malformed final delimiter for destruction on error. Include deep dotted named functions, whose declaration helper remains live through child parsing. This is a coverage risk for the documented 2 MiB envelope. I have no measurement establishing an overflow.
-
-### Account from `bytecode`
-
-The native stack coverage exercises deep individual syntax forms and flat chains. A useful additional test combines precedence levels within every parenthesis. Start with x and repeatedly surround it with `x or x and x < x .. x + x * ( ... )`. Each wrapper adds two active syntax units but keeps several Generator::expr, logical, compare_value and arith frames live during descent. The simple parenthesis case normalizes away in the tree. I could not establish an actual stack overflow by inspection. Treat this as an unverified coverage concern under the documented 2 MiB parse envelope.
 
 ## TEST-012 - The library-leaf observations lose information
 
@@ -113,14 +60,14 @@ Scope: `host-api`.
 
 **The cross-thread interrupt test can pass without concurrent execution.** a_free_loop_stops_when_another_thread_triggers sleeps on the trigger thread while the other thread still has to compile, load and enter Lua. If the runner is delayed, the initial admission can observe the trigger. Use a callback that signals an already-entered chunk to coordinate the trigger and assert the interruption site. The separate synchronous loop tests do cover back edges.
 
+## TEST-018 - native_work_polls_without_running_lua stops at callback entry
+
+Scope: `strings`, `host-api`.
+
+The `native_work_polls_without_running_lua` integration test triggers the interrupt before the library callback is admitted, so the entry poll answers and the native loop it names never runs. It cannot show that the scanner, or any other loop it covers, polls. The substring scan now has its own tests that trigger from inside a replacement callback; the other native loops the test names need a trigger that lands after entry.
+
 ## TEST-017 - A fast-path assertion is satisfied by any loop in the program
 
 Scope: `fast-paths`.
 
 The region path assertions in `tests/integration/runtime/numeric_loop_execution.rs` require only that some event of the expected kind happened during `run()`. In a test with several loops, one loop can stop forming a region without the test noticing. Three tests in this file turned out to have been comparing canonical dispatch with itself, so the gap is a real one. Tie each assertion to the loop it is about.
-
-## TEST-016 - check_window_below_open_upvalue uses a child full admission would reject
-
-Scope: `dispatch`.
-
-The `check_window_below_open_upvalue` test in `src/vm/frame.rs` verifies its hand-built parent bytecode without verifying the child descriptor. The default local count would fail full child admission, so the test runs on a shape the verifier never lets through. Found by inspection while working beside it.

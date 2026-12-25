@@ -89,9 +89,11 @@ Violations are reported as errors at load time, never silently truncated.
 - `MAX_METAMETHOD_DEPTH`: active steps in an index, newindex or
   non-function call chain. An `__index` step counts only when it continues:
   a handler table that answers from its own contents (it holds the key, or
-  has no `__index` to continue to) takes nothing, while one that continues
-  to its own `__index`, and a function or string handler, each take one until
-  the lookup ends. The same holds however the lookup is written (`t.k`,
+  has no `__index` to continue to) takes nothing. A table or string handler
+  that continues to its own `__index` and a function handler each take one
+  until the lookup ends. If the string metatable is absent or its `__index`
+  is nil, a string handler raises a type error even at the limit.
+  The same holds however the lookup is written (`t.k`,
   `t["k"]`, `t:k()`), for string receivers, host reads and library reads,
   and whatever the site looked up before. A `__newindex` step follows the
   same rule: a handler table that takes the store into its own contents (it

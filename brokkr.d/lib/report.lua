@@ -1,18 +1,17 @@
 -- Shared contract for the harness and standalone comparison drivers.
 local M = {}
 
--- Workload binaries back to b585548 emit this entire base report. Before
--- 183b8ea meter is absent (allowed only when unbound). Before cold_result
--- the footer alone supplies the verdict. Scenarios require the complete
--- v2 report including the kind-specific counters. No v1 aliases.
-local workload = "state_new_us parse_us cold_call_us cold_cost warm_iterations "
-    .. "warm_avg_us warm_avg_cost warm_total_cost cost_per_us "
+-- Both workload formats carry the exact warm fingerprint, total and count.
+-- Before 183b8ea meter is absent (allowed only when unbound). Scenarios
+-- require the complete v2 report including the kind-specific counters.
+local workload = "state_new_us parse_us post_setup_call_us post_setup_cost "
+    .. "warm_iterations warm_avg_us warm_total_cost cost_per_us "
     .. "setup_heap_bytes setup_object_count final_heap_bytes final_object_count"
 local extras = {
     compile_v2 = "source_bytes",
     many_chunks_v2 = "chunks final_object_count",
-    snapshot_save_v2 = "save_bytes",
-    snapshot_load_v2 = "save_bytes",
+    snapshot_save_v2 = "save_bytes snapshot_source",
+    snapshot_load_v2 = "save_bytes snapshot_source",
 }
 local decimals = {
     warm_avg_us = "^%d+%.%d%d%d$",
@@ -22,6 +21,11 @@ local decimals = {
 
 local function metric(key, value)
     if not value then fail("missing harness field " .. key) end
+    -- Early v2 binaries serialized the checkout path and lack this field.
+    if key == "snapshot_source" then
+        if value ~= "snapshot fixture" then fail("invalid harness field snapshot_source") end
+        return value
+    end
     local n = tonumber(value)
     if not string.match(value, decimals[key] or "^%d+$") or not n or n >= math.huge then
         fail("invalid harness field " .. key)
@@ -36,6 +40,32 @@ local function metric(key, value)
         fail("invalid warm_iterations")
     end
     return n
+end
+
+-- Older --commit arms back to b585548 called the same post-footer
+-- invocation COLD. Validate their floored average but keep only the exact
+-- fingerprint. Before cold_result the footer alone supplies the verdict.
+local function workload_result(fields)
+    if fields.cold_call_us then
+        if fields.post_setup_call_us or fields.post_setup_cost or fields.post_setup_result then
+            fail("mixed workload report formats")
+        end
+        metric("warm_avg_cost", fields.warm_avg_cost)
+        fields.warm_avg_cost = nil
+        fields.post_setup_call_us, fields.cold_call_us = fields.cold_call_us, nil
+        fields.post_setup_cost, fields.cold_cost = fields.cold_cost, nil
+        fields.post_setup_result, fields.cold_result = fields.cold_result, nil
+        if not fields.post_setup_result then return end
+    end
+    -- Keep the producer's shortest round-trip decimal in the verdict.
+    local value = fields.post_setup_result
+    if not value then fail("missing harness field post_setup_result") end
+    local n = tonumber(value)
+    if not (string.match(value, "^%-?%d+$") or string.match(value, "^%-?%d+%.%d+$"))
+        or not n or math.abs(n) >= math.huge then
+        fail("invalid post_setup_result")
+    end
+    record.post_setup_result = value
 end
 
 local function read_report(stderr, path, meter, scenario)
@@ -59,15 +89,8 @@ local function read_report(stderr, path, meter, scenario)
     local required = workload
     if scenario then
         required = "count setup_us measured_us per_op_ns " .. (extras[scenario] or "")
-    elseif fields.cold_result then
-        -- Keep the producer's shortest round-trip decimal in the verdict.
-        local value = fields.cold_result
-        local n = tonumber(value)
-        if not (string.match(value, "^%-?%d+$") or string.match(value, "^%-?%d+%.%d+$"))
-            or not n or math.abs(n) >= math.huge then
-            fail("invalid cold_result")
-        end
-        record.cold_result = value
+    else
+        workload_result(fields)
     end
     record.target = path
     record.meter = fields.meter
@@ -118,7 +141,9 @@ function M.workload(stdout, path)
     else
         label = string.match(path, "/(bench/[%w_]+)%.lua$")
         if label and line == label .. ": true" then
-            if record.cold_result then return label .. ": " .. record.cold_result .. ": true" end
+            if record.post_setup_result then
+                return label .. ": " .. record.post_setup_result .. ": true"
+            end
             return line
         end
     end

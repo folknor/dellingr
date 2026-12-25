@@ -372,6 +372,20 @@ fn library_loops_stop_between_iterations() {
     }
 }
 
+/// The replacement requests a stop and returns no values, keeping the
+/// first match. A full miss and a delayed hit must both stop before any
+/// suffix comparisons are billed, just like an immediate hit.
+#[test]
+fn plain_gsub_polls_before_skipping_after_a_replacement() {
+    let charged = |subject: &str| {
+        let source = format!("return string.gsub('{subject}', 'a', stop)");
+        interrupted(&source).cost_used()
+    };
+    let first_match = charged("aaaa");
+    assert_eq!(charged("abbb"), first_match);
+    assert_eq!(charged("abba"), first_match);
+}
+
 /// A comparator that triggers stops the sort at its next comparison. (The
 /// refusal comes from that comparator's admission; the heap sort's own polls
 /// are what stop a default-comparator sort, which
@@ -419,9 +433,8 @@ fn a_gmatch_iterator_stops() {
     assert_eq!(support::global_number(&mut state, "n"), 1.0);
 }
 
-/// A pending interrupt stops `table.move` at callback entry, before it
-/// prepays its range or copies anything: the destination stays empty and two
-/// runs that differ only in the range length cost the same.
+/// A pending interrupt stops `table.move` at callback entry, before it pays
+/// for or copies anything: the destination stays empty and two runs that differ only in the range length cost the same.
 #[test]
 fn an_interrupt_pending_at_raw_move_entry_leaves_it_unpaid_and_destination_empty() {
     let run = |last: u32| {

@@ -23,12 +23,6 @@ Scope: `snapshot`.
 
 **Canonicality is weaker than round-trip equality on edited input.** validate_pointer_ids enforces uniqueness and the upper bound but accepts next_format_pointer_id equal to zero with no records, although State starts at one. A table with over four real hash keys and no marker can pass shape verification and become a map through with_capacity, acquiring a marker on resave. The verifier also admits unreachable records. These are examples of admitted states or encodings the writer would not normally produce, not evidence that engine-produced saves lose keys. Decide explicitly which to reject in a new format. Tightening acceptance is visible to callers loading edited saves.
 
-## BUG-004 - SlotRef can be used against a table it was not validated for
-
-Scope: `dispatch`.
-
-**A naming and ownership trap.** `SlotRef` represents version and position, without an owning table or key. `slot_is_current` cannot validate it across instances. `overwrite_live_slot` depends on its caller's proof, and `store_slot` checks version only in debug. Restrict the new grouped edit API to positions validated against the currently borrowed table. Do not let a shared layout cache hand an arbitrary table's SlotRef to an unchecked overwrite. The method, string and route caches each have different validation obligations despite all eventually returning a Val.
-
 ## BUG-005 - The gc_churn fixtures lose their retained world after the footer
 
 Scope: `memory`.
@@ -40,9 +34,3 @@ Scope: `memory`.
 Scope: `strings`.
 
 A small documentation smell in code: append_concat_value says it does not allocate on the heap but calls Vec::reserve. It can allocate host memory. The useful invariant is that it cannot allocate a VM object or collect. Also, a short inline string avoids a separate byte allocation, but the arena and content index can still grow. A result-buffer spare taken by a failing producer is lost. That is a possible cross-callback allocation cost after errors, low priority.
-
-## BUG-007 - The plain gsub scanner attributes errors to find, and an example mislabels its replacements
-
-Scope: `patterns`.
-
-**A documentation and maintenance smell in code.** examples/strings/patterns.lua labels the <NUM> substitution a function replacement. It passes a string. Its kv-flip uses template references, not matcher backreferences. Neither exercises dynamic replacement or Item::Backref. The prose on SharedPattern about when it clones also needs the iterator creation/load case. find_subslice translates errors with StringPatternFunction::Find even in plain dynamic gsub. Today that scanner can return budget or interrupt only, for which match_error ignores the function. This is a latent attribution trap if another error is added, not a demonstrated wrong error today.

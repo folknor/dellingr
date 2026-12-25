@@ -10,7 +10,7 @@
 // can move: an edited example (regenerate the fixture) and a VM or compiler
 // change to the cost of identical source, which is a cost model change: it
 // needs a `COST_MODEL_VERSION` bump first if the current version has been
-// released (`released_cost_models`), and otherwise rewrites the unreleased
+// released (`changelog_cost_models`), and otherwise rewrites the unreleased
 // version's rows in place (docs/budget.md, "`COST_MODEL_VERSION`"). An edit to an
 // example retires its old witness; the hand-written rows of
 // `tests/fixtures/cost_golden.txt` are the cost model's exact record.
@@ -150,9 +150,16 @@ impl Fixture {
 /// The marker CHANGELOG.md sections declare their cost model with.
 const COST_MODEL_MARKER: &str = "`COST_MODEL_VERSION` is ";
 
-/// The oldest release whose section declares its cost model; older sections
-/// predate the marker and are not read.
-const FIRST_DECLARING_RELEASE: &str = "[0.5.0]";
+/// Prepend each release here when dating its changelog section. Releases
+/// before 0.5.0 predate the declaration. Keep repeated versions: losing a
+/// whole section must fail even when another release shipped the same model.
+const RELEASES: &[(&str, u16)] = &[
+    ("[0.8.0] - 2026-12-01", 9),
+    ("[0.7.1] - 2026-11-06", 8),
+    ("[0.7.0] - 2026-11-05", 8),
+    ("[0.6.0] - 2026-10-25", 8),
+    ("[0.5.0] - 2026-10-14", 5),
+];
 
 /// The cost models CHANGELOG.md declares, by section.
 #[derive(Debug, PartialEq, Eq)]
@@ -164,48 +171,54 @@ pub(crate) struct ChangelogCostModels {
     pub(crate) released: Vec<u16>,
 }
 
-fn declarations(section: &str) -> Result<Vec<u16>, String> {
-    section
-        .split(COST_MODEL_MARKER)
-        .skip(1)
-        .map(|tail| {
-            let digits = tail
-                .split(|ch: char| !ch.is_ascii_digit())
-                .next()
-                .unwrap_or_default();
-            digits
-                .parse::<u16>()
-                .map_err(|_| format!("malformed cost model declaration: {tail:.40}"))
-        })
-        .collect()
+fn declaration(section: &str, heading: &str, expected: u16) -> Result<u16, String> {
+    let mut declarations = section.split(COST_MODEL_MARKER).skip(1);
+    let Some(tail) = declarations.next() else {
+        return Err(format!("{heading} declares no cost model"));
+    };
+    if declarations.next().is_some() {
+        return Err(format!("{heading} declares multiple cost models"));
+    }
+    let token = tail.split(char::is_whitespace).next().unwrap_or_default();
+    let digits = token.strip_suffix('.').unwrap_or(token);
+    if digits != expected.to_string() {
+        return Err(format!(
+            "{heading}: expected cost model {expected}, found {token:?}"
+        ));
+    }
+    Ok(expected)
 }
 
-/// Reads which cost models CHANGELOG.md declares unreleased and released. A
-/// dated release from `FIRST_DECLARING_RELEASE` on that declares none, or a
-/// malformed declaration, is an error: a lost marker must never read as an
-/// unreleased version whose costs may be rewritten.
+/// Validate the same release history before a regeneration as in the gate.
+/// A test-only pin would still let the tool bless drift after a prose edit.
 pub(crate) fn changelog_cost_models(changelog: &str) -> Result<ChangelogCostModels, String> {
-    let mut unreleased = None;
-    let mut released = Vec::new();
-    let mut declaring = true;
-    // bounded: one step per changelog section.
-    for section in changelog.split("\n## ").skip(1) {
+    let mut sections = changelog.split("\n## ").skip(1);
+    let mut read_model = |expected: &str, model: u16| -> Result<u16, String> {
+        let section = sections
+            .next()
+            .ok_or_else(|| format!("missing release heading {expected}"))?;
         let heading = section.lines().next().unwrap_or_default();
-        if heading.starts_with("[Unreleased]") {
-            unreleased = Some(declarations(section)?);
-        } else if declaring {
-            let found = declarations(section)?;
-            if found.is_empty() {
-                return Err(format!(
-                    "CHANGELOG.md release {heading} declares no cost model"
-                ));
-            }
-            released.extend(found);
-            declaring = !heading.starts_with(FIRST_DECLARING_RELEASE);
+        if heading != expected {
+            return Err(format!("expected {expected}, found {heading:?}"));
+        }
+        declaration(section, heading, model)
+    };
+    let unreleased = vec![read_model("[Unreleased]", dellingr::COST_MODEL_VERSION)?];
+    let released = RELEASES
+        .iter()
+        .map(|&(heading, model)| read_model(heading, model))
+        .collect::<Result<Vec<_>, _>>()?;
+    for section in sections {
+        if section.starts_with("[Unreleased]")
+            || RELEASES
+                .iter()
+                .any(|&(heading, _)| section.starts_with(heading))
+        {
+            return Err(format!("duplicate changelog section: {section:.40}"));
         }
     }
     Ok(ChangelogCostModels {
-        unreleased: unreleased.ok_or("CHANGELOG.md has no [Unreleased] section")?,
+        unreleased,
         released,
     })
 }

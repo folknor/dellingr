@@ -518,14 +518,8 @@ impl<'a> Parser<'a> {
         num_params: u8,
         body: Vec<Stmt>,
     ) -> Result<Bytecode> {
-        // The implicit return belongs to the block terminator. Keep its token
-        // position because codegen errors are reported before it is consumed.
-        // Jump overflow has no originating span in CodegenError, so the end of
-        // the rejected body is its diagnostic anchor, not the parser cursor
-        // (which still points just past the last consumed token).
-        let end = self.input.peek()?;
-        let end_origin = end.origin();
-        let end_pos = end.start;
+        // The implicit return belongs to the block terminator.
+        let end_origin = self.input.peek()?.origin();
 
         // Copy upvalues to chunk
         finished.chunk.upvalues = finished.upvalues.iter().map(|(_, desc)| *desc).collect();
@@ -572,7 +566,9 @@ impl<'a> Parser<'a> {
             locals: finished.decls,
         };
         codegen::generate(&mut chunk, &function).map_err(|error| match error {
-            codegen::CodegenError::JumpTooFar => self.error_at(SyntaxError::JumpTooFar, end_pos),
+            codegen::CodegenError::JumpTooFar(origin) => {
+                self.error_at(SyntaxError::JumpTooFar, origin.start as usize)
+            }
             codegen::CodegenError::TooManyRegisters { count, origin } => self.error_at(
                 SyntaxError::TooManyRegisters { count },
                 origin.start as usize,

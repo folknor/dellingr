@@ -83,6 +83,9 @@ run|concat_empty|1|return table.concat({}, '')
 run|concat_empty_separator|1|return table.concat({}, 'x')
 run|concat_values|5|return table.concat({'a', 'b'}, '')
 run|concat_separator|5|return table.concat({'a', 'bb'}, ',')
+# Invalid indices prevent the numeric separator's rendering.
+failure|concat_invalid_start|0|return table.concat(_G, 7, false)
+failure|concat_invalid_end|0|return table.concat(_G, 7, 1, 1.5)
 # The constructor's charges; the joins are never reached.
 failure|concat_invalid_value|4|return table.concat({'a', false, 'bb'}, ',')
 # pin: a named value a specialized test reads through `pinned_cost`; the last

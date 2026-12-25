@@ -24,7 +24,7 @@
 //! return values check them in Lua.
 
 use dellingr::error::{
-    ErrorKind, ErrorValue, LibraryFunction, PatternErrorDetail, SyntaxError, TypeError,
+    ErrorKind, ErrorValue, LibraryFunction, PatternErrorDetail, SyntaxError, TokenKind, TypeError,
 };
 use dellingr::limits::{
     MAX_CHUNK_NESTING, MAX_METAMETHOD_DEPTH, MAX_NATIVE_CALL_DEPTH, MAX_SYNTAX_DEPTH, MAXCCALLS,
@@ -1504,31 +1504,86 @@ fn recursive_index_function_stops_at_the_native_call_limit() {
 /// of `MAX_SYNTAX_DEPTH`.
 #[test]
 fn deepest_nested_functions_parse_on_the_parse_test_stack() {
-    stack::on_stack("deepest_nested_functions", PARSE_TEST_STACK_BYTES, || {
-        let source = |depth: usize| {
+    // The dotted target is built before the child body is parsed. Its
+    // declaration retains that target across the entire child descent.
+    for (thread, declaration) in [
+        ("deepest_nested_functions", "local function f() "),
+        ("deepest_dotted_functions", "function a.b.c() "),
+    ] {
+        stack::on_stack(thread, PARSE_TEST_STACK_BYTES, move || {
+            check_syntax_depth(MAX_SYNTAX_DEPTH as usize - 3, |depth| {
+                format!(
+                    "local outer = 1 {}return outer{}",
+                    declaration.repeat(depth),
+                    " end".repeat(depth)
+                )
+            });
+        });
+    }
+}
+
+fn check_syntax_depth(deepest: usize, source: impl Fn(usize) -> String) {
+    let mut state = State::new();
+    Program::compile(source(deepest), None)
+        .and_then(|program| state.load(&program))
+        .unwrap_or_else(|error| panic!("depth {deepest} must compile and load: {error}"));
+    let error = Program::compile(source(deepest + 1), None)
+        .expect_err("one more level must exceed the syntax budget");
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::SyntaxError(SyntaxError::TooManySyntaxLevels)
+        ),
+        "depth {}: {error}",
+        deepest + 1
+    );
+}
+
+// Ordinary parentheses disappear from the tree. Each wrapper here costs
+// the same two syntax units but retains six precedence layers on each
+// recursive descent through code generation and tree destruction.
+#[test]
+fn mixed_precedence_fits_the_parse_test_stack() {
+    const OPEN: &str = "a or b and c < d .. e + f * (";
+    // Root statement list and leaf expression/unary cost three units.
+    // The if parser holds one additional unit across its condition.
+    for (thread, prefix, suffix, overhead) in [
+        ("precedence_return", "return ", "", 3),
+        ("precedence_if", "if ", " then end", 4),
+    ] {
+        let deepest = (MAX_SYNTAX_DEPTH as usize - overhead) / 2;
+        let source = move |depth: usize, last: char| {
             format!(
-                "local outer = 1 {}return outer{}",
-                "local function f() ".repeat(depth),
-                " end".repeat(depth)
+                "{prefix}{}x{}{last}{suffix}",
+                OPEN.repeat(depth),
+                ")".repeat(depth - 1)
             )
         };
-        let deepest = MAX_SYNTAX_DEPTH as usize - 3;
-        let mut state = State::new();
-        Program::compile(source(deepest), None)
-            .and_then(|program| state.load(&program))
-            .unwrap_or_else(|error| panic!("depth {deepest} must compile: {error}"));
-        let Err(error) = Program::compile(source(deepest + 1), None) else {
-            panic!("depth {} must be rejected", deepest + 1);
-        };
-        assert!(
-            matches!(
-                error.kind(),
-                ErrorKind::SyntaxError(SyntaxError::TooManySyntaxLevels)
-            ),
-            "depth {}: {error}",
-            deepest + 1
+        stack::on_stack(thread, PARSE_TEST_STACK_BYTES, move || {
+            check_syntax_depth(deepest, |depth| source(depth, ')'));
+        });
+
+        // Reject the outermost delimiter after building the entire inner
+        // expression, so the error path must drop that tree too.
+        stack::on_stack(
+            &format!("{thread}_drop"),
+            PARSE_TEST_STACK_BYTES,
+            move || {
+                let error = Program::compile(source(deepest, ']'), None)
+                    .expect_err("the final parenthesis is mismatched");
+                assert!(
+                    matches!(
+                        error.kind(),
+                        ErrorKind::SyntaxError(SyntaxError::ExpectedToken {
+                            expected: TokenKind::RParen,
+                            found,
+                        }) if found.as_slice() == b"]"
+                    ),
+                    "{error}"
+                );
+            },
         );
-    });
+    }
 }
 
 fn syntax_boundary(source: impl Fn(usize) -> String, locals_limit: bool) -> usize {

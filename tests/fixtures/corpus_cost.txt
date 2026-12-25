@@ -18,7 +18,7 @@ examples/calls/global.lua|c2dbedfee234dd0fef1acb770d658e5b|3003505
 examples/calls/handler_plain.lua|2f066e17b0ad05d27cfd931e03233d2b|31035
 examples/calls/handler_reentry.lua|af69e447940060c47dea77c97c889623|31037
 examples/calls/heap_leaves.lua|9842759c50eb11a2b9bf0679b344e153|1445706
-examples/calls/host_records.lua|6d707a7823d6642d3cc7b270ceec4322|338895
+examples/calls/host_records.lua|0d1e63bc11d5b1db28bb0fa83a7123c9|338895
 examples/calls/library_leaves.lua|70d4b2ae1fd0cf56753174fd5d0c3635|2048609
 examples/calls/local.lua|a7501780f964f3c13245cf3733b1e396|3003504
 examples/calls/loop_beside_closure.lua|7dcad64f975e95ca6305fb01738c91db|2107906

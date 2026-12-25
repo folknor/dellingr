@@ -56,20 +56,8 @@ Scope: `tables`.
 
 **Template selection affects next on never-live names.** For `local t = {a=nil,b=1,c=2,d=3,e=4} return next(t,'a')` the pinned nil slot gives 'b', 1. Writing the first field as `['a']=nil` disables the template and ordinary insertion of nil creates no slot, giving InvalidNextKey. Exhausting the chunk's template quota has the same effect. Templates preinstall dead keys, which mark_values and snapshot_view retain. This is a surprise outside the guarantee for previously live controls. I found no promise that never-live controls must work. Treat changing it as replay-visible.
 
-## STORE-006 - A string step in walk_index leaves an unusable method-cache candidate
-
-Scope: `tables`.
-
-In State::walk_index a string handler clears route_fill but leaves method_fill set. With `setmetatable({}, {__index = 'x'}).upper` the string step can lead to a raw hit in the string library. The method entry then records the original metatable and the library as though the original __index held that table. cached_method_at correctly rejects this entry because the field holds a string. Repeated lookups can keep filling an unusable entry and displace useful ones. Clear the direct method candidate when traversing a string. I found no incorrect cached answer here.
-
 ## STORE-007 - The sweep's consistency comment does not hold across an unwind
 
 Scope: `heap`.
 
 **Sweep unwind wording.** `Occupancy::sweep` clears all dead bits in a word before calling `free` for its first dead slot. With two dead slots in that word, a panic in the first callback leaves the second payload and odd version in place, absent from the bitmap and free list. `Arena::get` still resolves it while enumeration skips it. The comment's consistency statement is too broad if read as unwind recovery for the pool. I found no ordinary host callback inside the production sweep. If recovery is desired, commit one vacancy at a time or guarantee abandonment on unwind. Otherwise narrow the comment to bitmap consistency alone.
-
-## STORE-008 - Arena::reserve does not reserve the occupancy storage
-
-Scope: `heap`.
-
-**Reservation wording.** `Arena::reserve` reserves the payload vector only. Its promise of additional insertions without reallocation does not extend to `Occupancy::grow`, which can resize three more vectors on the first insert or at a word boundary. This matters when interpreting `reserve_stdlib_capacity`. Either specify the payload-only guarantee or reserve the corresponding bitmap capacity too.

@@ -1,4 +1,4 @@
-use super::super::ast::Place;
+use super::super::ast::{Place, PlaceKind};
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -66,10 +66,13 @@ impl<'a> Parser<'a> {
     /// found by following upvalue descriptors outward, is then captured by
     /// reference.
     pub(super) fn mark_written(&mut self, place: &Place) {
-        let (mut level, mut desc) = match *place {
-            Place::Local(reg) => (self.funcs.current_level(), UpvalueDesc::Local(reg)),
-            Place::Upval(index) => (self.funcs.current_level(), UpvalueDesc::Upvalue(index)),
-            Place::Global(_) | Place::Builtin(_) | Place::Field { .. } | Place::Index { .. } => {
+        let (mut level, mut desc) = match place.kind {
+            PlaceKind::Local(reg) => (self.funcs.current_level(), UpvalueDesc::Local(reg)),
+            PlaceKind::Upval(index) => (self.funcs.current_level(), UpvalueDesc::Upvalue(index)),
+            PlaceKind::Global(_)
+            | PlaceKind::Builtin(_)
+            | PlaceKind::Field { .. }
+            | PlaceKind::Index { .. } => {
                 return;
             }
         };

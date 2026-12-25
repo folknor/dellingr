@@ -852,6 +852,11 @@ impl GcHeap {
         table
     }
 
+    /// Numeric loops keep the receiver paired with the slot: `resolve_sites`
+    /// filters cache hits by handle, and `record_slot` renews by key on a
+    /// different receiver. Only live value overwrites intervene. A position
+    /// shared across layouts alone cannot justify calling this method.
+    ///
     /// Overwrite live `slot` of table `ptr` with non-nil `val`
     /// ([`Table::store_slot`]), without retiring inherited routes and
     /// without the editor's classification: the caller has already proved
@@ -874,7 +879,8 @@ impl GcHeap {
         Self::live_table_mut(&mut self.tables, ptr).store_slot(slot, val)
     }
 
-    /// Validate a cached field position and overwrite it with one arena read.
+    /// `try_set_field_cached` checks the entry's table against `ptr` first.
+    /// Validate its version and overwrite it with one arena read.
     /// The same route and key guarantees as `overwrite_live_slot` apply.
     #[inline(always)]
     pub(super) fn overwrite_cached_slot(
@@ -885,7 +891,7 @@ impl GcHeap {
         val: Val,
     ) -> Option<SlotRef> {
         let table = Self::live_table_mut(&mut self.tables, ptr);
-        let slot = if table.slot_is_current(slot) {
+        let slot = if table.slot_version_matches(slot) {
             slot
         } else {
             table.renew_slot(slot, key)?.0

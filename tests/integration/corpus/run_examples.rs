@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use dellingr::{COST_MODEL_VERSION, Program};
 
+use super::{check_list, require_build};
 use crate::support::corpus_cost_golden as corpus_cost;
 #[cfg(not(feature = "hotpath"))]
 use crate::support::process::ReferenceLua;
@@ -332,14 +333,63 @@ fn diff_transcripts_parse_exactly() {
     );
 }
 
+/// The manual comparison, `scripts/diff_test.py`, reads transcripts with its
+/// own Python port of `oracle`; `scripts/test_manual_tools.py` runs it over
+/// the same cases, so neither reader can drift from the other on them.
+#[test]
+fn shared_transcript_cases_read_alike_in_both_tools() {
+    let cases = include_str!("../../../examples/tools/transcripts.toml")
+        .parse::<toml::Table>()
+        .expect("examples/tools/transcripts.toml is valid TOML");
+    let section = |name: &str| {
+        let table = cases[name].as_table().expect("each section is a table");
+        assert!(!table.is_empty(), "no {name} cases");
+        table
+    };
+    for (source, expected) in section("valid") {
+        let expected = expected.as_str().expect("a transcript is a string");
+        match oracle(source) {
+            Ok(Oracle::Transcript(bytes)) => assert_eq!(bytes, expected.as_bytes(), "{source:?}"),
+            Ok(Oracle::References) => panic!("expected a transcript for {source:?}"),
+            Err(error) => panic!("expected a transcript for {source:?}: {error}"),
+        }
+    }
+    for (name, source) in section("unmarked") {
+        let source = source.as_str().expect("a source is a string");
+        assert!(matches!(oracle(source), Ok(Oracle::References)), "{name}");
+    }
+    for (name, source) in section("invalid") {
+        let source = source.as_str().expect("a source is a string");
+        assert!(oracle(source).is_err(), "{name} should be refused");
+    }
+}
+
 /// Runs one example through the CLI and through both references, and judges
 /// it. `display` is its repository-relative path. Every process is started
 /// only while the deadline has not passed.
 fn check_example(display: &str, path: &Path, deadline: Deadline) -> Result<(), String> {
     let source = fs::read_to_string(path)
         .map_err(|error| format!("{display}: could not read source: {error}"))?;
-    let oracle = oracle(&source).map_err(|error| format!("{display}: {error}"))?;
-    let defines_bench = defines_global_bench(&source);
+    let verdict = judge_example(display, path, deadline, &source);
+    // Each interpreter opens the path independently. Diagnose a concurrent
+    // edit even if it already caused a cost or transcript mismatch. An edit
+    // reverted before this read is invisible to this check.
+    let after =
+        fs::read(path).map_err(|error| format!("{display}: could not reread source: {error}"))?;
+    if after != source.as_bytes() {
+        return Err(format!("{display}: source changed during the corpus run"));
+    }
+    verdict
+}
+
+fn judge_example(
+    display: &str,
+    path: &Path,
+    deadline: Deadline,
+    source: &str,
+) -> Result<(), String> {
+    let oracle = oracle(source).map_err(|error| format!("{display}: {error}"))?;
+    let defines_bench = defines_global_bench(source);
 
     // `capture` starts nothing once the deadline has passed. Without `--quiet`
     // the CLI reports `Cost used: N` on stderr, which the corpus cost golden
@@ -493,24 +543,38 @@ fn corpus_cost_regeneration_refuses_unversioned_drift() {
 /// one, so a lost marker cannot unfreeze a released version.
 #[test]
 fn changelog_names_released_cost_models() {
-    let models = corpus_cost::changelog_cost_models(include_str!("../../../CHANGELOG.md"))
+    let changelog = include_str!("../../../CHANGELOG.md");
+    let models = corpus_cost::changelog_cost_models(changelog)
         .expect("CHANGELOG.md declares its cost models");
-    assert!(models.released.contains(&8), "{models:?}");
-    let unreleased = "# Changelog\n\n## [Unreleased]\n\n`COST_MODEL_VERSION` is 10 (was 9)\n";
-    let parsed =
-        |releases: &str| corpus_cost::changelog_cost_models(&format!("{unreleased}{releases}"));
-    assert_eq!(
-        parsed("\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is 9.\n\n## [0.4.0] - x\n\nold\n"),
-        Ok(corpus_cost::ChangelogCostModels {
-            unreleased: vec![10],
-            released: vec![9],
-        })
-    );
-    assert!(
-        parsed("\n## [0.6.0] - x\n\nno marker\n\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is 9.\n")
-            .is_err()
-    );
-    assert!(parsed("\n## [0.5.0] - x\n\n`COST_MODEL_VERSION` is nine.\n").is_err());
+    assert_eq!(models.unreleased, [COST_MODEL_VERSION]);
+    assert_eq!(models.released, [9, 8, 8, 8, 5]);
+
+    let shipped = "`COST_MODEL_VERSION` is 9 (was 8)";
+    for (original, replacement) in [
+        (shipped, "`COST_MODEL_VERSION` is 8oops"),
+        (shipped, "`COST_MODEL_VERSION` is 9oops"),
+        (shipped, "`COST_MODEL_VERSION` is 9.1"),
+        (shipped, "`COST_MODEL_VERSION` is 8"),
+        (shipped, "no declaration"),
+        ("## [0.8.0]", "### [0.8.0]"),
+        ("## [0.7.1]", "## [0.7.0]"),
+        ("## [0.5.0]", "### [0.5.0]"),
+        ("## [Unreleased]", "## [Unreleased]\n## [Unreleased]"),
+        (
+            "## [Unreleased]",
+            "## [Unreleased]\n`COST_MODEL_VERSION` is 9.",
+        ),
+    ] {
+        let edited = changelog.replacen(original, replacement, 1);
+        assert!(
+            changelog != edited,
+            "missing changelog fragment {original:?}"
+        );
+        assert!(
+            corpus_cost::changelog_cost_models(&edited).is_err(),
+            "accepted {original:?} replaced with {replacement:?}"
+        );
+    }
 }
 
 /// The failure of a process whose capture was cut short.
@@ -674,21 +738,6 @@ fn first_difference(label: &str, ours: &[u8], theirs: &[u8]) -> String {
     )
 }
 
-/// A string list in a `[[check]]` entry, if the key is present.
-fn check_list<'a>(check: &'a toml::Table, key: &str) -> Option<Vec<&'a str>> {
-    check.get(key).map(|value| {
-        value
-            .as_array()
-            .unwrap_or_else(|| panic!("brokkr.toml [[check]] {key} should be a list"))
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .unwrap_or_else(|| panic!("brokkr.toml [[check]] {key} should hold strings"))
-            })
-            .collect()
-    })
-}
-
 /// What decides which build a `[[check]]` entry tests: its features (as a
 /// set), defaults, profile, test-target selection, environment, rustflags,
 /// compilation target and feature unification as written. brokkr's `auto`
@@ -804,6 +853,16 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             .get("name")
             .and_then(toml::Value::as_str)
             .expect("brokkr.toml [[check]] entries have names");
+        match name {
+            "default" | "default-corpus" => {
+                require_build(check, "dev", &["bench-harness"]);
+            }
+            "snapshot" | "snapshot-corpus" => {
+                require_build(check, "dev", &["bench-harness", "snapshot"]);
+            }
+            "release-corpus" => require_build(check, "release", &[]),
+            _ => {}
+        }
         let skip = check_list(check, "skip").unwrap_or_default();
         let only = check_list(check, "only");
         let doc_only = check.get("doc_only").and_then(toml::Value::as_bool) == Some(true);
@@ -821,7 +880,6 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             instrumented += 1;
             assert!(runs_integration && skip.is_empty());
             assert_eq!(only.as_deref(), Some([numeric.as_str()].as_slice()));
-            assert_eq!(check_list(check, "features"), Some(vec!["cost-fold-cap"]));
             assert!(check.get("parallel").is_some_and(toml::Value::is_table));
             continue;
         }

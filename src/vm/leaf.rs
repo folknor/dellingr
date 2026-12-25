@@ -20,10 +20,9 @@
 //! - Anything off a leaf's success path (a missing or ill-typed argument, an
 //!   empty `math.random` interval, a `tonumber` base) declines before any side
 //!   effect, and the callback runs and raises its own error.
-//! - A leaf whose call makes several events (`table.insert`, `table.remove`,
-//!   `table.pack`) commits only when the budget admits all of them at once,
-//!   where admitting them together is what admitting each in turn does;
-//!   otherwise it declines and the callback charges event by event.
+//! - A raw shift uses the callback's admission and storage path, including
+//!   on a clipped budget or growth error. A pack commits only when all
+//!   its events fit together, otherwise the callback admits them in order.
 //! - A committed leaf takes the callback's steps in the callback's order: the
 //!   entry interrupt poll `invoke_rust_fn` takes, then its charge (as
 //!   `State::charge`, whose poison and environment checks cannot fail while
@@ -398,22 +397,8 @@ impl State {
             }
         };
         let value = self.stack[idx + n];
-        // The callback's events: an append's `Add` and its write, or one
-        // write per shifted element plus the value's.
-        let cost = if n == 2 {
-            self.cost
-                .cost(Charge::Add, 1)
-                .saturating_add(self.cost.cost(Charge::TableWrite, 1))
-        } else {
-            self.cost
-                .cost(Charge::TableWrite, (len + 1 - pos) as u64 + 1)
-        };
-        if !self.enter_leaf_events(cost)? {
-            return Ok(None);
-        }
-        self.heap
-            .edit_table(ptr)
-            .array_insert_at_len(pos, len, value)?;
+        self.enter_leaf((n == 2).then_some(Charge::Add))?;
+        self.raw_shift(ptr, pos, len, Some(value))?;
         self.stack.truncate(idx);
         Ok(Some(0))
     }
@@ -440,17 +425,10 @@ impl State {
                 _ => return Ok(None),
             },
         };
-        let shifted = if (1..=len).contains(&pos) {
-            len - pos
-        } else {
-            0
-        };
-        if !self.enter_leaf_events(self.cost.cost(Charge::TableWrite, shifted as u64 + 1))? {
-            return Ok(None);
-        }
+        self.enter_leaf(None)?;
         self.stack.truncate(idx + 2);
         self.check_stack_space_at(idx + 1, 1)?;
-        let removed = self.heap.edit_table(ptr).array_remove_at_len(pos, len)?;
+        let removed = self.raw_shift(ptr, pos, len, None)?;
         self.stack[idx] = removed;
         self.stack.truncate(idx + 1);
         Ok(Some(1))

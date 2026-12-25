@@ -266,6 +266,13 @@ struct BytecodeRuntime {
 }
 
 impl BytecodeRuntime {
+    #[cfg(feature = "snapshot")]
+    fn literal_ptrs(&self) -> impl Iterator<Item = StringPtr> + '_ {
+        self.literals
+            .iter()
+            .map(|literal| literal.as_string_ptr().expect("chunk literals are strings"))
+    }
+
     /// The prototype of constructor template `template`, built from this
     /// runtime's literals on the template's first execution.
     #[inline]
@@ -361,6 +368,10 @@ pub struct State<Tail: ?Sized = [()]> {
     /// State-local runtime data, keyed by the address of the Bytecode
     /// allocation each runtime pins.
     bytecode_caches: IndexMap<usize, Arc<BytecodeRuntime>>,
+    /// Only the final load collection waits for closure tracing before
+    /// rooting literals. Dead setup chunks must leave no string identities.
+    #[cfg(feature = "snapshot")]
+    defer_chunk_literals: bool,
     /// Environments suspended by `with_restricted_env`, innermost last.
     /// Host-held, like `stack`: non-empty while a host callback runs inside
     /// a restricted environment, refused by a snapshot.
@@ -427,9 +438,8 @@ pub struct State<Tail: ?Sized = [()]> {
     /// These values deliberately are not GC roots; every collection drops the
     /// entries of values it freed, so a later allocation cannot alias an
     /// identity belonging to a freed value.
-    // Insertion order is serialized. Do not prune outside gc_collect: changing
-    // which entries remain must not change snapshot traversal order. With GC
-    // disabled, entries grow with observed objects, just as the heap does.
+    // Saves sort by rendered id. With GC disabled, entries grow with
+    // observed objects, just as the heap does.
     pub(super) format_pointer_ids: IndexMap<PointerIdKey, u64>,
     pub(super) next_format_pointer_id: u64,
     /// Every Rust function a value of this State can hold: the standard
@@ -669,6 +679,8 @@ impl State {
             in_flight: InFlight::new(),
             heap,
             bytecode_caches: IndexMap::default(),
+            #[cfg(feature = "snapshot")]
+            defer_chunk_literals: false,
             suspended_envs: Vec::new(),
             upvalue_pool: UpvaluePool::new(),
             cost: CostState::new(costing),
@@ -843,17 +855,11 @@ impl State {
     }
 
     /// How many of `units` one-unit charges of `charge`
-    /// ([`State::charge_units`]) the budget admits, charging those. A site
-    /// that performs its writes one by one up to that prefix and then fails
-    /// with [`State::budget_exceeded_error`] matches the hand-written loop's
-    /// effects.
-    pub(crate) fn charge_units_admitted(&mut self, charge: Charge, units: u64) -> Result<u64> {
-        self.check_usable()?;
-        Ok(self.charge_run(charge, units))
-    }
-
-    /// [`State::charge_units_admitted`] without the usability check, for a
-    /// library site inside a running call (raw `table.move`).
+    /// ([`State::charge_units`]) the budget admits, charging those. For the
+    /// raw table writes, inside a running call, so without the usability
+    /// check: a shift settles the writes it reached, an interrupted
+    /// `table.move` its affordable remainder. `State::admitted_writes` is the
+    /// same prefix without the charge.
     pub(crate) fn charge_run(&mut self, charge: Charge, units: u64) -> u64 {
         let w = self.cost.weight(charge);
         self.cost.fuel.charge_run(units, w)
@@ -1320,11 +1326,9 @@ impl State {
     }
 
     /// Drop state-local runtime entries which no reachable closure, active
-    /// frame, or pending closure shell can use. Removing an entry after roots
-    /// were marked leaves its literals alive for one extra GC. Sweeping caches
-    /// before marking would reclaim them sooner; collection timing is not a
-    /// cross-version contract (`docs/determinism.md`), so that is allowed as
-    /// a called-out change.
+    /// frame, or pending closure shell can use. Ordinary collections mark
+    /// literals first, leaving them alive for one extra GC. At the end of
+    /// snapshot load only, mark the retained bundles' literals here instead.
     ///
     /// `live` arrives holding what the root visit retained
     /// (`GcRoot::ActiveChunk` trees and `GcRoot::PendingChunk` entries). The
@@ -1375,6 +1379,17 @@ impl State {
         // for the next collection.
         self.bytecode_caches
             .retain(|identity, runtime| runtime.caches.take_reached() || trees.contains(identity));
+        #[cfg(feature = "snapshot")]
+        if self.defer_chunk_literals {
+            // Strings have no outgoing edges, so this cannot discover a
+            // further closure or require another worklist drain.
+            for ptr in self
+                .chunk_runtimes()
+                .flat_map(BytecodeRuntime::literal_ptrs)
+            {
+                self.heap.mark_string(ptr);
+            }
+        }
     }
 
     /// Clear every runtime cache entry that names an object the sweep freed
@@ -1399,7 +1414,7 @@ impl State {
     /// runtime is the cached runtime for its bytecode. The cache prune and
     /// the mark phase both rely on it: the prune reaches a closure's caches
     /// only through the map, and marking roots a runtime's literals only
-    /// through it (`GcRoot::ChunkLiterals`), never per closure.
+    /// through it (`chunk_runtimes`), never per closure.
     #[cfg(debug_assertions)]
     fn check_closure_runtimes(&self) {
         for closure in self.heap.closures() {

@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::{check_list, require_build};
+
 fn tests_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
 }
@@ -59,11 +61,20 @@ fn test_sources() -> Vec<(PathBuf, String)> {
 /// literals emptied, keeping every newline, so the checks below see only code
 /// and line numbers still match.
 fn code_only(source: &str) -> String {
+    scan_source(source, |_, _| {})
+}
+
+/// Report actual line comments with their zero-based source lines while
+/// blanking literals and comments in the same pass.
+fn scan_source(source: &str, mut comment: impl FnMut(usize, &str)) -> String {
+    let mut line = 0;
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(character) = rest.chars().next() {
         let (consumed, kept) = if rest.starts_with("//") {
-            (rest.find('\n').unwrap_or(rest.len()), " ".to_owned())
+            let length = rest.find('\n').unwrap_or(rest.len());
+            comment(line, &rest[..length]);
+            (length, " ".to_owned())
         } else if rest.starts_with("/*") {
             let length = block_comment_length(rest);
             (length, format!(" {}", newlines(&rest[..length])))
@@ -77,6 +88,7 @@ fn code_only(source: &str) -> String {
         } else {
             (character.len_utf8(), character.to_string())
         };
+        line += kept.matches('\n').count();
         out.push_str(&kept);
         rest = &rest[consumed..];
     }
@@ -507,6 +519,36 @@ fn no_dead_code_allowances_or_file_level_gates() {
     }
 }
 
+const JUSTIFICATION: &str = "// process-global:";
+
+fn marked_source(source: &str) -> (String, BTreeSet<usize>) {
+    let mut marked = BTreeSet::new();
+    let code = scan_source(source, |line, comment| {
+        if let Some(reason) = comment.strip_prefix(JUSTIFICATION)
+            && !reason.trim().is_empty()
+        {
+            marked.insert(line);
+            marked.insert(line + 1);
+        }
+    });
+    (code, marked)
+}
+
+#[test]
+fn process_global_marker_requires_a_line_comment_with_a_reason() {
+    let (_, marked) = marked_source(
+        r##"let text = "// process-global: literal";
+let raw = r#"// process-global: raw"#;
+/* // process-global: nested */
+// process-global:
+// process-global: isolated thread
+use_state();
+use_state(); // process-global: restored before return
+"##,
+    );
+    assert_eq!(marked, BTreeSet::from([4, 5, 6, 7]));
+}
+
 /// The integration suites share one process, and outside brokkr its tests
 /// run on parallel threads. Each construct below can carry state from one
 /// test to another, so each use needs a `// process-global:` comment on its
@@ -528,20 +570,17 @@ fn process_global_constructs_are_marked() {
         concat!("global_", "asm"),
         concat!("_mm_set", "csr"),
     ];
-    let justification = concat!("// process", "-global:");
     for (relative_path, source) in test_sources() {
-        let raw_lines: Vec<&str> = source.lines().collect();
-        for (index, line) in code_only(&source).lines().enumerate() {
+        let (code, marked) = marked_source(&source);
+        for (index, line) in code.lines().enumerate() {
             let flagged =
                 has_static_keyword(line) || tokens(line).any(|word| flagged_tokens.contains(&word));
             if !flagged {
                 continue;
             }
-            let marked = raw_lines[index].contains(justification)
-                || (index > 0 && raw_lines[index - 1].contains(justification));
             assert!(
-                marked,
-                "tests/{}:{}: process-wide state needs a `{justification}` comment",
+                marked.contains(&index),
+                "tests/{}:{}: process-wide state needs a `{JUSTIFICATION}` comment with a reason",
                 relative_path.display(),
                 index + 1
             );
@@ -549,20 +588,63 @@ fn process_global_constructs_are_marked() {
     }
 }
 
-/// Curated check shapes filter tests by substring, or run whole selected
-/// targets. Each filter must select an existing test, and feature gates on
-/// matched tests identify the families that the shape must keep selected.
+/// Source supplies the obligations, never evidence that a test runs.
+/// Give every required test its own full-path filter. brokkr checks each
+/// filter against the selected binaries' runnable libtest lists for that
+/// build (brokkr man test-lanes dead-filters). A module prefix would let
+/// an ungated sibling keep the filter live after a differential vanished.
+/// Even full paths are substring filters across the selected targets.
+/// Only brokkr has the compiled inventory to check exact (target, name) pairs.
 #[test]
 fn curated_check_filters_select_existing_feature_gated_tests() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let document = crate::support::brokkr_config();
-    let checks = document
-        .get("check")
-        .and_then(toml::Value::as_array)
+    assert_eq!(document["test"]["debug"].as_bool(), Some(true));
+    let checks = document["check"]
+        .as_array()
         .expect("brokkr.toml should list check shapes");
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|entry| entry.get("curated").and_then(toml::Value::as_bool) == Some(true))
+            .count(),
+        5,
+        "give each curated sweep an explicit test family or target below"
+    );
+    let curated = |name: &str, features: &[&str], lib: bool, targets: &[&str]| {
+        let check = checks
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(name))
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| panic!("missing curated sweep {name}"));
+        assert_eq!(check["curated"].as_bool(), Some(true), "{name}");
+        require_build(check, "dev", features);
+        assert_eq!(check["profile_required"].as_bool(), Some(true), "{name}");
+        assert_eq!(check["lib_tests"].as_bool(), Some(lib), "{name}");
+        assert_eq!(
+            check_list(check, "tests").unwrap_or_default(),
+            targets,
+            "{name}"
+        );
+        assert!(
+            !check.contains_key("skip"),
+            "{name} must run its whole family"
+        );
+        assert!(
+            check
+                .get("harness")
+                .is_none_or(|harness| harness.as_str() == Some("libtest")),
+            "{name} needs libtest's unfiltered listing"
+        );
+        check_list(check, "only")
+    };
 
     let mut sources = Vec::new();
-    collect_rust_files(&manifest_dir.join("src"), &mut sources);
+    let src = manifest_dir.join("src");
+    collect_rust_files(&src, &mut sources);
+    let cli = src.join("main.rs");
+    let bins = src.join("bin");
+    sources.retain(|path| path != &cli && !path.starts_with(&bins));
     collect_rust_files(&manifest_dir.join("tests/integration"), &mut sources);
     let mut gated_modules = Vec::new();
     for source_path in &sources {
@@ -605,126 +687,73 @@ fn curated_check_filters_select_existing_feature_gated_tests() {
         false,
     );
 
-    for check in checks
+    // The instrumentation shape also compiles snapshot and math sweeps.
+    // Only fault-injection tests belong to this lane, in both targets.
+    let faults = curated(
+        "instrumentation-faults",
+        &[
+            "bench-harness",
+            "crmath-sweeps",
+            "fault-injection",
+            "hotpath",
+            "hotpath-alloc",
+            "snapshot",
+        ],
+        true,
+        &["integration"],
+    );
+    let mut required = family(&tests, "fault-injection", true);
+    required.extend(family(&tests, "fault-injection", false));
+    require_filters(faults, &required);
+    require_filters(
+        curated(
+            "cost-fold-cap-differential",
+            &["cost-fold-cap"],
+            false,
+            &["integration"],
+        ),
+        &family(&tests, "cost-fold-cap", false),
+    );
+    require_filters(
+        curated(
+            "native-call-coverage",
+            &["native-call-trace"],
+            false,
+            &["native_stack"],
+        ),
+        &family(&native_tests, "native-call-trace", false),
+    );
+    // The cache differential runs the whole library. The numeric sweep
+    // shares the cap's instrumentation but owns a separate module selector,
+    // checked with the other numeric lanes in run_examples.
+    assert!(
+        curated(
+            "inline-cache-differential",
+            &["disable-inline-caches", "snapshot"],
+            true,
+            &[],
+        )
+        .is_none()
+    );
+    assert!(curated("numeric-paths", &["cost-fold-cap"], false, &["integration"]).is_some());
+}
+
+fn family<'a>(tests: &'a [ScannedTest], feature: &str, library: bool) -> BTreeSet<&'a str> {
+    let paths: BTreeSet<_> = tests
         .iter()
-        .filter(|check| check.get("curated").and_then(toml::Value::as_bool) == Some(true))
-    {
-        let name = check
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .expect("curated check shapes should have names");
-        // Unset (the `[test] debug` default) or pinned to dev; the debug-only
-        // shapes pin it with `profile_required` so `--release` skips them.
-        assert!(
-            check
-                .get("profile")
-                .is_none_or(|profile| profile.as_str() == Some("dev"))
-                && document
-                    .get("test")
-                    .and_then(|settings| settings.get("debug"))
-                    .and_then(toml::Value::as_bool)
-                    == Some(true),
-            "curated check shape `{name}` must use the default dev profile"
-        );
-        let selects_targets = check.get("lib_tests").and_then(toml::Value::as_bool) == Some(true)
-            || check.get("tests").is_some();
-        // A curated shape narrows by name, or runs whole selected targets
-        // (`inline-cache-differential` runs every library test under its
-        // feature); with no name filter every test of those targets runs, so
-        // no feature-gated family can fall out of it.
-        let Some(only) = check.get("only") else {
-            assert!(
-                selects_targets,
-                "curated check shape `{name}` should list only filters or select its targets"
-            );
-            continue;
-        };
-        let filters = only
-            .as_array()
-            .unwrap_or_else(|| panic!("curated check shape `{name}` only filters should be a list"))
-            .iter()
-            .map(|filter| {
-                let filter = filter.as_str().unwrap_or_else(|| {
-                    panic!("curated check shape `{name}` filters should be strings")
-                });
-                assert!(
-                    !filter.is_empty(),
-                    "curated check shape `{name}` should not have an empty only filter"
-                );
-                filter
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            !filters.is_empty(),
-            "curated check shape `{name}` should list at least one only filter"
-        );
+        .filter(|test| test.is_library == library && test.features.contains(feature))
+        .map(|test| test.path.as_str())
+        .collect();
+    assert!(!paths.is_empty(), "no {feature} tests (library={library})");
+    paths
+}
 
-        let shape_features = check
-            .get("features")
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|feature| {
-                feature.as_str().unwrap_or_else(|| {
-                    panic!("curated check shape `{name}` features should be strings")
-                })
-            })
-            .collect::<BTreeSet<_>>();
-        let includes_library = check.get("lib_tests").and_then(toml::Value::as_bool) == Some(true);
-        let includes_integration = check
-            .get("tests")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|targets| {
-                targets
-                    .iter()
-                    .any(|target| target.as_str() == Some("integration"))
-            });
-        let includes_native_stack = check
-            .get("tests")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|targets| {
-                targets
-                    .iter()
-                    .any(|target| target.as_str() == Some("native_stack"))
-            });
-        let shape_tests = tests
-            .iter()
-            .filter(|test| {
-                if test.is_library {
-                    includes_library
-                } else {
-                    includes_integration
-                }
-            })
-            .chain(native_tests.iter().filter(|_| includes_native_stack))
-            .collect::<Vec<_>>();
-        for filter in &filters {
-            assert!(
-                shape_tests.iter().any(|test| test.path.contains(filter)),
-                "curated check shape `{name}` only filter `{filter}` does not match a test in its selected targets"
-            );
-        }
-
-        let selected_features = shape_tests
-            .iter()
-            .filter(|test| filters.iter().any(|filter| test.path.contains(filter)))
-            .flat_map(|test| test.features.iter())
-            .filter(|feature| shape_features.contains(feature.as_str()))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-
-        for test in shape_tests.iter().filter(|test| {
-            test.features
-                .iter()
-                .any(|feature| selected_features.contains(feature))
-        }) {
-            assert!(
-                filters.iter().any(|filter| test.path.contains(filter)),
-                "feature-gated test `{}` is not selected by curated check shape `{name}` `only` filters",
-                test.path
-            );
-        }
-    }
+fn require_filters(filters: Option<Vec<&str>>, required: &BTreeSet<&str>) {
+    let selected: BTreeSet<_> = filters
+        .expect("a filtered family has an only list")
+        .into_iter()
+        .collect();
+    assert_eq!(&selected, required, "each gated test needs its own filter");
 }
 
 /// The Rust module path represented by a source file in `src/` or

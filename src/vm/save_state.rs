@@ -976,6 +976,11 @@ impl<'a> SaveBuilder<'a> {
                 self.string_id(ptr)?;
             }
         }
+        // The interner can still return an otherwise unreachable string
+        // until GC. Its weak id alone must not pull its bytes into a save:
+        // that would also capture rendered strings private to host anchors.
+        // Rebuilding such a string before the next ordinary collection can
+        // therefore yield a different id after load (docs/save-state.md).
         let pointer_ids = self.state.format_pointer_ids.clone();
         let mut format_pointer_ids = Vec::new();
         for (key, id) in pointer_ids {
@@ -1800,9 +1805,17 @@ fn materialize_payload(
     let bytecode = materialize_bytecode(&payload)?;
     let payload = payload.into_inner();
 
+    // A saved string without a rendered id is authoritative too. Setup
+    // may have rendered the same bytes before the original collected and
+    // re-interned them. Interning on load aliases those two lifetimes.
+    // Discard setup's entry for every saved string and instantiated
+    // literal. The merge sorts conflicts by id, so swap removal is safe.
+    let mut setup_pointer_ids = std::mem::take(&mut state.format_pointer_ids);
     let mut strings = Vec::with_capacity(payload.strings.len());
     for bytes in &payload.strings {
-        strings.push(state.heap.no_gc_allocator().alloc_string(bytes));
+        let ptr = state.heap.no_gc_allocator().alloc_string(bytes);
+        setup_pointer_ids.swap_remove(&PointerIdKey::String(ptr));
+        strings.push(ptr);
     }
 
     // Rebuild every runtime bundle the saving State held, nested chunks
@@ -1818,7 +1831,12 @@ fn materialize_payload(
                 SaveLocation::Bytecode,
             )
         })?;
-        state.resolve_bytecode_runtime_no_gc(bc);
+        let runtime = state.resolve_bytecode_runtime_no_gc(bc);
+        if !setup_pointer_ids.is_empty() {
+            for ptr in runtime.literal_ptrs() {
+                setup_pointer_ids.swap_remove(&PointerIdKey::String(ptr));
+            }
+        }
     }
 
     let mut upvalues = Vec::with_capacity(payload.upvalues.len());
@@ -1974,9 +1992,14 @@ fn materialize_payload(
     }
     // Saved identities take precedence over the ones setup rendered: a value
     // the save records keeps its saved id, which is the replay contract.
-    let setup_pointer_ids = std::mem::replace(&mut state.format_pointer_ids, format_pointer_ids);
+    state.format_pointer_ids = format_pointer_ids;
     state.reset_in_flight();
+    // An ordinary collection grants discarded runtimes one last cycle
+    // of literal retention. That would revive setup's retired string ids
+    // just before the merge. Trace closures and prune runtimes first.
+    state.defer_chunk_literals = true;
     state.gc_collect();
+    state.defer_chunk_literals = false;
     merge_setup_pointer_ids(state, setup_pointer_ids, &seen_pointer_ids);
     Ok(())
 }
@@ -2160,7 +2183,7 @@ fn merge_setup_pointer_ids(
             continue;
         }
         if saved_ids.contains(&id) {
-            rekey.push(key);
+            rekey.push((id, key));
             continue;
         }
         // Setup's own counter kept `id` below u64::MAX.
@@ -2169,7 +2192,8 @@ fn merge_setup_pointer_ids(
         }
         state.format_pointer_ids.insert(key, id);
     }
-    for key in rekey {
+    rekey.sort_unstable_by_key(|(id, _)| *id);
+    for (_, key) in rekey {
         let id = state.next_format_pointer_id;
         let Some(next) = id.checked_add(1) else {
             break;

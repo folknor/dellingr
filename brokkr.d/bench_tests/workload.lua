@@ -32,7 +32,7 @@ test("wall records the harness report and returns the workload verdict", functio
         "harness diagnostic\n" .. kvs)
     if r.outcome ~= "completed" then error(r.reason or r.outcome) end
     if r.verdict ~= verdict then error("wrong workload verdict") end
-    if r.record.warm_avg_cost ~= 123 or r.record.target ~= target then
+    if r.record.warm_total_cost ~= 2460 or r.record.warm_iterations ~= 20 or r.record.target ~= target then
         error("wrong workload record")
     end
     if r.calls[1].argv[1] ~= target
@@ -41,15 +41,17 @@ test("wall records the harness report and returns the workload verdict", functio
     end
 end)
 
-test("a workload with a since floor is refused before it on a preflight", function()
-    local r = run {
-        bench = "wall",
-        params = { "--workload", "host_records" },
-        since = { ["221a609"] = false },
-    }
-    if r.stage ~= "preflight" or r.outcome ~= "refused"
-        or not string.find(r.reason or "", "needs a harness from 221a609", 1, true) then
-        error(r.reason or r.outcome)
+test("both host record scales refuse scalar callers before the batch floor", function()
+    for _, bench in ipairs({"wall", "kernel"}) do
+        local r = run {
+            bench = bench,
+            params = { "--workload", "host_records" },
+            since = { ["8db1c49"] = false },
+        }
+        if r.stage ~= "preflight" or r.outcome ~= "refused"
+            or not string.find(r.reason or "", "needs a harness from 8db1c49", 1, true) then
+            error(r.reason or r.outcome)
+        end
     end
 end)
 
@@ -58,7 +60,7 @@ local function records(result)
     return run {
         bench = "wall",
         params = { "--workload", "host_records" },
-        since = { ["221a609"] = true },
+        since = { ["8db1c49"] = true },
         calls = {{
             stdout = "bench/host_records: true\n",
             stderr = metrics .. "target=" .. path .. "\n" .. result,
@@ -80,9 +82,30 @@ test("a stable but wrong record aggregate fails the wall", function()
     end
 end)
 
-test("wall refuses a report without warm_avg_cost", function()
+test("wall requires the legacy average only on legacy reports", function()
     expect_failure(verdict .. "\n", string.gsub(kvs, "warm_avg_cost=123\n", ""),
         "missing harness field warm_avg_cost")
+end)
+
+test("wall records the exact warm fingerprint and the post-setup call", function()
+    local current = string.gsub(kvs, "cold_", "post_setup_")
+    current = string.gsub(current, "warm_avg_cost=123\n", "")
+    current = string.gsub(current, "warm_total_cost=2460", "warm_total_cost=123")
+    expect_failure(verdict, current, "missing harness field post_setup_result")
+    current = current .. "post_setup_result=42.5\n"
+    local r = workload(verdict, current)
+    if r.outcome ~= "completed" then error(r.reason or r.outcome) end
+    if r.record.warm_total_cost ~= 123 or r.record.warm_iterations ~= 20
+        or r.record.post_setup_call_us ~= 20 or r.record.post_setup_cost ~= 123
+        or r.verdict ~= "bench/sort: 42.5: true" then
+        error("lost a post-setup metric or warm remainder")
+    end
+    for _, key in ipairs({"warm_total_cost", "warm_iterations"}) do
+        expect_failure(verdict, string.gsub(current, key .. "=%d+\n", ""),
+            "missing harness field " .. key)
+    end
+    expect_failure(verdict, current .. "cold_call_us=20\n", "mixed workload report formats")
+    expect_failure(verdict, current .. "warm_avg_cost=6\n", "unexpected harness field")
 end)
 
 test("wall refuses stdout without a success line", function()
@@ -117,7 +140,7 @@ test("wall checks the full typed report and target", function()
     expect_failure(verdict, kvs .. "warm_avg_cost=123\n", "duplicate harness field")
     expect_failure(verdict, kvs .. "scenario=state_new_v2\n", "mismatched scenario")
     expect_failure(verdict, kvs .. "unknown=1\n", "unexpected harness field")
-    expect_failure(verdict, kvs .. "cold_result=nan\n", "invalid cold_result")
+    expect_failure(verdict, kvs .. "cold_result=nan\n", "invalid post_setup_result")
     for _, bad in ipairs({"unknown", "-1", "0x10", "1.5", "1e999", ""}) do
         local report = string.gsub(kvs, "warm_avg_cost=123", "warm_avg_cost=" .. bad)
         expect_failure(verdict, report, "invalid harness field warm_avg_cost")
@@ -133,8 +156,11 @@ test("wall rejects false, unrelated and wrong workload lines", function()
     end
 end)
 
-test("wall carries the existing cold call's exact result in the verdict", function()
+test("wall normalizes a legacy post-footer result", function()
     local r = workload(verdict, kvs .. "cold_result=-123.125\n")
+    if r.record.post_setup_result ~= "-123.125" or r.record.warm_avg_cost then
+        error("legacy fields were not normalized")
+    end
     if r.verdict ~= "bench/sort: -123.125: true" then error(r.reason or "missing result") end
 end)
 

@@ -27,33 +27,11 @@ Scope: `tooling`.
 
 `bench/host/records_v2.lua` and its `small/` partner were written without a measurement. Set each `count` from a run, seconds scale for the first and milliseconds scale for the second, before the first stored result: changing a count afterwards re-pins the file and cuts its history. The registration in `brokkr.d/bench.toml` mirrors the count and its hash.
 
-## TOOL-005 - The same pinned host_records file selects different host operations across commits
-
-Scope: `tooling`.
-
-The commit-floor comment in `brokkr.d/bench.toml` promises refusal when an old harness cannot measure the specified work. Both host_records entries admit 221a609. At that commit `host_decode` issues eight separate `State::raw_field` calls. The diff at 8db1c49 switches to one `State::raw_fields` batch. The current driver passes the same file to either commit, the host directive is recognized by both, and the sum and Lua verdict agree. Neither the preflight nor a result key distinguishes these operations. An unbound comparison can therefore attribute a change in the Rust caller to the VM. The batch experiment in the performance record explicitly identifies the two callers and is a valid intentional comparison. The problem is automatic pairing across that change. The hotpath example's header still names the old singular API.
-
-Give the host operation a versioned identity just as host scenarios have. Set the batch floor to 8db1c49 and split the stored identity for the current callback, preserving a distinct scalar workload if desired. A floor alone does not invalidate old stored records.
-
-## TOOL-006 - COLD is already warm, and the warm average discards a remainder
-
-Scope: `tooling`.
-
-The harness module and phase comment call COLD the first invocation. The same State just ran the entire top level. In bench/arithmetic.lua the reported cold call is invocation 31. In examples/tables/sort.lua it follows 20 loop calls and one call inside print. Cache state, allocations and mutations survive. It is the first host call after the footer. Rename the phase and metrics accordingly or explicitly measure the first invocation separately. Removing the footer would change the defined wall workload.
-
-`warm_avg_cost` uses unsigned integer division, while cost_per_us uses the full total. A stateful function alternating two costs one unit apart can average 0.5 units above what is recorded. The metric test itself supplies 123 over 20 and expects 6. This is a lossy fingerprint, especially when the driver requires only that key. Label it as floor or use total and iteration count as the exact fingerprint. The total is already emitted.
-
 ## TOOL-008 - The marker FIFO writer can overwrite an ordinary file and claim success
 
 Scope: `tooling`.
 
 `write_fifo` opens any existing writable path with O_NONBLOCK and writes from offset zero. An ordinary file accidentally configured as BROKKR_MARKER_FIFO loses its prefix, may retain a stale tail, and gives a successful run with no sidecar reader. A sink that discards all bytes also succeeds. The claimed failure for an unusable configured FIFO needs a check of the opened handle's file type before the first write. For a real FIFO, timestamps are taken before writes that can wait for room. Stalls on START can appear inside a sidecar interval even though the inner timer excludes them. The clock origin is entry to Rust main, so loader and process startup time before main is absent when aligning with external process samples.
-
-## TOOL-010 - Snapshot bench input depends on the path of the checkout
-
-Scope: `tooling`.
-
-The driver tests show absolute file arguments. `run_scenario_setup` uses that path for the chunk name. The saved world.step and verify closures retain source names, which `src/vm/save_state.rs` writes into bytecode. Consequently identical pinned fixture contents under different roots can change save_bytes and the load input. Clearing count does not strip this metadata. This is a measurement dependency, not a VM replay discrepancy. A stable logical chunk name would remove it in a new scenario version.
 
 ## TOOL-011 - The safepoint check accepts loops with no poll or decision
 
@@ -176,24 +154,6 @@ Scope: `tooling`.
 
 `scripts/test_tree_anchor.py` claims to detect a deleted declaration or ignored check. In the two declaring files it retains literal contents. Replacing the real declaration with a multiline raw string containing a line ending in a semicolon followed by a line reading `mod test_conventions;` satisfies both the line and predecessor checks. The checker file can then exist on disk without being compiled. More simply, deleting the complete reachability test and leaving the other tests passes the one-any-test check. A split attribute with `#[` and `ignore]` on successive lines escapes the substring check. The integration suite cannot establish its own presence. Check actual top-level module items and require the named convention tests in the built test list.
 
-## TOOL-017 - Feature and lane checks prove less than their names suggest
-
-Scope: `tooling`.
-
-In `curated_check_filters_select_existing_feature_gated_tests`, existence is a substring hit on all source declarations in selected targets before testing whether the declaration is enabled. A snapshot-only test can satisfy the existence assertion in a shape without snapshot. All src files, including the two binary roots, are treated as library tests. The set of required feature families is inferred only from what filters already select. Removing the last filter for a family loses the obligation along with it. For example, replacing the cost-fold filters with the ungated one-at-a-time reference test in the same module leaves a real runnable match and an empty selected feature set. Neither differential need run. An external rejection of empty filters would not catch this case.
-
-Similarly, `standalone_tests_run_in_one_parallel_lane_per_shape` checks names, matching shapes and partitions but never requires release-corpus to be release or the snapshot pair to enable snapshot. Changing release-corpus to dev while keeping its explicit integration target and distinct feature set passes the pairing logic. Require the named lanes' semantic features and profiles independently of pair equality. Compare required families against the compiled test list per target and feature shape.
-
-`process_global_constructs_are_marked` accepts the marker substring in a string literal or an empty marker without a reason. It checks raw source lines for the justification, even though it checks code-only tokens for the construct. Require an actual comment with text.
-
-## TOOL-018 - A malformed release declaration can unfreeze the cost golden
-
-Scope: `tooling`.
-
-`tests/common/corpus_cost_golden.rs` promises a malformed declaration is an error and that a lost marker cannot make a released cost model writable. `declarations` accepts the leading run of digits, so changing the current dated marker from 9 to 8oops parses as 8. The existing real-file assertion checks that 8 is present. It does not require 9. More subtly, demoting the 0.8.0 heading from two hashes to three merges its declaration into Unreleased. The parser accepts multiple unreleased declarations and loses 9 from released while 8 remains. `examples/regenerate_corpus_cost.rs` then takes the unrestricted write branch for version 9. The cost fixture still checks the current run, but the automatic refusal to bless drift is gone. Validate complete version tokens and section structure, and pin the released model history independently of prose editing.
-
-The regenerator also reads each source twice, once for the digest and once in cost_of. A concurrent change can pair the digest of A with the cost of B. Read once and pass those bytes through both operations. The corpus test likewise reads the file for the digest and markers before three independent process opens. A concurrent edit can give the oracles different inputs. A final digest check would diagnose ordinary edits during the run.
-
 ## TOOL-019 - Workload tests omit the path their comments say they run
 
 Scope: `tooling`.
@@ -227,28 +187,3 @@ I found no evidence of a wrong VM charge, wrong option combination for ordinary 
 * Windows console handles through Rust standard input and output are Unicode-oriented. Invalid UTF-8 output to an attached console can fail, even though the byte contract works with redirected binary streams. docs/cli.md makes the unchanged-byte promise without this qualification. docs/determinism.md describes the bench harness as unbuildable on Windows, while the harness explicitly cfg-gates the Unix open and refuses a configured FIFO at runtime on other platforms. I did not cross-build.
 * The internal shape handshake deliberately succeeds with no script. Help short-circuits the rest of argument validation. These explain exceptions to the one-file rule and are intentional, not ordinary parser defects.
 * Analysis and disassembly build the entire diagnostic String before attempting stdout. A very large listing pays the full allocation and formatting cost even for a reader that closes immediately. Streaming the existing Display implementations through the checked writer would reduce peak memory and reach the documented pipe behavior earlier.
-
-## TOOL-025 - The manual comparison can report ok after incomplete discovery or a failed diff
-
-Scope: `tooling`.
-
-`scripts/lib.sh::sorted_lua_files` sends newline-delimited find output to sort without pipefail. `scripts/diff_test.sh::append_lua_files` consumes the pipeline through process substitution without checking the producer status. An unreadable subtree plus one readable passing script yields a successful partial run. A newline in a legal filename splits the path. A symlink argument to a directory passes the shell directory test but find by default does not descend a command-line symlink. Discovery should be a checked, NUL-delimited operation, with an explicit symlink policy.
-
-The DIFF stale-marker branch treats every nonzero diff status as different. A comparison error or missing diff therefore validates divergence if the independent transcript cmp passes. The ordinary branch can likewise mask an operational failure behind the other match. Distinguish status one from errors. grep failures become missing markers. Transcript truncation and append failures are unchecked, so a partial expected file can stand in for the true transcript. Concurrent wipe-scratch can remove live captures between comparisons. The documented declaration order protects fixtures within one check invocation only.
-
-## TOOL-026 - The shell transcript is not byte-equivalent to the corpus oracle
-
-Scope: `tooling`.
-
-Bash read silently removes NUL bytes. A header payload containing A, NUL, B becomes AB in write_transcript. Rust read_to_string accepts NUL and the Rust oracle preserves it. This can reject the correct bytes or accept the wrong ones. C-locale space classes also differ from Rust trim_start for non-ASCII leading whitespace and from trim_ascii for vertical tab. Use one byte-oriented transcript reader and shared fixtures. The documented choice to combine streams and ignore reference exit codes for ordinary manual comparisons is separate and deliberate.
-
-Manual paths are interpreted after changing to the repository root, including a relative --bin. Invoking from a subdirectory can compare a different existing file. The shell option terminator is consumed but dash-leading filenames are then passed unprotected to grep, the CLI and both Lua programs. A file named - may even redirect reading to stdin. Resolve explicit operands relative to the original working directory and pass absolute paths. Reference runs also omit the corpus's -E, so LUA_INIT can change output or make an otherwise stale DIFF look current despite the C locale.
-
-## TOOL-027 - Small discrepancies in the manual tools
-
-Scope: `tooling`.
-
-* `test_limited.sh` claims a transparent exec wrapper. With no arguments exec succeeds without running anything. A command beginning with an exec option is parsed as wrapper behavior. The wrapper also fails if the inherited hard cap is already below its requested limit, whereas the Rust helper keeps the smaller cap. Check arity and use an option terminator.
-* `frame_sizes.py` identifies the first transfer by prefixes call, ret and j. A loop instruction or a prefixed transfer such as rep ret is missed. Conversely every push-prefixed instruction is charged eight bytes, including a 16-bit push. The documented straight-line estimate can therefore be wrong even without looped stack probes. Its body address pattern retains addresses made entirely of hex letters, so rebuild noise can survive. These are limitations of the manual estimator, independent of native_bytes_per_level.
-* `asm_diff.py` collapses displacements to RIPREL but leaves symbol annotations and does not normalize a bare (%rip). Its slot pattern omits indexed addressing. The output is a textual displacement inventory, not a count of independent live stack slots. `perf_hot_lines.py` maps unparseable lines to zero, so threshold zero prints non-instructions too. Negative context silently drops even hot lines.
-* `scripts/write_if_changed.py` and the Rust regeneration helper in examples/tools/output.rs compare then truncate the destination in place. A short write or disk-full error can destroy the previous good artifact. Concurrent writers can also invalidate the comparison. A sibling temporary output and atomic replacement would preserve the previous version on write failure. For the released cost fixture the destination is itself the only drift baseline, making this especially important.

@@ -36,20 +36,26 @@ fn open_upvalue_survives_gc_while_defining_frame_is_active() {
         r#"
         local function outer()
             local captured = {value = 55}
-            live = function()
+            local function live()
                 return captured.value
             end
             force_gc()
-            return live()
+            if live() ~= 55 then error("lost original capture") end
+            captured = {value = 89}
+            local while_open = live()
+            return while_open, live
         end
 
-        return outer()
+        local while_open, live = outer()
+        force_gc()
+        return while_open, live()
     "#,
-        1,
+        2,
     );
 
-    assert_eq!(state.to_number(-1).unwrap(), 55.0);
-    state.pop(1).unwrap();
+    assert_eq!(state.to_number(-2).unwrap(), 89.0);
+    assert_eq!(state.to_number(-1).unwrap(), 89.0);
+    state.pop(2).unwrap();
 }
 
 #[test]
@@ -373,13 +379,13 @@ fn many_closures_shared_upvalue() {
     support::run(
         &mut state,
         r#"
-        local shared = {value = 0}
+        local shared = 0
         closures = {}
 
         for i = 1, 10 do
             closures[i] = function()
-                shared.value = shared.value + 1
-                return shared.value
+                shared = shared + 1
+                return shared
             end
         end
     "#,
@@ -387,7 +393,7 @@ fn many_closures_shared_upvalue() {
 
     state.gc_collect();
 
-    // Call each closure, all should increment the same shared table
+    // Each closure must see the previous closure's write to the same cell.
     for i in 1..=10 {
         support::eval(&mut state, format!("return closures[{i}]()"), 1);
         let result = state.to_number(-1).unwrap();
@@ -454,10 +460,9 @@ fn nested_vararg_arena_roots_and_releases_each_activation() {
     );
 }
 
-/// Value captures (locals never written after their declaration) get a
-/// fresh cell at each closure creation. With a collection due at every
-/// allocation, the cell must survive the collection the closure's own
-/// allocation runs, and a `local function` naming itself must see itself.
+/// With a collection due at every allocation, closure creation must check
+/// for collection before building fresh value cells. Nothing may collect
+/// until the closure roots them, including the cell for its own name.
 #[test]
 fn value_capture_cells_survive_the_closure_allocation_collection() {
     let mut state = State::new();

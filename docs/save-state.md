@@ -8,8 +8,9 @@ in the module doc of `src/vm/save_state.rs`.
 - User globals, with the reachable tables, closures, upvalues and strings.
 - The RNG stream, the State's costing and the cost counters. The costing is
   either metered, with the weight of every charge in `Charge` order, or off.
-- State-local object identities that `tostring` and `%p` have rendered,
-  including those of the environment objects `open_libs` rebuilds on load.
+- Rendered identities of saved values, including the environment objects
+  `open_libs` rebuilds on load, and the next identity counter. A string's
+  weak `%p` entry alone does not save its bytes or id (see Byte stability).
 - Which saved functions have been instantiated, so load rebuilds their
   interned literals. A saved closure keeps the literals of every nested
   function that has run, even with no closure of that function alive, and so
@@ -117,8 +118,8 @@ check on the loader: the refusal above already keeps a setup from causing one.
   so a deletion inherited from a save survives a setup that
   no longer installs the name, and the resave after it. With a setup that
   replays the saving State's initialization, the loaded pins equal the saved
-  ones, the loaded State compacts exactly when the saving one would, and later
-  saves of both stay byte-identical.
+  ones and the same sequence of table edits triggers the same compactions.
+  For the limits on later byte equality, see Byte stability.
 
 ## Numbers
 
@@ -175,6 +176,9 @@ check on the loader: the refusal above already keeps a setup from causing one.
   as `LoadError::Setup(E)`. Anchors created there survive.
 - Setup may render identities (`tostring`, `%p`). After the load, a value the
   save records renders with its saved identity, whatever setup printed for it.
+  A saved string or instantiated saved literal without an id stays unrendered
+  even if setup rendered the same bytes. The original string may have been
+  collected and its bytes interned again before the save.
   Any other value setup rendered that survives the load (an anchor or a value
   only it reaches, a setup-only global, a newly registered function) keeps its
   setup identity unless a saved value holds that id; then it gets a fresh
@@ -241,8 +245,11 @@ check on the loader: the refusal above already keeps a setup from causing one.
   and an off save with use or a budget are rejected as decode errors.
 - Allocation during snapshot materialization never runs GC. Its collection
   happens after all globals, environment tables and setup anchors are in
-  place. The setup
-  callback runs before materialization and may trigger automatic or explicit GC.
+  place. This collection traces closures first and marks literals only for
+  runtimes retained by the resulting graph, including nested functions of
+  anchored closures. Discarded setup chunks cannot keep literals alive
+  for an extra cycle and revive a retired `%p` id. The setup callback
+  runs before materialization and may trigger automatic or explicit GC.
 - GC policy and the current threshold are host configuration, not snapshot
   data. A loaded State starts with the default automatic policy unless its
   setup callback changes it. If setup calls `gc_set_policy`, the final load
@@ -269,13 +276,22 @@ check on the loader: the refusal above already keeps a setup from causing one.
   stored array window history does not reach the bytes. Hash slots preserve
   insertion history, storage kind, dead keys and vacant positions, so cleared
   `next` controls and later compaction behave identically after load. Dead keys
-  remain GC roots until compaction removes their slots. A loaded State and the
-  continuous run it came from keep saving identical bytes. Rendered pointer
-  identity records are written in ascending id order: loading can merge setup
-  identities into the runtime map in a different insertion order, but that
-  order does not affect the encoded bytes. Resaving a State whose runtime map
-  order was not ascending may therefore produce different bytes from older
-  builds, while retaining the same format and identities.
+  remain GC roots until compaction removes their slots.
+- Continuing from identical save bytes can produce different later saves if
+  a script observes the lifetime of a string outside the saved graph. For
+  example, save just after `first = string.format("%p", string.lower("ABC"))`
+  with no other reference to the lowercase bytes. Before any collection the
+  continuous State can still find those bytes and their id in the interner.
+  A load with empty setup has only the printed text and the advanced counter.
+  Repeating the expression then assigns a fresh id, even with automatic GC
+  disabled on both sides. This can change later ids and save bytes. Keep the
+  string itself reachable from a saved global if its id matters for replay.
+- Rendered pointer identity records are written in ascending id order.
+  Loading can merge setup identities into the runtime map in a different
+  insertion order, but that order does not affect the encoded bytes.
+  Resaving a State whose runtime map order was not ascending may therefore
+  produce different bytes from older builds, while retaining the same
+  format and identities.
 - A host that content-hashes saves across upgrades must hash the payload after
   the header, or accept that a version bump changes the bytes.
 - Saves are user-editable input, and loading is a trusted-input operation.

@@ -93,48 +93,6 @@ This does not require serialization of the original anchor. Both anchors were se
 
 For hosts that need aliases into the saved graph, separate registration from a post-restore binding phase so the host can acquire the actual restored t. Document the disjointness condition on pre-restore identities if this merge remains. Inferring aliasing by id alone would merge unrelated objects under changed setup. Delaying rekeying until first use would avoid perturbing the counter for unused setup objects but would still fail to recover aliasing.
 
-## SNAP-004 - Replayed setup can resurrect a collected string id
-
-Scope: `snapshot`.
-
-**High.** docs/determinism.md excludes id reuse except under different setup. Here the setup is identical and the original string has already been collected before the save.
-
-Run the following once as initialization, with no retained Lua function or anchor:
-
-```lua
-first = string.format("%p", "setup-only-unique-482")
-```
-
-Collect twice explicitly on the original, then save. The global first contains only the rendered text. The literal itself is gone. Load with the same initialization. Without another collection, run `again = string.format("%p", "setup-only-unique-482")` on both. The continuous State allocates a fresh id. The loaded State returns first's old id.
-
-`State::for_each_gc_root` in src/vm/inventory.rs roots literals of **all** current bundles. Only later does `sweep_bytecode_caches` drop bundles of dead chunks. This is why two collections before the save suffice. Load setup creates a new bundle with the literal. The single final load collection keeps that string alive for one extra cycle, although the setup chunk itself is discarded. `merge_setup_pointer_ids` treats `val_is_live` as proof the string survived through persistent roots. The old id is absent from the saved list, so the merge installs it without checking whether that id had been retired. This is the reverse of the documented loss of an unreachable chunk's literals. No such literal was still alive at save time.
-
-Determine setup survivors by reachability from the final environment, anchors, permanent roots and retained code trees. Exclude literals of discarded setup runtimes before merging. A second collection is a useful diagnostic but changes GC accounting and may process additional concurrent anchor releases. Prefer classifying runtime liveness before marking their literal roots at the load boundary. Add a positive control with the setup literal held by a live setup-only closure.
-
-## SNAP-005 - A weak string id with no strong path is lost by a save
-
-Scope: `snapshot`.
-
-Even without setup Lua, a dynamically built string can have a weak id with no current strong path. Render `string.format("%p", string.lower("UNIQUE-WEAK-592"))` into a global, retaining only the rendered result. Keep automatic GC disabled and save before any collection. Recompute the same lowercase string immediately on both sides. The continuous interner still has its id. `SaveBuilder::walk` omits it because the lowercase bytes are neither a saved value nor a rooted literal or permanent name. The load allocates a fresh id. This case does not need code containing the lowercase literal. The docs do acknowledge GC-dependent string identity and different collection timing, so I would treat this as a qualification to the blanket continuation claim, distinct from the resurrection above. Exact replay of such observations requires making the lifetime of string ids independent of incidental collection or defining a common collection boundary on both sides. Either change is replay-visible.
-
-## SNAP-006 - Restore cannot return the promised array allocation failure
-
-Scopes: `snapshot`, `tables`.
-
-### Account from `snapshot`
-
-**Medium, partial failure.** docs/save-state.md explicitly promises `InvalidTable` with `TableRestoreFailure::GrowthFailed` if restore cannot reserve array storage. docs/limits.md distinguishes fallible array reservations from infallible hash allocation. In src/vm/table.rs, `Table::rebuild_from_snapshot` allocates the replacement array with `Vec::with_capacity(array_slots)`. A refused allocation takes the infallible allocation failure path. No reservation here produces `TableError::GrowthFailed`. Both ordinary tables and environment tables use this implementation. The mapping in src/vm/save_state/error.rs and its conversion test cannot make that failure recoverable.
-
-This concerns a real stored span, for instance when the decoder and decoded pair buffers have fit but the additional array does not. A huge logical length alone does not allocate that span. Use a fallible exact reservation for the replacement array before filling it, and exercise rejection at that specific site for an object and a global table. This does not imply a general recoverable-OOM contract for unrelated allocations.
-
-### Account from `tables`
-
-**Process failure under allocation refusal, snapshot feature.** The restore contract in docs/save-state.md explicitly says a failed array reservation during restore returns InvalidTable with TableRestoreFailure::GrowthFailed. Table::rebuild_from_snapshot in src/vm/table.rs allocates the new array with Vec::with_capacity(array_slots). This is an infallible allocation interface. An allocator returning null here takes the allocation error path, normally aborting the process. No branch of this rebuild returns TableError::GrowthFailed.
-
-Ordinary objects in src/vm/save_state.rs and environment tables through restore_environment_table in src/vm/global_env.rs both use this routine. The error conversion exists and has a conversion test in src/vm/save_state/error.rs. It cannot catch allocation failure at this site. This requires actual stored slots and allocation pressure. A high logical length alone does not force this allocation.
-
-Reserve the temporary array with try_reserve_exact and map failure to TableError::GrowthFailed before filling it. This retains the existing build-then-replace boundary and the requested capacity. Exercise the actual restore site with a targeted reservation failure for both an object and an environment table. This finding is limited to array backing, since the project already distinguishes hash and unrelated decoder allocations.
-
 ## SNAP-010 - The released fixture gate conflicts with the migration rule for new library keys
 
 Scope: `snapshot`.
