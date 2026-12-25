@@ -38,7 +38,7 @@ binding: what it says must be true".
 
 ## DOC-002 - Comments and tests describe removed mechanisms
 
-Scopes: `dispatch`, `cost-and-errors`, `fast-paths`.
+Scopes: `dispatch`, `cost-and-errors`, `fast-paths`; in the performance hunt, `calls`, `loop-regions`, `codegen`, `host-boundary`.
 
 ### Account from `dispatch`
 
@@ -101,6 +101,22 @@ longer has.
 
 Several explanations still describe the former accounting implementation. `tfor_fast_step` describes publishing a cost batch, and the module comment in `leaf.rs` names `State::charge` where the committed path calls `charge_cost` with an already weighted sum. The control runner's indexed-read explanation says nothing stores, although record and field stores are admitted. The actual reason number-keyed reads stay valid is that admitted stores only overwrite live string-keyed slots. The budget guide also calls the counter signed. The budget and remaining amount are signed, while `State::cost_used` is a saturating u64.
 
+### Account from `calls` (performance hunt)
+
+Some comments now misdescribe ownership. call_from_lua describes exiting to a driver even though eval_batched and run_frame are inlined together. pop_activation still discusses a record Arc drop although CallInfo holds a code key. The fast-step comment refers to a published cost batch, while charge_fixed now debits the State directly. These are maintenance observations, not measured costs.
+
+### Account from `loop-regions` (performance hunt)
+
+The control runner's introductory invariant says nothing stores. Its own record and leaf paths store live string fields. The valid argument is that those writes preserve numeric elements and protected bindings. This distinction becomes critical when adding indexed writes.
+
+### Account from `codegen` (performance hunt)
+
+**Stale invariant in a comment.** `LocalDecl::captured` describes a callback-write and close requirement. The later conversion to Value means it often implies neither. The parser also has a capture log by physical slot and a richer declaration-specific capture record. Using the former as the final lifetime authority is unnecessarily conservative.
+
+### Account from `host-boundary` (performance hunt)
+
+**Comment drift.** Besides the stack FP count, the `check_usable` commentary implies general library rechecks while `host_code_active` skips the actual register read for catalog ids. `pop_activation` commentary mentions an Arc decrement on record drop, but `CallInfo` stores a code key and the owning reference is in `Frame`. Those distinctions change where an optimization should go.
+
 ## DOC-003 - The watched-epoch and cache-differential descriptions are wrong
 
 Scope: `dispatch`.
@@ -119,9 +135,15 @@ Scope: `dispatch`.
 
 ## DOC-004 - Heap comments are attached to the wrong item or state the wrong unit
 
-Scope: `heap`.
+Scopes: `heap`; in the performance hunt, `memory`.
+
+### Account from `heap`
 
 **Other stale descriptions.** The object-count doc in `src/vm/object.rs` is attached to the test-only `closure_slot_count`, which includes the sentinel and vacancies. The arena overview says one summary bit per 4096 slots. It is one summary word per 4096 slots and one bit per 64. The `GcRoot::Globals` description calls the builtin mirror a root, while `GlobalEnv::mark_reachable` correctly marks the table and checks current mirror values only in debug builds. Stale mirror values must stay out of the root set. The private anchor registry comment refers to internal Cells of `Val`, now a plain tagged u64.
+
+### Account from `memory` (performance hunt)
+
+**Maintenance hazards.** The description of a vacant string handle as always detected is stronger than the wrapping generation scheme guarantees. The real safety property comes from exact rooting and weak cleanup. The open-upvalue root comment in inventory.rs gives mid-capture collection as an example, but the current reg_closure deliberately preflights before capture and forbids collection through publication. Keep rooting open cells anyway. An open entry can outlive the last reachable closure and be shared by a later capture. Also, stable resident weights do not by themselves make capacity decisions invariant under a storage rewrite. Vec capacity is directly read in both table and hash accounting. Treat capacity policy as logical VM state for this work.
 
 ## DOC-005 - docs/limits.md says never silently truncated, and one limit truncates
 

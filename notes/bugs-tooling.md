@@ -23,7 +23,9 @@ the two Lua bench drivers with in-memory substitutes; entries say where.
 
 ## TOOL-001 - The benchmark driver accepts a false result as a verdict
 
-Scope: `tooling`.
+Scopes: `tooling`; in the performance hunt, `host-boundary`.
+
+### Account from `tooling`
 
 `brokkr.d/bench.lua` promises to return the workload's success line and fail if there is none. Its final pattern requires only a colon and a space on the last line. I supplied `tables/sort: 39: false` on stdout and `warm_avg_cost=123` on stderr for the wall sort registration. The driver returned the false line normally. Even `warning: incomplete` qualifies. Iteration agreement will accept a stable failure. This matters for actual registered examples including sort, sort_proxy, queue and deep_stack. They print a computed boolean and can exit zero with false. The corpus explicitly rejects this result, but a benchmark can run an older commit independently of that gate.
 
@@ -34,13 +36,23 @@ Two related limitations have different contracts.
 * `versus.lua` expressly judges exit status alone. It will also time a false result or a process that prints nothing and exits zero. That is consistent with its header, but the README ratios then give no evidence both implementations finished the intended work. Check the workload's success flag independently of implementation-specific number rendering. The external runs also inherit any Lua startup configuration the launcher passes along. The corpus deliberately supplies `-E` to both reference Luas.
 * The seconds-scale footers print constant true and discard all results. The harness requests zero returns from cold and warm calls too. A wrong numeric result in the measured kernel will generally leave a perfectly stable verdict. This is a limitation of the current success criterion. A result from an existing call, verified outside the timed loop, would give the verdict meaning beyond completion.
 
+### Account from `host-boundary` (performance hunt)
+
+**Measurement blind spot.** The record script sums the callback results but the outer loop discards the sums and prints a constant success line. The invoke fixtures do verify the sum. Give a new record scenario a checked aggregate, field writeback checksum and post-error prefix checks. The existing harness and functions are enough to demonstrate the path, not the game-wide share of time.
+
 ## TOOL-002 - Snapshot save skips the fixture's verifier and compares only endpoints
 
-Scope: `tooling`.
+Scopes: `tooling`; in the performance hunt, `snapshot`.
+
+### Account from `tooling`
 
 The module contract in `src/bin/dellingr-bench.rs` says the driver calls the optional verifier and a verifier error fails the run. Both registered snapshot_save files define one. `scenario_loop` returns `snapshot_save_loop` directly. That function never calls `run_verify`. A saveable fixture with `count = 2` and `function verify() error("bad graph") end` still gets a true verdict. The unit test named `snapshot_scenario_drivers_run_and_verify` tries a failing verifier only for load.
 
 There is a second independent gap. The files say every save of the unchanged State must be byte-identical. Only the first and last buffers survive to the comparison. For three saves A, B, A the run passes, even if B was empty. The same hole exists for the interior of the registered 20 and 2000 saves. Compare every result with a retained reference and run the verifier outside the measured work. The fixture describes the restored graph, so checking a round trip of the saved bytes would also catch a consistently wrong encoding. For load, remember before saving whether verification is required. Looking up an optional verifier only on the restored State silently accepts a restore that loses the verifier itself.
+
+### Account from `snapshot` (performance hunt)
+
+**The benchmark has a coverage gap.** The save driver reports a repeated-save mismatch only if first and last differ. The load driver does not exercise sibling isolation, mutation, per-restore callback execution or large closure populations. These are test and measurement observations, not VM bugs.
 
 ## TOOL-003 - WARM reports different work from measured_us
 

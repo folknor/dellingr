@@ -20,7 +20,9 @@ carries each hunter's account.
 
 ## STORE-001 - Re-adding zero can recover the sign of a deleted key
 
-Scope: `tables`.
+Scopes: `tables`; in the performance hunt, `tables`.
+
+### Account from `tables`
 
 **Key representation inconsistency.** The key normalization contract in src/vm/table.rs preserves the first inserted representation, including negative zero. Ordinary table reinsertion creates a new insertion at the back. The implementation disagrees on which representation belongs to that insertion. The difference reaches pairs, tostring and snapshot key bits.
 
@@ -38,6 +40,10 @@ end
 The fifth key promotes the part to a map. One dead slot and four live ones mean no compaction. SlotMut::relocate in src/vm/table/hash_slots.rs copies the old key from the dead entry and appends it with the new value. The result is '-0'. Omit the four named keys and the inline shift-out appends the incoming key, giving '0'. Alternatively keep the map and clear a, b and c before re-adding zero. The compacting branch of insert_into_map_with_tombstones also appends the incoming key and gives '0'. All three re-adds have the same numeric key history. A live overwrite consistently keeps the original representation, which is all snapshot_preserves_first_inserted_negative_zero_table_key checks.
 
 There is no explicit public choice of sign across a deletion. The inconsistency is that one ordinary relocation inherits a discarded binding's spelling and the others do not. I would use the incoming key on every fresh insertion, including relocation, and keep the old key for an actual in-place revival under SlotPolicy. The lookup bucket can stay because the hashes agree. Pin both sign directions across inline, map, compacting map, and save/load. Changing this changes replay output and saved bytes.
+
+### Account from `tables` (performance hunt)
+
+**Surprising observable key spelling.** On ordinary map re-add without compaction `SlotMut::relocate` copies the old stored key. The compacting branch instead calls `push_tracked` with the incoming key. Inline shift-out also uses the incoming key. Insert negative zero plus four names, delete zero and re-add positive zero. The five-slot map with one dead position relocates the negative zero. Delete two of the names as well before re-adding and the three dead positions force compaction, producing positive zero. The sign can be observed through the iterated key, for example by division, and in saved bits. This is an inconsistency worth specifying, not a license to normalize stored keys. Making the cases uniform is replay-visible.
 
 ## STORE-002 - A structural insert can grow a dead prefix forever
 
@@ -60,13 +66,19 @@ Include prefix reclamation in the structural shift plan, recomputing the physica
 
 ## STORE-003 - Arena exhaustion panics after changing the reported allocation count
 
-Scope: `heap`.
+Scopes: `heap`; in the performance hunt, `snapshot`.
+
+### Account from `heap`
 
 **Broken claim.** `State::object_count`, `string_count`, `heap_size` and `gc_score` report actual heap contents. `Arena::insert` in `src/vm/object/arena.rs` increments `self.len` before checking whether an append index is representable. With slots 1 through `u32::MAX - 1` occupied, the free list empty and slot zero reserved, the next insertion increments the count and then panics at the explicit null-index check. No slot or occupancy bit was added. Every later sweep subtracts only actual occupied slots, so the excess survives even a complete sweep. Each caught retry adds another phantom entry.
 
 This is a very large 64-bit host case. It requires enough memory for the arena and its supporting structures. It does not require an allocator refusal. For example, disable automatic collection and repeatedly load a tiny literal-free Program and pop its closure. This grows the closure arena without growing the visible stack or retaining billions of Programs. `State::load` checks usability and calls `push_chunk` directly. It does not enter the execution panic guard. A host catching the unwind can observe the incorrect count on an unpoisoned State. For a presized table, backing can also be charged before `publish_table` attempts the insert. The issue is bookkeeping and failure handling, not a demonstrated handle alias.
 
 Make the representational limit explicit at allocation admission, before charges, pending roots or captures are committed. Report exhaustion as an ordinary VM error, as the Rust function registry does for its representation limit. Commit length only once insertion succeeds. A test-only small index ceiling would exercise exhaustion, cleanup, collection and reuse without large allocations. A separate panic-only issue in the generic sweep is described below.
+
+### Account from `snapshot` (performance hunt)
+
+**Admission robustness gap at extreme sizes.** Decoder::read_exact checks addition and bounds, and read_vec limits its initial reservation by remaining bytes. Those are good defenses. They do not prove the expanded graph fits. Arena::insert panics at the reserved u32::MAX slot index. Serialized counts are u32 and additional setup and literal allocations share the arenas. There is no aggregate slot preflight in materialize_payload. This is an extreme representation risk, not a reproduced crash on a normal world. Check actual available typed slots including free slots and setup occupancy, use checked capacity arithmetic and fallible reservation for input-driven expansion, and return a structured error before publication. Avoid rejecting valid high-overlap string pools based only on a pessimistic sum. Keep resource exhaustion distinct from malformed syntax. Infallible allocations throughout the current implementation preclude a blanket guarantee under memory exhaustion.
 
 ## STORE-004 - Zero in the builder's gc_policy does not collect at every allocation
 

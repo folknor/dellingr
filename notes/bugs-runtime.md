@@ -20,7 +20,7 @@ carries each hunter's account.
 
 ## RUN-001 - A partial raw shift runs over absent slots without polling
 
-Scopes: `tables`, `fast-paths`.
+Scopes: `tables`, `fast-paths`; in the performance hunt, `tables`.
 
 ### Account from `tables`
 
@@ -52,9 +52,25 @@ Take the same restored shape as that test, with logical length M and just key M 
 
 This is distinct from the backlog's sparse storage proposal. Here almost the entire range is **already absent from storage**.
 
+### Account from `tables` (performance hunt)
+
+**Correctness finding from the source.** The partial-payment loops in `lua_std/table.rs` say their length is bounded by the array part. It is bounded by the logical border, which can exceed the allocated storage by an arbitrary factor. `vm/interrupt.rs` describes a bound in terms of work over storage between polls. These loops contain no poll. Here is a case to exercise in two callbacks, with a sufficiently large finite setup budget.
+
+```lua
+q = {}
+for i = 1, N do
+    q[i] = i
+    if i > 1 then q[i - 1] = nil end
+end
+```
+
+Now `#q == N`, the live window is tiny, and the prefix is implicit nil. Call `table.remove(q, 1)` with positive write weight and enough balance at the shift to admit about N/2 writes. The leaf declines. The callback loops over about N/2 nil-to-nil copies without checking an interrupt, then raises the budget error. With a persistent queue N can reflect many previous ticks. The same gap occurs after the top few writes of a partially paid front insert. This is a responsiveness defect, not a claim of an infinite loop or an incorrect cost.
+
+Implement the paid prefix as an operation on intersecting **stored** spans. Account for all paid indices arithmetically. Skip implicit nil-to-nil spans, handle boundary crossings explicitly (notably the first live source moving below base), and preserve the existing first structural append's window reset, reservation, migration and growth-error order. For insertion the first write can move the window, so recompute the intersection afterwards. Preserve live counts, prefix behavior, route and watched invalidations as needed. For partial removal no result slot is reserved on this path. Validate against scalar paid prefixes. This fixes the disproportionate work without introducing a new interrupt point that could change which error wins. Adding polls instead would be an observable change in interrupted executions.
+
 ## RUN-002 - Plan recognition does cubic and quadratic work inside one closure creation
 
-Scopes: `bytecode`, `fast-paths`.
+Scopes: `bytecode`, `fast-paths`; in the performance hunt, `startup`.
 
 ### Account from `bytecode`
 
@@ -124,9 +140,29 @@ I would replace the speculative rescans with a pass classifying reaching definit
 
 Meet pending facts by target PC when adding edges and retrieve the merged facts directly. Once a control shape is known, stop as soon as its representable operation count is exceeded. Preserve rejection of jumps into fused instructions and of edges entering a pending call. The early check alone addresses the large rejected cases.
 
+### Account from `startup` (performance hunt)
+
+#### Specific load-time pathology worth fixing immediately
+
+A valid root can make planning quadratic even when it gets no plan. Consider this family, extending the condition by repeating the same comparison.
+
+```lua
+local x = 0
+for i = 1, 3 do
+    if i < 2 and i < 2 and i < 2 then x = x + 1 end
+end
+return x
+```
+
+`parse_and` accepts a flat chain. `cond_logical` emits numeric compare branches to a common false exit. Reusing the same register and constant avoids growing the mirror set. `Layout::branch` appends one pending fact per edge. At every following PC, `join` calls `pending.retain` over all edges that have yet to land. For N comparisons that is roughly N(N-1)/2 pending visits before the exit, even on the first scan. `finish` only later rejects control bodies longer than 255 operations. The bounded number of scans does not bound the cost of one scan to linear time. The same issue can arise during leaf recognition, with its own later 64-operation control limit. This is a performance defect inferred from code, not a measured case or a wrong Lua answer.
+
+Once a forward jump makes a scan irrevocably control flow, reject on crossing the existing lowered operation limit, including when the first jump arrives after an already long prefix. Count actual lowered ops, including fused forms. Apply this to each attempt and preserve leaf retry semantics where changing the receiver interpretation can change lowering. A more general solution meets incoming facts per target on insertion and consumes them by PC, retaining a joined marker and the check for a skipped fused half. Keep the separate patch list. The final linear searches of `op_at` for jump patching are already behind the small control limit. They are a lower priority. Sharing alone would leave the first load exposed.
+
 ## RUN-003 - A refused ipairs step changes a captured variable only on the dispatch path
 
-Scope: `fast-paths`.
+Scopes: `fast-paths`; in the performance hunt, `dispatch`, `calls`, `loop-regions`.
+
+### Account from `fast-paths`
 
 **Impact.** A closure surviving an error can return a different value depending on whether the region ran. This requires verifier-admitted bytecode with an open capture of an iterator result register. I found no way to produce that overlap with ordinary source. The generic-for arm in `src/compiler/codegen.rs` emits the required `CLOSE` before the next step for captured locals. This matters for the project's explicit claim about admitted code, including user-edited saves.
 
@@ -151,9 +187,31 @@ The label notation denotes ordinary relative branches. The verifier in `src/comp
 
 **Fix.** Use the existing `IpairsStep` as a pending result wherever the VM does the step itself. Resolve fallback first, admit Add at the iterator cursor, then deliver results. This also agrees with `base_ipairs_iter`, which charges before delivering anything. Keep the continuing back-edge poll after delivery and before the control move. Test both yield and exhaustion with open cells, both arities, and a crossing charge followed by a refusal. This changes reachable state after an error for affected saved programs, including what a subsequent save contains. The charge total itself is unchanged.
 
+### Account from `dispatch` (performance hunt)
+
+**Potential observable ordering discrepancy in fast ipairs.** `instr_tfor_call_ipairs` writes the result registers on yield and exhaustion, then returns true. `tfor_fast_step` reports Advanced and only then does `run_frame` admit Add. The callback `base_ipairs_iter` charges before the lookup and before results return. Thus a refused fast step has already changed the visible-variable slots. The raw lookup itself cannot call out on the fast path. Compiled generic for emits CLOSE before recycling captured visible variables, and ordinary error unwind discards the frame, so I would not claim an ordinary source reproducer. The verifier checks the range and result count, without proving that those registers have no open captures. An admitted sequence could capture an old result slot in an escaping closure before a refused TFOR_CALL. `unwind_invocation` closes open cells from the stack, so the closure can preserve the new value. Test that case with an admitted function, preexisting escaping closure and a spent budget, including the exhausting step. For strict compatibility keep the current fast order. Moving result publication after admission for consistency could change a replay for that case. The step that falls back for a metatable miss must never pay twice.
+
+### Account from `calls` (performance hunt)
+
+In eval_control.rs, instr_tfor_call_ipairs writes the visible variables, including nil on exhaustion, and returns true. Frame::run_frame then charges Add on FastStep::Advanced. With a spent budget and a nonzero Add weight this writes loop results **before a refused event**. The callback base_ipairs_iter charges before replacing the old control or looking up the value. The fast step does leave the hidden control alone until TFOR_LOOP. The discrepancy concerns the visible results.
+
+I would classify this as a concrete ordering discrepancy with a probable observable case for admitted snapshot bytecode, not a demonstrated ordinary source bug. GenericFor in codegen.rs closes captured body variables before the next TFOR_CALL. verify.rs checks the result range and cursor slot but does not require that no open upvalue names base+3. A discriminating test is a verified function that sets that register to a sentinel, creates and publishes a closure capturing it via Local, leaves it open, prepares the real ipairs iterator, table and zero control, then executes TFOR_CALL when Add would refuse. On unwind close_upvalues reads the already overwritten slot. Read the published closure on the next funded call. Check both a first key and exhaustion. Ordinary compilation may require editing the test bytecode to create this pattern. I did not run it.
+
+If confirmed, have the fast lookup return a pending yield or exhaustion, charge, then write variables. Do not charge on a fallback that will charge itself. Check the typed step separately. A fix changing what the surviving closure reads in that case is **replay-visible for affected bytecode**. Give it a separate correctness decision. Do not hide it inside a performance rewrite.
+
+### Account from `loop-regions` (performance hunt)
+
+**Potential replay-visible difference on refused ipairs advances in admitted bytecode.** This is a code-derived discrepancy, unexecuted. Frame::run_frame calls tfor_fast_step. instr_tfor_call_ipairs writes the yielded results or exhaustion nils before Frame::charge_fixed(Add). The frame comment assumes refused results unwind unread. In run_control_region, charge_tail runs before installing a yield or scheduling exhaustion nils. A refusal publishes the old results. State::unwind_invocation closes open upvalues before truncating the frame, and close_upvalues reads those slots.
+
+A focused differential case can give a function the iterator, table and zero control in its registers, open a child closure over the visible key register before the entry jump, and retain the closure outside the frame. Use an admitted Local capture, a free nonempty numeric body such as LOAD_NUM to unrelated scratch, TFOR_CALL and its matching TFOR_LOOP. Arrange one Add of fuel at the first step. Key 1 completes and enters the region. On the next refused advance, a two-element plain table should leave 2 in the canonical capture and 1 in the region. A one-element table should leave nil versus 1. Use an equivalent unsupported free body for the canonical comparison. Inspect the retained closure in a subsequent invocation with fresh fuel. The verifier checks register ranges and child descriptor bounds, without excluding this overlap. The ordinary compiler closes captured generic loop variables before the next advance, and a closure in the loop would usually defeat recognition anyway. I would not claim a normal source reproducer.
+
+The smallest fix is to decline region entry when an open upvalue names an iterator result register. No new captures occur inside the admitted region. Another fix is to install the canonical results on a refused fast advance after mirror publication, preserving the old control. Choose deliberately which behavior is authoritative. Changing either behavior can alter a later observation or save for an affected program. The iterator callback itself charges before returning results, a further reason to specify this edge explicitly.
+
 ## RUN-004 - Two value captures of the closure destination disagree
 
-Scope: `bytecode`.
+Scopes: `bytecode`; in the performance hunt, `memory`.
+
+### Account from `bytecode`
 
 **Admitted edited snapshot only.** UpvalueDesc::Value in src/compiler.rs explicitly says that a slot equal to the CLOSURE destination is filled with the new closure itself. The implementation satisfies that rule for only the last such descriptor. Source resolution normally deduplicates a lexical name, so this does not implicate ordinary recursive local functions.
 
@@ -170,9 +228,15 @@ State::reg_closure allocates two separate closed cells initialized from the old 
 
 Patch every matching fresh cell after allocation, for example by walking the descriptors and corresponding capture refs when a self capture was seen. Keep the cells distinct because admitted code may write them independently. Alternatively reject repeated Value sources explicitly at admission and document the narrower accepted set. Test with a nonadjacent duplicate as well as the two-entry example and verify mutation of one cell leaves the other alone. Correcting initialization affects execution and subsequent save contents for these edited inputs.
 
+### Account from `memory` (performance hunt)
+
+**Likely correctness defect for admitted saved bytecode.** `UpvalueDesc::Value` in compiler.rs says a capture of the CLOSURE destination is initialized to the new closure. `verify::validate_child` checks each slot's bounds, without requiring unique Value sources. The saved nested graph uses that check. `reg_closure` allocates a distinct closed cell for each descriptor but remembers just one `own_cell`. With two Value(dst) descriptors it overwrites the first reference and patches only the last. The first still contains the previous register value and can retain its graph. A parent with a valid local register initially nil creating a child there, and a child returning both upvalues, should return the new function twice. By inspection the first result would be nil. I did not execute this case. The ordinary parser records first captures and I would not expect normal source to generate it. Add an admitted-bytecode and save/load test. Initialize all matching cells using a reserved closure ID, or patch every matching reference on the self-capture path. Do not alias the two cells since subsequent writes are permitted. Fixing results for such saves is visible to replays. Rejecting the previously admitted form would also be visible.
+
 ## RUN-005 - An ending ipairs step sometimes polls before its Add
 
-Scope: `fast-paths`.
+Scopes: `fast-paths`; in the performance hunt, `calls`.
+
+### Account from `fast-paths`
 
 **Claim.** Under Stopping a script from the host, `docs/budget.md` says next and ipairs steps enter no callback and their terminating step does not poll. That applies only to steps completed by the fast path. Even an empty metatable is enough to change the outcome.
 
@@ -187,6 +251,10 @@ finished = true
 Key 1 is a raw hit. At key 2, `State::ipairs_step` returns Fallback on a raw nil with **any** metatable. `instr_tfor_call_rust_fn` enters `invoke_rust_fn`, whose entry poll fails before `base_ipairs_iter` can charge its Add. The call ends interrupted and leaves `finished` unset. With plain `{1}`, the terminating step charges Add and falls through without polling, and the assignment runs. In a typed region the same fallback resumes at `TFOR_CALL`. The example deliberately uses dispatch so the trigger is deterministic.
 
 Clarify the guide and pin both paths. The callback entry poll is required by the callback contract. A metatable with an actual index handler may run arbitrary code. Optimizing an empty metatable into the raw path would change the safepoint and error order seen today.
+
+### Account from `calls` (performance hunt)
+
+The generic next and ipairs fast steps intentionally have a different interrupt schedule from actual Rust callback entry. A continuing back edge polls, an exhausting step need not. This is distinct from the budget ordering issue. Adding an unconditional poll at every fast step would change interruption behavior.
 
 ## RUN-006 - Plain substring scans skip whole windows without a poll
 

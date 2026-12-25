@@ -80,7 +80,7 @@ The one-argument `tonumber` callback in `src/lua_std/basic.rs` and `Leaf::ToNumb
 
 ## FRONT-002 - The line table can point outside the loop that was interrupted
 
-Scopes: `bytecode`, `frontend`.
+Scopes: `bytecode`, `frontend`; in the performance hunt, `codegen`.
 
 ### Account from `bytecode`
 
@@ -127,6 +127,10 @@ Here the jump gets line 2, an unreachable return. An empty `repeat until false` 
 **Trace.** `parse_while` and `parse_repeat` throw away the loop delimiter locations. The AST lacks a back edge line for either. `Generator::cond_jump` emits nothing for the true while condition, and the local load uses `emit` with no new stamp. `Generator::jump` inherits the last stamp. With no previous stamp, the reverse pass in `generate` fills zeroes from the next stamped instruction. `Frame::branch` polls before moving the cursor, so the VM faithfully reports the bad metadata. This also affects the disassembly without any interruption. The existing while test happens to end its body with a stamped call.
 
 **Repair.** Record an explicit loop location in the tree and give every potentially backward jump a source anchor. For while, keep the last body line convention where defined and choose a loop delimiter for an empty body. For repeat, carry the condition location through the constant, test and close paths, preserving more precise comparison locations. Check the disassembly, fault instruction, traceback and error line on multiline fixtures with previous and following unrelated stamps. Line tables are saved, so this changes snapshot bytes even though interruption itself is outside replay guarantees.
+
+### Account from `codegen` (performance hunt)
+
+**Diagnostic smell, independent of performance.** The while back edge uses `jump()` with the generator's current stamp. The AST carries no while latch line. In a function containing `local x = 1 + 2` followed several lines later by `while true do end`, the ADD stamps its operator, the literal condition and empty body emit nothing, and the interruptible JMP inherits the earlier addition's line. `Frame::branch` polls there and `locate_error` uses the preceding instruction. An interruption at that edge can point at unrelated code. With no earlier stamp the reverse fill in `generate` can instead use the terminator. This is a source-derived diagnostic issue, not a tested failure. Preserve the current stamp during optimization. A separate fix would deliberately change observable error lines.
 
 ## FRONT-003 - Recoverable prefixes fall through to permanent token errors
 
@@ -191,7 +195,7 @@ Scope: `frontend`.
 
 ## FRONT-009 - Program::compile documents constant folding that does not exist
 
-Scopes: `cost-and-errors`, `host-api`, `frontend`, `heap`.
+Scopes: `cost-and-errors`, `host-api`, `frontend`, `heap`; in the performance hunt, `startup`.
 
 ### Account from `cost-and-errors`
 
@@ -217,6 +221,10 @@ Program::compile says compilation folds constant arithmetic. docs/budget.md and 
 ### Account from `heap`
 
 **Outside scope.** `Program::compile` rustdoc in `src/lib.rs` says compilation folds constant arithmetic. `docs/budget.md`, the parser and the two-literal codegen path agree that the multiplication in `60 * 1000` executes and is charged. Remove the folding claim while retaining the floating-point check for numeral parsing.
+
+### Account from `startup` (performance hunt)
+
+**Documentation discrepancy in code.** The public comment on `Program::compile` says compilation folds constant arithmetic. The arithmetic generator emits it even with two literals, and the unary parser emits negation. FastPass can factor computations at execution while retaining charges. The public wording is misleading. Keep the floating-point environment check and its precedence.
 
 ## FRONT-010 - Open constructor batches exceed the advertised maximum
 

@@ -25,7 +25,9 @@ helpers.
 
 ## MATH-001 - atan2 subtracts the wrong quantity in its tiny-ratio path
 
-Scope: `math`.
+Scopes: `math`; in the performance hunt, `math`.
+
+### Account from `math`
 
 **Reachable intermediate defect.** In `src/crmath/atan2.rs`, `atan2_accurate` says it nudges the 192-bit ratio toward zero by two low-limb units. It subtracts 2 from `z.l`, then tests the *new* low limb for `< 2`. It then tests the new middle limb for `< 1` regardless of whether the low subtraction borrowed. A borrow depends on the old limb and the incoming borrow. The code gets both decisions wrong. The pinned upstream C has the same sequence.
 
@@ -40,6 +42,14 @@ Take `u = f64::from_bits(1)` and call `atan2(3*u, 2.0)`, also available as two-a
 The discrepancy is `(2^64 - 1) * 2^64` low-limb units. This invalidates the stated scale of the perturbation and makes the one-unit bound passed to `tint_tod` unsuitable as a bound on the error relative to the intended perturbed value. That function tests the tail before shifting for subnormals. Both values in this example still round to u, the correct side of the midpoint. A final-bits golden alone cannot catch this.
 
 Use chained `overflowing_sub` results and test the limbs directly, including low limbs 0, 1, 2 and 3 with middle limbs 0 and 1. Keep a separate end-to-end midpoint test for both signs. Review the tiny-ratio rounding argument independently of the upstream implementation. Any changed Lua bits would affect replays.
+
+### Account from `math` (performance hunt)
+
+#### Correctness finding unrelated to throughput
+
+The small-ratio nudge in `atan2_accurate` says it subtracts two from h:m:l. It subtracts two from l, tests the **new** l < 2 to decrement m, then tests the **new** m < 1 to decrement h regardless of the first borrow. Those are not multiword subtraction predicates. For example starting with h:0:0 the code produces (h-1):0:(2^64-2). Exact subtraction gives (h-1):(2^64-1):(2^64-2). Starting with h:1:2 it spuriously borrows twice. The other subtraction in `add_tint` explicitly tests wrap against the original word.
+
+A concrete branch test to derive by hand uses u = 2^-1074, y=3u, x=2. The binary64 t rounds to 2u, the residual is u, and the exact wide quotient is 1.5u with zero trailing limbs. The nudge should place it just below the midpoint. Both word patterns above can still round down to u. This example exposes the internal discrepancy, **not a demonstrated wrong binary64 answer**. Check whether the intended operation is only to place the approximation on a particular side under a proved restriction on reachable limbs. Otherwise use overflowing_sub on l and propagate only its borrow through m and h, checking normalization and the err argument to tint_tod. Test exact dyadics, halfway subnormals and nonzero low limbs against the oracle before changing anything. A result correction must be disclosed separately.
 
 ## MATH-002 - The final pow converter does not round subnormals to nearest even
 
@@ -94,9 +104,15 @@ Scope: `math`.
 
 ## MATH-007 - The unbiased random range claim is too broad, and an example names a missing constant
 
-Scope: `math`.
+Scopes: `math`; in the performance hunt, `math`.
+
+### Account from `math`
 
 **RNG distribution wording.** `random_range_i64` removes modulo bias among accepted raw words and gives equal counts over a full cycle of accepted words at a fixed span. The unqualified "unbiased" in `math.rs` should not be interpreted as an exactly uniform first draw over all seeds. For span 3 exactly raw zero is rejected. Seed `0x61c8864680b583eb` takes the state to zero, then draws seed zero's first word `0xe220a8397b1dcdaf`, residue 1. Every accepted residue has the same count before that retry, which adds one seed to residue 1. This follows from the documented bijection and dependence of successive draws. It is separate from the already acknowledged rounding above 2^53. Keep the stream. Also replace the nonexistent `math.mininteger` in the rejection example with `-2^63`.
+
+### Account from `math` (performance hunt)
+
+Two surprises. The RNG comment suggests math.mininteger for a worst-case span, yet `MATH_CONSTANTS` installs only pi and huge. The interval [-2^63,0] is available numerically. Also `bench/library_leaves.lua` uses random(1), which exercises neither SplitMix nor a single remainder. It cannot decide this redesign.
 
 ## MATH-008 - Moves documented as allocation-free can grow the stack
 

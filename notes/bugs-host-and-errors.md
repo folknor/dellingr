@@ -20,7 +20,9 @@ carries each hunter's account.
 
 ## HOST-001 - The public invoke traits expose physical stack access
 
-Scope: `host-api`.
+Scopes: `host-api`; in the performance hunt, `host-boundary`.
+
+### Account from `host-api`
 
 **Contract.** The value stack section of docs/limits.md requires checked growth on every path. Rust callbacks have a frame-relative stack. The host isolation tests specifically protect earlier slots and the Lua caller's registers. State::invoke promises one entry check, a preflight and restoration on every ordinary exit. Poisoned States refuse fallible operations.
 
@@ -55,6 +57,10 @@ fn read_many<R: InvokeResults>(s: &State, base: usize) -> dellingr::Result<R> {
 **Repair.** Move the authority to read and write into private window types. The encoder should receive only a reserved argument window and the decoder only the completed result slice plus the heap access needed for conversion. Construct these inside invoke. Another viable design puts a private, unconstructible permit on *every* supertrait operation, including the scalar ones. Hiding the trait path, sealing implementations or checking only the tuple methods leaves the hole open. RawField already illustrates the useful difference here. Its converter takes a FieldValue that downstream code cannot construct.
 
 Add downstream compile-fail tests for each generic helper separately. The current invoke tests exercise State::invoke, including re-entry, so they always supply the checks that the helpers bypass. The receiver-method inventory in scripts/poison_contract.py also misses operations reached as trait methods on other types. Review public supertrait signatures as part of that gate.
+
+### Account from `host-boundary` (performance hunt)
+
+**Potential host API correctness bug, independent of performance.** In `src/vm/invoke.rs` the public `InvokeArg(s)` and `InvokeResult(s)` traits inherit public methods of traits in a private module. The private module seals implementation, but Rust method lookup on a generic parameter with a public subtrait bound also considers the supertrait methods. The push methods take an ordinary public State and rely on a preflight they do not perform. The decode methods accept absolute indices and rely on an already validated result window. This appears to expose internal operations outside the checked invocation, including bypassing frame-relative indexing and stack admission. I did not compile a downstream test. Verify method visibility from a separate consumer crate. Require an unconstructible private capability as a method argument or make the receiver a private reserved window/result view, as the field traits already do with `FieldValue` and `Lookup`. Test at the downstream type boundary. This matters especially before adding more internal fast operations to sealed traits.
 
 ## HOST-002 - Poison abandonment can turn a destructor panic into a process abort
 
@@ -296,9 +302,15 @@ The scoped thread-local example in prose says to put the world back before calli
 
 ## HOST-011 - The setup preflight refuses hosts it need not
 
-Scope: `strings`.
+Scopes: `strings`; in the performance hunt, `startup`.
+
+### Account from `strings`
 
 **The setup preflight explanation is stale.** `STDLIB_SETUP_HEADROOM` promises an exact four-slot overlap. `open_base` pushes the global table and its metatable. `set_table_str_key_value` roots its value in `in_flight.rooted_values`, interns the key and inserts directly. Neither occupies a value stack slot. The string table and its metatable also overlap by two. Math and table need one each. A host with two or three free slots is refused by the four-slot preflight. This is an unnecessary refusal under the current implementation, though the reservation itself is explicit. The exact-four test only proves sufficiency. Either describe the extra reservation as intentional or reduce it and test one slot short and exactly enough on a raw State with an existing stack prefix. Changing refusal points affects hosts near the cap.
+
+### Account from `startup` (performance hunt)
+
+**Another stale comment.** The library setup headroom comment describes four simultaneous stack entries for the protected global metatable. The current `set_table_str_key_value` uses a rooted value and local key, not two extra stack pushes. The four-slot preflight is still observable for a nearly full host stack. Correct the rationale separately without silently relaxing the refusal.
 
 ## HOST-012 - Restricted environments leave global metatable fallbacks visible
 

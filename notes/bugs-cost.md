@@ -234,7 +234,7 @@ and hosts are told to show, so it should name the conversions.
 
 ## COST-006 - ScopeCost::units documents fewer opcodes than it counts
 
-Scopes: `cost-and-errors`, `bytecode`.
+Scopes: `cost-and-errors`, `bytecode`; in the performance hunt, `codegen`.
 
 ### Account from `cost-and-errors`
 
@@ -257,3 +257,7 @@ excludes the library's share.
 ### Account from `bytecode`
 
 ScopeCost::units in src/cost_analysis.rs omits CONCAT from its enumeration, and the overflow argument in analyze_chunk lists only unit events and SET_LIST. A three-string concat contributes two Join units. The implementation and docs/budget.md agree. Include joins in the API description and proof, using the source operator count. The CLI caveat also leaves the open SET_LIST and runtime number conversion exceptions implicit. This last point is a clarity opportunity.
+
+### Account from `codegen` (performance hunt)
+
+**A documentation mismatch in code.** The prose on `ScopeCost::units` omits CONCAT joins even though `Instr::static_units` counts them. `instr_tfor_call` and CALL also have different static treatment by design. The actual charge declarations and analyzer should be the oracle.

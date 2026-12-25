@@ -116,9 +116,15 @@ Scope: `fast-paths`.
 
 ## TEST-011 - The fast-path differential cannot certify path selection
 
-Scope: `fast-paths`.
+Scopes: `fast-paths`; in the performance hunt, `loop-regions`.
+
+### Account from `fast-paths`
 
 **The differential cannot certify path selection.** The numeric sweeps change the source to discourage recognition, and separate unit tests count plans on other sources. Neither proves the measured call or loop actually committed. A test-only switch on identical bytecode plus per-run observations of entry, commit and fallback PC would cover the failure above without changing frame layout or captures. This would also make it possible to compare the same saved program cold and warm.
+
+### Account from `loop-regions` (performance hunt)
+
+Several differential tests in tests/integration/runtime/numeric_loop_execution.rs use a free unread upvalue or boolean load to force canonical execution. More permissive lowering or dead-code elimination can make both twins optimized. Verify the oracle stays canonical with a test-only direct execution choice or explicit plan and path assertions. A comparison of two equal results alone does not establish coverage.
 
 ## TEST-012 - The library-leaf observations lose information
 
