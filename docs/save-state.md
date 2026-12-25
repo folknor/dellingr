@@ -191,6 +191,14 @@ check on the loader: the refusal above already keeps a setup from causing one.
 - Duplicate keys in the saved global table and duplicate pins are rejected,
   as are global table pins in an unsealed save. So is a string
   stored twice in the save's string arena, which no engine save holds.
+- Before setup, load rejects a zero next pointer id or issued id. Gaps
+  from retired identities are valid. A table with more than four physical
+  hash slots, including dead controls, must carry the map marker after its
+  array slots. Smaller maps also keep their marker.
+- Load does not check that the saved global table, environment tables and pins
+  reach every saved record. No engine save holds a disconnected record. In an
+  edited save the final collection of the load drops it, so it is absent from
+  the next save.
 - Strings above `limits::MAX_STRING_BYTES` are rejected, also in saves written
   by earlier builds with the same format version.
 - A `string.gmatch` iterator is saved as its own typed record: subject,
@@ -328,10 +336,11 @@ listed fixture's format and cost-model versions are the current ones, the
 check loads it with the current build, saves it again and requires the same
 payload (everything after the engine label). Historical pairs still have
 their fingerprints and header words checked; a diagnostic explains when the
-load check cannot run. A change in how saves are read or written therefore
-fails it; compiler, registration and golden-program
-changes do not, because they leave the archived save alone. Deliberate edits
-to the list or fingerprints still require compatibility review.
+load check cannot run. Compiler and golden-program changes leave the
+archived payload alone. Adding a library key can change the resaved payload
+because setup contributes the new key. Review that migration separately if
+it affects a current archive. Deliberate edits to the list or fingerprints
+still require compatibility review.
 
 At release, also archive `opcode_encoding.txt` as
 `tests/fixtures/opcode_released_v<format>_cost<cost>.txt` and pin its XXH3-64 digest in

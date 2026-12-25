@@ -55,18 +55,24 @@ Violations are reported as errors at load time, never silently truncated.
   accepted-program set. `OPEN_COUNT` (`u16::MAX`) is the open-count marker; the
   `u8` maximum remains an ordinary fixed count. A `RETURN` may still list
   values up to `MAX_RESULTS`.
-- `MAX_EXPRESSIONS`, `MAX_ASSIGNMENT_OFFSET`, `MAX_FRAME_SLOTS`: fixed
-  per-construct and per-function limits the compiler enforces.
-  `MAX_ASSIGNMENT_OFFSET` is enforced through the assignment target cap, which
-  a compile-time check keeps within it, so no accepted target list can exceed
-  it.
+- `MAX_EXPRESSIONS` bounds comma-separated expression lists and the operands
+  of a flattened concatenation. Arithmetic and logical chains and constructor
+  field lists can all exceed 255 entries.
+- `MAX_ASSIGNMENT_OFFSET` bounds assignment receiver offsets. A compile-time
+  check keeps the assignment target cap within this limit.
+- `MAX_FRAME_SLOTS` bounds parameters plus simultaneously active local slots.
+  Temporaries count toward `MAX_REGISTERS` only. A table and 255 pending
+  positional values already occupy 256 registers.
 - `MAX_TABLE_TEMPLATES`, `MAX_TABLE_TEMPLATE_FIELDS`: per-chunk constructor
   templates and the fields in each template. Constructors past the template
   limit use ordinary table construction. Field assignments have a separate
   cache-slot capacity; sites past it use the uncached path and are not
   rejected.
-- `MAX_TABLE_BATCH_SIZE`: array entries per constructor batch. Constructors
-  have no overall entry limit.
+- `MAX_TABLE_BATCH_SIZE` is the maximum fixed positional count and the stride
+  between batches' starting keys. A final call or `...` can expand in an open
+  batch with up to 254 pending values. All count together for one atomic
+  `ArrayElement` charge, up to 509 units with 255 results, including nils.
+  Constructors have no separate overall entry limit.
 - Jump distance: a branch or loop may span fewer than 2^23 instructions of
   one function's bytecode; a longer one fails to compile with `JumpTooFar`.
 
@@ -446,20 +452,22 @@ How `tests/native_stack.rs` validates it, on x86-64 Linux:
   a different compiler version or flag set can move them. That is how it stays
   until decided otherwise.
 - The native stack a level costs is the frames on the compiled path that
-  made the call, so the unit of coverage is the path, not the call site.
-  Every path that can call back into Lua is listed, with its edges, in
-  `reference/native-calls.toml`; reference/native-calls.md describes the
-  guard that keeps that list current. The test runs each path on its own,
-  repeated up to the native limit (callthrough levels fill any remainder a
-  path's cycle leaves), with every held chain kind and every deepest-point
+  made the call. `reference/native-calls.toml` lists every call site that can
+  lead back into Lua, and every edge it does not exclude must be exercised.
+  The scenarios sample combinations of entry path and callback body; they do
+  not cover every pairing. [The native-call reference](../reference/native-calls.md)
+  describes the guard and the sampling. The test runs each scenario on its
+  own, repeated up to the native limit (callthrough levels fill any remainder
+  its cycle leaves), with every held chain kind and every deepest-point
   item. Each scenario has its own test and named stack thread, and compiles
   its chunk once for all chain and leaf combinations. A full test path such
   as `index_field::index_field` selects just that scenario.
-- Mixtures of paths need no runs of their own. A level of path `i` costs
-  `c_i` bytes and holds `m_i` metamethod units that a chain step would
-  otherwise spend at `s` bytes each, so the stack a mixture uses grows with
-  each level's `c_i - m_i * s`, and the worst mixture for a chain kind is the
-  homogeneous run of the path that maximizes it, which the test runs.
+- Mixtures of measured levels need no runs of their own. A level that costs
+  `c` bytes and holds `m` metamethod units displaces `m` chain steps of `s`
+  bytes each, so it contributes `c - m * s`, and no mixture averages more per
+  level than the largest individual contribution. This says nothing about a
+  pairing of entry path and callback body inside one level that no scenario
+  measures.
 - A Rust function used as a generic-for iterator runs without a native
   level; the calls it makes into Lua are the levels (`ipairs` reading
   through `__index`, a host iterator calling `State::call`), and both are
@@ -482,15 +490,13 @@ toolchain they were measured under, are the table in
 [the native-call reference](../reference/native-calls.md#current-native-bytes-per-level);
 the history of earlier figures is in
 [the performance record](../reference/performance.md#native-stack-frames-and-cycles).
-No metamethod chain step costs native stack in either setting, so the
-recurring stack of a full-depth run is bounded by `MAX_NATIVE_CALL_DEPTH`
-times the largest cycle in that table. That is a deliberately loose bound:
-the two-native-level cycles are counted at their full size per level, and
-transient peaks (descent, return, error construction, unwinding) are not in
-it. Computed from the table, it stays well inside each setting's thread, and
-the rest of the thread is what fixed frames and transient work have. It is
-recurring-stack headroom, not a measurement of the transient peak; the
-full-depth tests validate those peaks on the stated threads.
+Those sizes are historical: run the probe for the current build.
+`MAX_NATIVE_CALL_DEPTH` times the largest measured cycle estimates the
+recurring stack of the listed scenarios (loosely, since a cycle of two native
+levels is counted at its full size per level). It bounds neither an unlisted
+pairing nor the transient peaks. The full-depth tests exercise those peaks on
+the stated threads, for the listed scenarios only; the rest of each thread is
+the margin for everything else.
 
 Parsing keeps the stricter promise: parsing at the syntax budget fits a
 2 MiB thread in both settings.

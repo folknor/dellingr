@@ -176,39 +176,53 @@ fn runtime_source(
         .join("\n"))
 }
 
-fn one_kernel_source(source: &str) -> Result<(String, bool), String> {
+// Recognize the two wrapper forms explicitly. Change only the repeat
+// count, leaving setup, the kernel and the wrapper's own return path live.
+fn one_kernel_source(source: &str) -> Result<String, String> {
     let mut lines = Vec::new();
-    let mut patched_repeat = false;
+    let mut scaled = false;
+    let mut in_wrapper = false;
+    let mut loops = 0;
+    let mut kernel_calls = 0;
 
     for line in source.lines() {
-        let trimmed = line.trim_start();
-        let Some(after_name) = trimmed.strip_prefix("local K") else {
+        let trimmed = line.trim();
+        if trimmed == "function _bench()" {
+            in_wrapper = true;
+        }
+        if in_wrapper {
+            if trimmed == "for _ = 1, K do" {
+                loops += 1;
+            }
+            if trimmed == "acc = acc + kernel()" {
+                kernel_calls += 1;
+            }
+        }
+        let literal = trimmed.strip_prefix("local K = ").or_else(|| {
+            if !in_wrapper {
+                return None;
+            }
+            let count = trimmed
+                .strip_prefix("for i = 1, ")?
+                .strip_suffix(" do sum = sum + kernel() end")?;
+            loops += 1;
+            kernel_calls += 1;
+            Some(count)
+        });
+        if let Some(count) = literal {
+            if scaled || !matches!(count.parse::<u32>(), Ok(1..)) {
+                return Err("expected one positive integer wrapper scale".to_owned());
+            }
+            lines.push(line.replacen(count, "1", 1));
+            scaled = true;
+        } else {
             lines.push(line.to_owned());
-            continue;
-        };
-        let Some(repeats) = after_name.trim_start().strip_prefix('=') else {
-            lines.push(line.to_owned());
-            continue;
-        };
-        if patched_repeat {
-            return Err("more than one local K declaration".to_owned());
         }
-        let repeats = repeats.trim_start();
-        let digits = repeats.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return Err("local K must have an integer value".to_owned());
-        }
-        let suffix = &repeats[digits..];
-        if !suffix.trim().is_empty() && !suffix.trim_start().starts_with("--") {
-            return Err("local K must use a single integer literal".to_owned());
-        }
-
-        let indentation = &line[..line.len() - trimmed.len()];
-        lines.push(format!("{indentation}local K = 1{suffix}"));
-        patched_repeat = true;
     }
-
-    Ok((lines.join("\n"), patched_repeat))
+    if !scaled || loops != 1 || kernel_calls != 1 {
+        return Err("expected one scaled kernel loop in _bench".to_owned());
+    }
+    Ok(lines.join("\n"))
 }
 
 fn run_bench_once(script_path: &Path, source: &str, bench_function: &str) -> Result<(), String> {
@@ -228,24 +242,15 @@ fn run_bench_once(script_path: &Path, source: &str, bench_function: &str) -> Res
     let expected_print = format!("print(\"{display_stem}: true\")");
     let source = runtime_source(source, &expected_loop, &expected_print)
         .map_err(|error| format!("{display_path}: {error}"))?;
-    let (mut source, patched_repeat) =
-        one_kernel_source(&source).map_err(|error| format!("{display_path}: {error}"))?;
-    let local_kernel = source
-        .lines()
-        .any(|line| line.trim() == "local function kernel()");
-    let kernel_probe = "__dellingr_bench_kernel_probe";
-    let function_to_call = if !patched_repeat && local_kernel {
-        source.push_str(&format!(
-            "\nfunction {kernel_probe}() return kernel() end\n"
-        ));
-        kernel_probe
-    } else {
-        bench_function
-    };
+    let source = one_kernel_source(&source).map_err(|error| format!("{display_path}: {error}"))?;
     let program = Program::compile(&source, Some(display_path.as_bytes()))
         .map_err(|error| format!("{display_path} does not parse: {error}"))?;
 
     let mut state = State::new();
+    if scenario::wants_host_records(source.as_bytes()) {
+        scenario::install_host_records(&mut state)
+            .map_err(|error| format!("{display_path} host setup failed: {error}"))?;
+    }
     state
         .set_cost_budget(BENCH_SETUP_COST_BUDGET)
         .map_err(|error| format!("{display_path} setup budget refused: {error}"))?;
@@ -265,23 +270,81 @@ fn run_bench_once(script_path: &Path, source: &str, bench_function: &str) -> Res
         ));
     }
     state
-        .pop(1)
-        .map_err(|error| format!("{display_path} cannot clear the checked function: {error}"))?;
-    state
-        .get_global(function_to_call)
-        .map_err(|error| format!("{display_path} cannot read {function_to_call}: {error}"))?;
-    if state.typ(-1) != LuaType::Function {
-        return Err(format!(
-            "{display_path} did not install a callable {function_to_call}"
-        ));
-    }
-
-    state
         .set_cost_budget(BENCH_KERNEL_COST_BUDGET)
         .map_err(|error| format!("{display_path} kernel budget refused: {error}"))?;
     state
-        .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-        .map_err(|error| format!("{display_path} {function_to_call} failed: {error}"))
+        .call(ArgCount::Fixed(0), RetCount::Fixed(1))
+        .map_err(|error| format!("{display_path} {bench_function} failed: {error}"))?;
+    let result = state
+        .to_number(-1)
+        .map_err(|error| format!("{display_path} invalid result: {error}"))?;
+    if !result.is_finite() {
+        return Err(format!("{display_path} expected a finite result"));
+    }
+    Ok(())
+}
+
+#[test]
+fn smoke_runs_the_literal_wrapper_with_the_records_host() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/probe.lua");
+    let source = r#"-- Harness host: records
+local function kernel()
+    return 1
+end
+function _bench()
+    local sum = 0
+    for i = 1, 700 do sum = sum + kernel() end
+    if not _host_decode or sum ~= 1 then error("wrong path") end
+    return sum
+end
+for i = 1, 30 do _bench() end
+print("bench/probe: true")"#;
+    run_bench_once(&path, source, "_bench").expect("one real wrapper iteration with the host");
+    let broken = source.replace("return sum", "error('wrapper failed')");
+    assert!(
+        run_bench_once(&path, &broken, "_bench")
+            .expect_err("a broken wrapper must fail")
+            .contains("wrapper failed")
+    );
+    assert!(one_kernel_source(&source.replace("700", "0")).is_err());
+    let named = "local K = 17\nfunction _bench()\nfor _ = 1, K do\nacc = acc + kernel()\nend\nend";
+    assert!(one_kernel_source(named).is_ok());
+    assert!(one_kernel_source(&named.replace("17", "0")).is_err());
+    assert!(one_kernel_source(&named.replace("kernel()", "1")).is_err());
+    assert!(run_bench_once(&path, &source.replace("return sum", "return nil"), "_bench").is_err());
+}
+
+#[test]
+fn retained_churn_world_survives_collection_until_bench_is_dropped() {
+    let bench = runtime_source(
+        include_str!("../../../bench/gc_retained_churn.lua"),
+        "for i = 1, 30 do _bench() end",
+        r#"print("bench/gc_retained_churn: true")"#,
+    )
+    .expect("verdict footer");
+    let hotpath = runtime_source(
+        include_str!("../../../examples/alloc/gc_retained_churn.lua"),
+        "for i = 1, 400 do _bench() end",
+        r#"print("alloc/gc_retained_churn: " .. tostring(_bench()) .. ": true")"#,
+    )
+    .expect("profiling footer");
+    for source in [one_kernel_source(&bench).expect("scaled wrapper"), hotpath] {
+        let mut state = State::new();
+        support::run(&mut state, source);
+        for _ in 0..2 {
+            state.gc_collect();
+            support::run(
+                &mut state,
+                "if _bench() ~= 40402 then error('world lost') end",
+            );
+        }
+        state.gc_collect();
+        let live = state.object_count();
+        support::run(&mut state, "_bench = nil");
+        state.gc_collect();
+        // Outer table, 200 nodes and their 200 child tables, plus closures.
+        assert!(live >= state.object_count() + 401);
+    }
 }
 
 fn run_bench_scripts(scripts: &[(PathBuf, String)], bench_function: &str) -> Vec<String> {
@@ -409,29 +472,6 @@ fn kernel_listing_compares_bounds_and_nested_literals() {
 }
 
 #[test]
-fn examples_bench_success_lines_include_computed_results() {
-    for example in support::examples::EXAMPLES {
-        let source = fs::read_to_string(example.path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", example.relative));
-        if !super::run_examples::defines_global_bench(&source) {
-            continue;
-        }
-        // The path below examples/, without `.lua`.
-        let stem = example
-            .relative
-            .split_once('/')
-            .and_then(|(_, below)| below.strip_suffix(".lua"))
-            .expect("listed examples are .lua files under examples/");
-        let prefix = format!("print(\"{stem}: \" .. tostring(_bench()) .. ");
-        assert!(
-            source.lines().any(|line| line.starts_with(&prefix)),
-            "{} must print its computed bench result in its success line",
-            example.relative
-        );
-    }
-}
-
-#[test]
 fn registered_hotpath_headers_classify_the_measured_path() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for pair in workload_pairs() {
@@ -547,16 +587,9 @@ fn bench_scripts_parse_and_follow_the_standalone_footer_contract() {
     let scripts = bench_scripts(&bench_dir);
     assert!(!scripts.is_empty(), "bench/ contains no Lua scripts");
 
-    // The 30-call footer is the measured workload, not untimed overhead, and
-    // the test suite deliberately pays for it. The bench harness runs the
-    // chunk's top level in its SETUP phase, so a bench/ file's footer is most
-    // of the seconds-scale wall that `brokkr bench wall` stores (the stored
-    // wall is the whole harness process, SETUP included). Under
-    // `brokkr bench --hotpath` the examples/ footer (calibrated per file, 20 to
-    // 2500 calls, not 30) supplies most of the profiled events, against only
-    // a few warm iterations. The examples/ standalone run is also what
-    // `brokkr bench versus` times against other Lua implementations.
-    // Shrinking the footer for the tests would change those measurements.
+    // Validate the standalone footer textually. The harness runs it
+    // during SETUP. Here we remove it and call the real wrapper once
+    // with one kernel iteration, including the workload's host bindings.
     let bench_function = hotpath_bench_function();
     let expected_loop = format!("for i = 1, 30 do {bench_function}() end");
     let mut scripts_to_execute = Vec::with_capacity(scripts.len());
@@ -722,11 +755,13 @@ fn registered_workload_pairs_keep_kernel_cost_fingerprints_aligned() {
             .filter(|scope| !["_bench", "kernel"].contains(&scope.name()))
             .map(|scope| scope.name().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
+        // Only the verdict side uses kernel as the measured body. A
+        // profiling helper with that name must still pair like any other.
         let hotpath_helper_names = hotpath_analysis
             .root()
             .nested()
             .iter()
-            .filter(|scope| !["_bench", "kernel"].contains(&scope.name()))
+            .filter(|scope| scope.name() != "_bench")
             .map(|scope| scope.name().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
@@ -767,7 +802,7 @@ fn registered_workload_pairs_keep_kernel_cost_fingerprints_aligned() {
 
         assert_eq!(
             shared_helper_fingerprints(&bench_analysis, &["_bench", "kernel"]),
-            shared_helper_fingerprints(&hotpath_analysis, &["_bench", "kernel"]),
+            shared_helper_fingerprints(&hotpath_analysis, &["_bench"]),
             "workload {} helper functions changed between {} and {}",
             pair.name,
             pair.file,

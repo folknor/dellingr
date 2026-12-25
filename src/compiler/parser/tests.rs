@@ -9,7 +9,7 @@ use crate::error::{ErrorKind, SyntaxError, TypeError};
 use crate::instr::{ArgCount, ArithOp, ArithOperands, CompareOp, Instr, RetCount};
 use crate::limits::{
     MAX_ASSIGNMENT_TARGETS, MAX_CHUNK_NESTING, MAX_EXPRESSIONS, MAX_FIXED_ARGS, MAX_FIXED_RESULTS,
-    MAX_LITERALS, MAX_LOCALS, MAX_NESTED, MAX_SOURCE_BYTES, MAX_TABLE_BATCH_SIZE,
+    MAX_FRAME_SLOTS, MAX_LITERALS, MAX_LOCALS, MAX_NESTED, MAX_SOURCE_BYTES, MAX_TABLE_BATCH_SIZE,
     MAX_TABLE_TEMPLATE_FIELDS, MAX_TABLE_TEMPLATES, MAX_UPVALUES,
 };
 use crate::{LuaType, State};
@@ -1285,6 +1285,17 @@ fn oversized_name_lists_preserve_diagnostic_order() {
 }
 
 #[test]
+fn expression_list_limit_does_not_bound_arithmetic_or_logical_chains() {
+    let count = usize::from(MAX_EXPRESSIONS) + 1;
+    for chain in [
+        vec!["1"; count].join("+"),
+        vec!["1 == 1"; count].join(" and "),
+    ] {
+        parse_unfinalized(&format!("return {chain}")).expect("flat chains have no list count");
+    }
+}
+
+#[test]
 fn oversized_concat_still_parses_the_last_operand() {
     let chain = vec!["1"; usize::from(MAX_EXPRESSIONS)].join(" .. ");
     parse_unfinalized(&format!("return {chain}")).expect("the full concat width fits");
@@ -1469,6 +1480,7 @@ fn table_template_count_limit_uses_the_generic_fallback() {
 fn table_array_batch_limit_splits_at_the_encoded_count() {
     let source = format!("t = {{{}}}", value_list(usize::from(MAX_TABLE_BATCH_SIZE)));
     let bytecode = parse_unfinalized(&source).expect("one full array batch must compile");
+    assert!(usize::from(bytecode.max_stack) > MAX_FRAME_SLOTS);
     let set_lists = opcodes(&bytecode, Instr::OP_SET_LIST);
     assert_eq!(set_lists.len(), 1);
     assert_eq!(

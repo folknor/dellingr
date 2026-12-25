@@ -75,9 +75,6 @@ enum FloatKind {
 /// bound on construction. Reopen only with a warm workload whose template
 /// shape (long modifier runs, long stable templates) profiles otherwise.
 pub(crate) fn format(state: &mut State) -> Result<u8> {
-    if state.get_top() == 0 {
-        return Err(format_arg_type_error(state, 1, LuaType::String, None));
-    }
     state.check_type_in(1, &[LuaType::String, LuaType::Number], "format")?;
     // A string template is read in place from slot 1, which stays rooted and
     // unchanged for the whole call: a `%s` argument's `__tostring` runs above

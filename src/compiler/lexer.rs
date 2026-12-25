@@ -151,6 +151,11 @@ impl<'a> TokenStream<'a> {
         (self.last_origin.start + self.last_origin.len) as usize
     }
 
+    /// Whitespace and comments after a token also prevent extending it.
+    pub(super) fn ends_source(&self, token: Token) -> bool {
+        token.range().end == self.lexer.source.len()
+    }
+
     /// Returns a range of the source bytes; token ranges are always in bounds.
     #[must_use]
     pub(super) fn source_bytes(&self, range: Range<usize>) -> &'a [u8] {
@@ -215,6 +220,9 @@ impl<'a> Lexer<'a> {
                 b'>' => self.with_equals(GreaterEqual, Greater),
                 // `~` is only ever the first half of `~=`.
                 b'~' if self.try_next(b'=') => NotEqual,
+                b'~' if self.peek_char().is_none() => {
+                    return Err(self.error_at(SyntaxError::UnfinishedNotEqual, tok_start));
+                }
 
                 b'-' => {
                     if self.try_next(b'-') {
@@ -1337,7 +1345,7 @@ mod tests {
 
         let cases: [(&[u8], char); 4] = [
             (b"@", '@'),
-            (b"~", '~'),
+            (b"~ ", '~'),
             (b"\xc3\xa9\xff", '\u{e9}'),
             (b"\xf0\x9f\x98\x80", '\u{1f600}'),
         ];

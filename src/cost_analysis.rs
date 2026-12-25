@@ -52,11 +52,14 @@ impl ScopeCost {
         self.total_cost
     }
 
-    /// Units of `charge` this scope's opcodes make, each opcode counted once:
-    /// one per arithmetic, negation, table-creation or table-write opcode,
-    /// and the encoded element count of each closed `SET_LIST` (an open one
-    /// counts zero). Library charges are always zero: the analyzer does not
-    /// see native work. Independent of the cost model.
+    /// Units of `charge` from this scope's own bytecode, independent of weights.
+    /// Each arithmetic, negation, table-creation or table-write opcode counts
+    /// once. Each numeric `FOR_LOOP` adds one [`Charge::Add`]. Each `CONCAT`
+    /// contributes one [`Charge::Join`] per operand after the first. A closed
+    /// `SET_LIST` contributes its encoded element count and an open one zero.
+    ///
+    /// Native work contributes no units, even for charges shared with opcodes.
+    /// See [`CostAnalysis::caveat`] for other runtime omissions.
     pub fn units(&self, charge: Charge) -> u64 {
         self.units[charge as usize]
     }
@@ -102,10 +105,11 @@ impl ScopeCost {
         // every loop in it iterates a list of tree nodes, so a node emits a
         // small constant number of instructions: the instruction count,
         // across all nested chunks together, is a small multiple of the
-        // source size. The unit counters add 1 per instruction or a
+        // source size. The unit counters add one per fixed event, a
         // SET_LIST's element count (at most `limits::MAX_TABLE_BATCH_SIZE`
         // per instruction and at most the source's element count over all of
-        // them). Every such sum is therefore a small multiple of the source
+        // them), or one per CONCAT join (each consumes a distinct source
+        // '..' operator). Every such sum is therefore a small multiple of the source
         // size, which holds as long as `MAX_SOURCE_BYTES` stays many orders
         // of magnitude below 2^64. Costs are those counts times model weights
         // of up to `u32::MAX`, so costs saturate instead.
@@ -252,6 +256,8 @@ impl CostAnalysis {
         concat!(
             "Static cost analysis counts each costed opcode once across the main chunk and every nested function body, ",
             "whether or not that body runs. Loops and branches count once. ",
+            "Concatenation counts joins but skips number-to-text conversions. ",
+            "An open SET_LIST counts zero elements. The index increment in each ipairs step is excluded. ",
             "Call opcodes have no static charge, and the analyzer does not inspect their callees, ",
             "so it excludes all native library charges, flat and data-dependent. It is not a runtime-cost bound or a native-cost estimate."
         )
@@ -337,6 +343,31 @@ mod tests {
 
     fn analyze_cost(source: &str) -> Result<CostAnalysis> {
         Program::compile(source, None).map(|program| program.analyze_cost())
+    }
+
+    #[test]
+    fn static_concat_counts_joins_and_skips_number_rendering() {
+        let source = r#"local n = 5 return "x=" .. n .. "!""#;
+        let analysis = analyze_cost(source).expect("concatenation should parse");
+        assert_eq!(analysis.root().units(Charge::Join), 2);
+        assert_eq!(analysis.root().units(Charge::NumberToText), 0);
+        assert_eq!(analysis.root().own_cost(), 2);
+
+        let mut state = State::new();
+        Program::compile(source, None)
+            .and_then(|program| state.load(&program))
+            .expect("concatenation should load");
+        state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+            .expect("concatenation should run");
+        assert_eq!(state.cost_used(), 3);
+    }
+
+    #[test]
+    fn static_add_counts_numeric_for_once_and_skips_ipairs_steps() {
+        let analysis = analyze_cost("for i = 1, 3 do end for k in ipairs({}) do end")
+            .expect("both loops should parse");
+        assert_eq!(analysis.root().units(Charge::Add), 1);
     }
 
     #[test]

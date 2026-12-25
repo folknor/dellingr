@@ -2,9 +2,10 @@
 
 use dellingr::error::{ErrorKind, SyntaxError};
 use dellingr::limits::{
-    MAX_ASSIGNMENT_TARGETS, MAX_FIXED_ARGS, MAX_LOCALS, MAX_REGISTERS, MAX_TABLE_BATCH_SIZE,
+    MAX_ASSIGNMENT_TARGETS, MAX_FIXED_ARGS, MAX_LOCALS, MAX_REGISTERS, MAX_RESULTS,
+    MAX_TABLE_BATCH_SIZE,
 };
-use dellingr::{Program, State};
+use dellingr::{Charge, CostModel, Costing, Program, State};
 
 use crate::support;
 
@@ -221,6 +222,38 @@ fn table_constructors_flush_array_batches_without_changing_values() {
             .expect("computed field should be numeric"),
         3.0
     );
+}
+
+#[test]
+fn open_table_batch_charges_pending_values_and_results_together() {
+    let pending = MAX_TABLE_BATCH_SIZE - 1;
+    let prefix = fixed_args(usize::from(pending));
+    for results in [2, MAX_RESULTS] {
+        let values = fixed_args(usize::from(results));
+        let count = u64::from(pending) + u64::from(results);
+        let source = format!(
+            "local function values() return {values} end\n\
+             t = {{{prefix}, values()}}\n\
+             return 1 + 1"
+        );
+        // A single unit admits the whole batch. Publishing t is free so
+        // the table is observable even after the following add is refused.
+        let model = CostModel::zero()
+            .with(Charge::ArrayElement, 1)
+            .with(Charge::Add, 1);
+        let mut state = State::builder().costing(Costing::Metered(model)).build();
+        state.set_cost_budget(1).expect("the State is metered");
+        let err = support::try_run(&mut state, source).expect_err("the add needs more budget");
+        assert!(matches!(err.kind(), ErrorKind::BudgetExceeded { .. }));
+        assert_eq!(err.line_num(), 3);
+        assert_eq!(state.cost_used(), count);
+
+        state.set_cost_budget(1).expect("the State is metered");
+        support::run(
+            &mut state,
+            format!("if #t ~= {count} then error('partial batch') end"),
+        );
+    }
 }
 
 #[test]

@@ -603,6 +603,8 @@ pub(crate) struct GcHeap {
     policy: GcPolicy,
     /// Pool for interned strings.
     strings: StringPool,
+    // Table backing counts actual vector capacities. A storage rewrite
+    // must preserve growth policy as well as weights to keep GC timing.
     resident: ResidentBytes,
     /// Reused scratch space for the iterative GC mark phase.
     mark_worklist: Vec<ObjectPtr>,
@@ -1355,13 +1357,13 @@ impl GcHeap {
         (marked, marked_strings)
     }
 
-    /// Number of GC-managed objects (tables, closures and gmatch iterators).
-    /// Slots the closure arena holds, the sentinel included.
+    /// Closure arena slots, including vacancies and the sentinel.
     #[cfg(test)]
     pub(super) fn closure_slot_count(&self) -> usize {
         self.closures.slot_count()
     }
 
+    /// Number of GC-managed objects (tables, closures and gmatch iterators).
     pub(super) fn object_count(&self) -> usize {
         self.tables.len() + self.closures.len() + self.gmatches.len()
     }
@@ -1468,11 +1470,12 @@ struct StringEntry {
 /// is no larger than the `Box<[u8]>` arm plus its tag: 24 bytes, a 40-byte
 /// slot with the hash and version (pinned below). Producers that know a
 /// result's length before building it build a short one in a stack array
-/// of this size and intern it by slice, so it never touches the allocator.
+/// of this size and intern it by slice, avoiding a separate byte allocation.
+/// The arena and content index can still grow.
 pub(crate) const INLINE_STRING_BYTES: usize = 22;
 
 /// A string's bytes: inline beside the entry header when short, so a
-/// distinct short string costs no allocator allocation and no pointer
+/// short string needs no separate backing allocation or pointer
 /// chase, otherwise one boxed allocation. The storage follows the length
 /// alone, whatever the source (a borrowed slice, a pooled range or a
 /// producer's owned `Vec`, which a short string copies and drops), so the
@@ -1520,11 +1523,10 @@ impl StringData {
     }
 }
 
-/// A safe pointer to an interned string.
-/// Uses the arena's generational indices to prevent use-after-free:
-/// - Each key contains a generation number
-/// - When a slot is freed and reused, the generation increments
-/// - Accessing with an old key panics instead of causing memory corruption
+/// An interned string handle. A vacant slot or mismatched generation
+/// rejects a lookup, but after 2^15 reuses an old key aliases a new string.
+/// Strong holders must trace their strings and weak holders must prune
+/// stale keys before the generation wraps.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct StringPtr(StringKey);
 
@@ -1856,6 +1858,35 @@ mod tests {
         assert!(heap.contains(t1.into()));
         assert!(heap.contains(t2.into()));
         assert_eq!(heap.object_count(), 2);
+    }
+
+    #[test]
+    fn tombstone_keeps_only_the_original_key_until_compaction() {
+        let mut heap = GcHeap::with_threshold(100);
+        let root = heap.no_gc_allocator().alloc_table();
+        let key = Val::table(heap.no_gc_allocator().alloc_table());
+        let value = Val::table(heap.no_gc_allocator().alloc_table());
+        let mut table = heap.edit_table(root);
+        table.insert(key, value).expect("table key is valid");
+        table.insert(key, Val::NIL).expect("table key is valid");
+
+        let collect = |heap: &mut GcHeap| {
+            let mut worklist = heap.take_mark_worklist();
+            heap.mark(root.into(), &mut worklist);
+            heap.drain_mark_worklist(&mut worklist, &UpvaluePool::new());
+            heap.restore_mark_worklist(worklist);
+            heap.collect();
+        };
+        collect(&mut heap);
+        assert!(heap.val_is_live(&key));
+        assert!(!heap.val_is_live(&value));
+
+        // A fresh hash key compacts the sole dead slot.
+        heap.edit_table(root)
+            .insert(Val::num(0.5), Val::boolean(true))
+            .expect("fractional key is valid");
+        collect(&mut heap);
+        assert!(!heap.val_is_live(&key));
     }
 
     #[test]

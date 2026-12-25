@@ -204,9 +204,10 @@ const RELEASED_FORMATS: &[ReleasedArchive] = &[
 
 /// A save written by a released build is the compatibility evidence: while
 /// its format and cost-model versions are still the current ones, the
-/// current build must load it and write the same payload back. Compiler,
-/// registration and golden-program changes leave the archived save alone, so
-/// only a change in how saves are read or written trips this.
+/// current build must load it and write the same payload back. A new library
+/// key would migrate into an old table during setup and change the resave
+/// even with an unchanged codec. Keep the strict comparison until such a
+/// key is added, then test that migration separately from the frozen payload.
 #[test]
 fn released_formats_are_frozen() {
     let current = golden_bytes();

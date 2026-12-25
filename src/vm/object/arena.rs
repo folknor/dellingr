@@ -8,7 +8,7 @@
 //! with the default pacing collections come every few dozen allocations once
 //! the live set is small. Here a two-level occupancy bitmap (one bit per slot,
 //! one summary bit per non-empty word) drives every traversal, and the mark
-//! bits live beside it, so a sweep reads one summary bit per 4096 slots, one
+//! bits live beside it, so a sweep reads one summary word per 4096 slots, one
 //! word per occupied 64-slot run, and touches only the payloads it frees.
 //!
 //! Reuse order and version stepping follow slotmap 1.1's `SlotMap`, with
@@ -168,9 +168,10 @@ impl Occupancy {
 
     /// End a collection: every occupied, unmarked slot becomes vacant and is
     /// handed to `free` in ascending index order; marks are cleared. Only
-    /// non-empty words are visited. A word's bitmaps are committed before
-    /// its slots are freed, so `free` sees consistent occupancy even if it
-    /// unwinds.
+    /// non-empty words are visited. The bitmaps drop all dead slots in a
+    /// word before the first call to `free` for that word. If it unwinds,
+    /// later dead slots can still hold their payloads and live versions
+    /// despite being absent from the bitmap. The pool cannot be reused.
     ///
     /// The outer loop runs to the summary's historical length even when the
     /// pool is empty. An empty-pool early-out was considered and left out:
@@ -322,6 +323,11 @@ impl<K: ArenaKey, V> Arena<K, V> {
 
     #[inline]
     pub(crate) fn insert(&mut self, value: V) -> K {
+        // Exhausting one arena takes u32::MAX - 1 occupied slots (about
+        // four billion, including any setup and snapshot allocations).
+        // At that scale we accept a fatal panic instead of making every
+        // allocation fallible. Catching it leaves len inflated by one per
+        // attempt even after sweep, and table backing may already be charged.
         self.len += 1;
         if let Some(idx) = self.free.pop() {
             let slot = &mut self.slots[idx as usize];

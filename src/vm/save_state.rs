@@ -1510,6 +1510,10 @@ impl<'a> SaveBuilder<'a> {
         self.installed += 1;
     }
 
+    // Each nested chunk gets its own source field. Cloning the Arc is cheap,
+    // but the wire encoder repeats the full name and intern_bytecode_sources
+    // restores sharing only after decode. Only extreme source names make this
+    // costly enough to consider a format change for a shared name table.
     fn encode_bytecode(&mut self, bc: &Arc<Bytecode>) -> Result<u32, SaveError> {
         let key = Arc::as_ptr(bc) as usize;
         if let Some(id) = self.bytecode_ids.get(&key) {
@@ -3626,6 +3630,112 @@ mod tests {
             source: None,
             line_info: vec![1],
         }
+    }
+
+    fn rejected_before_setup(
+        payload: &SavePayload,
+        reason: CorruptionReason,
+        location: SaveLocation,
+        index: usize,
+    ) {
+        let bytes = encode_save(payload).expect("edited fixture fits the wire format");
+        let result =
+            State::load_state::<Infallible>(&bytes, Box::new(crate::DefaultCallbacks), |_| {
+                panic!("arena corruption must be rejected before setup")
+            });
+        match result {
+            Err(LoadError::Snapshot(SnapshotError::CorruptArena {
+                reason: actual,
+                location: at,
+                index: position,
+            })) => assert_eq!((actual, at, position), (reason, location, index)),
+            Err(other) => panic!("unexpected load error: {other:?}"),
+            Ok(_) => panic!("edited fixture loaded"),
+        }
+    }
+
+    #[test]
+    fn pointer_counter_and_issued_ids_start_at_one() {
+        let mut payload = SavePayload::empty(false);
+        payload.next_format_pointer_id = 0;
+        rejected_before_setup(
+            &payload,
+            CorruptionReason::ZeroFormatPointerId,
+            SaveLocation::NextPointerId,
+            0,
+        );
+        payload.next_format_pointer_id = 1;
+        payload.format_pointer_ids = vec![(SavedVal::EnvObj(GLOBALS_TOKEN.to_owned()), 0)];
+        rejected_before_setup(
+            &payload,
+            CorruptionReason::ZeroFormatPointerId,
+            SaveLocation::PointerIds,
+            0,
+        );
+        payload.next_format_pointer_id = u64::MAX;
+        payload.format_pointer_ids[0].1 = u64::MAX - 1;
+        assert!(verify::verify_payload(payload).is_ok());
+    }
+
+    #[test]
+    fn map_marker_depends_on_physical_hash_slots_only() {
+        // One array slot followed by four inline hash keys. The fifth
+        // hash key still consumes a slot when its value is dead.
+        let num = |n: f64| SavedVal::Num(n.to_bits());
+        let mut entries = vec![(num(1.0), SavedVal::Bool(true))];
+        entries.extend((1..=4).map(|i| (num(-f64::from(i)), SavedVal::Bool(true))));
+        let payload = |entries| SavePayload {
+            objects: vec![SavedObject::Table {
+                array_len: 1,
+                array_slots: 1,
+                entries,
+                metatable: None,
+            }],
+            ..SavePayload::empty(false)
+        };
+        assert!(verify::verify_payload(payload(entries.clone())).is_ok());
+        for value in [SavedVal::Bool(true), SavedVal::Nil] {
+            let mut five = entries.clone();
+            five.push((num(-5.0), value));
+            rejected_before_setup(
+                &payload(five.clone()),
+                CorruptionReason::Table(TableCorruption::MissingMapMarker),
+                SaveLocation::Objects,
+                0,
+            );
+            five.insert(1, (SavedVal::Nil, SavedVal::Bool(true)));
+            assert!(verify::verify_payload(payload(five)).is_ok());
+        }
+    }
+
+    /// No engine save holds a record nothing reaches. An edited one loads, and
+    /// the load's final collection drops the record and its identity.
+    #[test]
+    fn disconnected_records_are_dropped_by_the_load() {
+        let payload = SavePayload {
+            objects: vec![SavedObject::Table {
+                array_len: 0,
+                array_slots: 0,
+                entries: vec![(SavedVal::Str(0), SavedVal::Obj(0))],
+                metatable: None,
+            }],
+            strings: vec![b"unreferenced".to_vec()],
+            format_pointer_ids: vec![(SavedVal::Obj(0), 1), (SavedVal::Str(0), 2)],
+            next_format_pointer_id: 3,
+            ..SavePayload::empty(false)
+        };
+        let bytes = encode_save(&payload).expect("edited fixture fits the wire format");
+        let Ok(loaded) = State::load_state(&bytes, Box::new(crate::DefaultCallbacks), no_setup)
+        else {
+            panic!("a disconnected record must not refuse the load");
+        };
+        let resaved = SaveBuilder::new(&loaded)
+            .finish()
+            .expect("the loaded State captures");
+        assert!(resaved.objects.is_empty());
+        assert!(resaved.strings.is_empty());
+        assert!(resaved.format_pointer_ids.is_empty());
+        assert_eq!(resaved.next_format_pointer_id, 3);
     }
 
     fn load_bytecode(

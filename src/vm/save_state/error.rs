@@ -406,8 +406,8 @@ pub enum SnapshotError {
         /// Saved arena or collection invariant that failed.
         reason: CorruptionReason,
         /// Index within the collection identified by `location`. For a
-        /// scalar field of `Globals` or `EnvironmentTable`, the location
-        /// already selects one table and this index is zero.
+        /// scalar field of `Globals`, `EnvironmentTable` or `NextPointerId`,
+        /// the location selects the owner and this index is zero.
         index: usize,
         /// Arena or nested collection containing the invalid entry.
         location: TableLoadLocation,
@@ -568,6 +568,8 @@ pub enum CorruptionReason {
     NanKey,
     /// A rendered pointer identity names a value that has none.
     InvalidFormatPointerValue,
+    /// Pointer identities and the next identity to issue start at one.
+    ZeroFormatPointerId,
     /// A rendered pointer identity is not below the next identity to issue.
     FormatPointerIdNotBelowNext,
     /// The nested-function graph has a cycle.
@@ -592,6 +594,7 @@ pub enum CorruptionReason {
 impl fmt::Display for CorruptionReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ZeroFormatPointerId => f.write_str("format pointer id is zero"),
             Self::IdOutOfRange(reference) => write!(f, "{reference} is out of range"),
             Self::Duplicate { entry, form } => duplicate_text(f, *entry, *form),
             Self::NilKey => f.write_str("nil is not a table key"),
@@ -727,6 +730,8 @@ pub enum TableCorruption {
     ArraySpanEndpointsNotLive,
     /// A hash entry's key belongs to the array part.
     HashEntryBelongsInArray,
+    /// The hash part exceeds inline capacity without a map marker.
+    MissingMapMarker,
     /// A hash entry stores nil.
     EntryStoresNil,
     /// The metatable is not a table.
@@ -738,6 +743,7 @@ pub enum TableCorruption {
 impl fmt::Display for TableCorruption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::MissingMapMarker => "saved table requires a map marker",
             Self::ArraySlotsExceedEntries => "saved table array slots exceed its entries",
             Self::ArrayLengthExceedsLimit => "saved table array length exceeds the array limit",
             Self::ArraySlotWrongKey => "saved table array slot has the wrong key",
@@ -851,6 +857,8 @@ pub enum TableLoadLocation {
     Upvalues,
     /// The saved global table and its pins.
     Globals,
+    /// The next rendered pointer identity to issue.
+    NextPointerId,
     /// Rendered pointer identity records.
     PointerIds,
     /// Entries of a saved table object.
@@ -874,6 +882,7 @@ pub enum TableLoadLocation {
 impl fmt::Display for TableLoadLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NextPointerId => f.write_str("next format pointer id"),
             Self::Object(index) => write!(f, "object[{index}]"),
             Self::Environment { token } => {
                 f.write_str("environment ")?;
@@ -1003,6 +1012,14 @@ mod tests {
                     form: KeyForm::Saved,
                 },
                 "duplicate format pointer id",
+            ),
+            (
+                CorruptionReason::ZeroFormatPointerId,
+                "format pointer id is zero",
+            ),
+            (
+                CorruptionReason::Table(TableCorruption::MissingMapMarker),
+                "saved table requires a map marker",
             ),
             (CorruptionReason::NilKey, "nil is not a table key"),
             (CorruptionReason::NanKey, "NaN is not a table key"),

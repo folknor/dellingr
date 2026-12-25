@@ -39,7 +39,7 @@
 //!   - KV pairs on stderr for phase timings and heap/object brackets, which
 //!     brokkr.d/bench.lua stores as the iteration's record.
 //!   - Optionally, the brokkr sidecar stream: when `BROKKR_MARKER_FIFO`
-//!     names a writable path, phase markers (`PARSE_START`/`PARSE_END`,
+//!     names a writable FIFO, phase markers (`PARSE_START`/`PARSE_END`,
 //!     `SETUP_*`, `POST_SETUP_*`, `WARM_*`, plus batched `WARM_BLOCK_*` sub-spans)
 //!     and `@name=value` counters are written to it. Without the env var,
 //!     every emit is a no-op. Open or write failures are reported and fail
@@ -76,7 +76,10 @@ use dellingr::{ArgCount, LuaType, Program, RetCount, State};
 mod scenario;
 #[cfg(feature = "snapshot")]
 use scenario::save_bytes;
-use scenario::{Prepared, ScenarioKind, chunk_name, preflight, scenario_kind, wants_host_records};
+use scenario::{
+    Prepared, ScenarioKind, chunk_name, install_host_records, preflight, scenario_kind,
+    wants_host_records,
+};
 
 // Install the counting allocator in this instrumented binary so
 // hotpath-alloc runs observe allocation traffic. Without it, allocations use
@@ -93,40 +96,104 @@ const MAX_WARM_BLOCKS: u32 = 32;
 /// Maximum time to wait for room in the marker FIFO for one line.
 const FIFO_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The marker clock's origin, taken first thing in `main`. brokkr's sidecar
-/// contract stamps every FIFO line in microseconds since the start of the
-/// process it spawned and compares them directly with its `/proc` samples, so
-/// the origin must not wait for the first marker: work before it (State
-/// setup, reading the script) would shift every marker early by that delay.
-static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+// Linux reports process creation in boot-clock ticks. The command name
+// may contain spaces, ')' and non-UTF-8 bytes. Field 3 follows the final
+// ')', so field 22 (starttime) is token 19 of that suffix, zero based.
+#[cfg(target_os = "linux")]
+fn process_start_us(stat: &[u8], hz: libc::c_long) -> io::Result<u128> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process start time");
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .ok_or_else(invalid)?;
+    let ticks = std::str::from_utf8(&stat[end + 1..])
+        .map_err(|_| invalid())?
+        .split_ascii_whitespace()
+        .nth(19)
+        .ok_or_else(invalid)?
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    (u128::from(ticks) * 1_000_000)
+        .checked_div(u128::try_from(hz).map_err(|_| invalid())?)
+        .ok_or_else(invalid)
+}
 
-fn process_start() -> Instant {
-    *PROCESS_START.get_or_init(Instant::now)
+// brokkr samples on CLOCK_BOOTTIME, including suspend. Alignment is
+// approximate by the procfs tick resolution and pre-spawn launch overhead.
+#[cfg(target_os = "linux")]
+fn marker_us() -> io::Result<u128> {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let start = if let Some(&start) = START.get() {
+        start
+    } else {
+        // SAFETY: _SC_CLK_TCK is a valid sysconf selector with no pointer arguments.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let start = process_start_us(&fs::read("/proc/self/stat")?, hz)?;
+        *START.get_or_init(|| start)
+    };
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: now is writable for the duration of clock_gettime.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, now.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful clock_gettime initialized the timespec.
+    let now = unsafe { now.assume_init() };
+    let us = i128::from(now.tv_sec) * 1_000_000 + i128::from(now.tv_nsec) / 1_000;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "boot time before process start");
+    u128::try_from(us)
+        .map_err(|_| invalid())?
+        .checked_sub(start)
+        .ok_or_else(invalid)
+}
+
+// Other Unix hosts retain the main-entry approximation, which excludes
+// launch and loader time and may stop during suspend.
+#[cfg(not(target_os = "linux"))]
+static MAIN_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "linux"))]
+fn marker_us() -> io::Result<u128> {
+    Ok(MAIN_START.get_or_init(Instant::now).elapsed().as_micros())
 }
 
 /// Emit a named phase marker to the brokkr sidecar (if active).
 ///
 /// Protocol: `<timestamp_us> <name>\n` on the FIFO named by
-/// `BROKKR_MARKER_FIFO`, timestamped in microseconds since process start
-/// (`PROCESS_START`).
+/// `BROKKR_MARKER_FIFO`, timestamped in microseconds since estimated
+/// process start (`marker_us`).
 /// Counters use `<timestamp_us> @name=value\n`. The parser lives in brokkr (a
 /// separate repository); the line format is tiny and stable, and a shared
 /// protocol crate for two one-line formats would cost more than it protects.
 fn emit_marker(name: &str) {
-    write_fifo(|us| format!("{us} {name}\n"));
+    write_fifo(name.ends_with("_START"), |us| format!("{us} {name}\n"));
 }
 
 /// Emit a named counter value to the brokkr sidecar (if active).
 ///
 /// Protocol: `<timestamp_us> @<name>=<value>\n`.
 fn emit_counter(name: &str, value: i64) {
-    write_fifo(|us| format!("{us} @{name}={value}\n"));
+    write_fifo(false, |us| format!("{us} @{name}={value}\n"));
+}
+
+#[cfg(unix)]
+fn require_fifo(file: fs::File) -> io::Result<fs::File> {
+    use std::os::unix::fs::FileTypeExt;
+
+    // Check the opened handle so a path replacement cannot redirect a write.
+    if file.metadata()?.file_type().is_fifo() {
+        Ok(file)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a FIFO",
+        ))
+    }
 }
 
 /// Shared FIFO write logic for markers and counters. No-op when
 /// `BROKKR_MARKER_FIFO` is unset. A configured but unusable FIFO fails the run;
 /// a full FIFO is retried for at most `FIFO_WRITE_TIMEOUT`.
-fn write_fifo(line: impl FnOnce(u128) -> String) {
+fn write_fifo(start: bool, line: impl Fn(u128) -> String) {
     use std::sync::OnceLock;
 
     static STATE: OnceLock<Option<std::fs::File>> = OnceLock::new();
@@ -140,6 +207,7 @@ fn write_fifo(line: impl FnOnce(u128) -> String) {
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&path)
+                .and_then(require_fifo)
             {
                 Ok(file) => Some(file),
                 Err(error) => {
@@ -161,20 +229,31 @@ fn write_fifo(line: impl FnOnce(u128) -> String) {
         }
     });
 
-    if let Some(file) = state.as_ref() {
-        let us = process_start().elapsed().as_micros();
-        let line = line(us);
-        if let Err(error) = write_fifo_all(file, line.as_bytes()) {
-            eprintln!("Failed to write BROKKR_MARKER_FIFO: {error}");
-            exit(1);
-        }
+    if let Some(mut file) = state.as_ref()
+        && let Err(error) = write_fifo_line(&mut file, start, || marker_us().map(&line))
+    {
+        eprintln!("Failed to write BROKKR_MARKER_FIFO: {error}");
+        exit(1);
     }
 }
 
-fn write_fifo_all(mut file: &fs::File, bytes: &[u8]) -> io::Result<()> {
+// START describes work still to come, so refresh it after backpressure.
+// END and counters describe work already done and keep the original stamp.
+// One short line per atomic write (POSIX guarantees PIPE_BUF >= 512).
+fn write_fifo_line(
+    writer: &mut impl Write,
+    start: bool,
+    mut render: impl FnMut() -> io::Result<String>,
+) -> io::Result<()> {
     let deadline = Instant::now() + FIFO_WRITE_TIMEOUT;
-    let mut written = 0;
-    while written < bytes.len() {
+    let mut line = render()?;
+    loop {
+        if line.len() > 512 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "oversized marker",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -182,17 +261,19 @@ fn write_fifo_all(mut file: &fs::File, bytes: &[u8]) -> io::Result<()> {
                 "timed out waiting for marker FIFO space",
             ));
         }
-        match file.write(&bytes[written..]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => written += count,
+        match writer.write(line.as_bytes()) {
+            Ok(count) if count == line.len() => return Ok(()),
+            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1).min(remaining));
             }
             Err(error) => return Err(error),
         }
+        if start {
+            line = render()?;
+        }
     }
-    Ok(())
 }
 
 /// Convert a metric to the sidecar's signed counter type. A value past
@@ -424,18 +505,6 @@ fn emit_metrics(metrics: &[Metric]) {
     }
 }
 
-fn host_decode(state: &mut State) -> dellingr::Result<u8> {
-    let (sum, _) = scenario::decode(state)?;
-    state.push_number(sum)?;
-    Ok(1)
-}
-
-fn install_host_records(state: &mut State) -> dellingr::Result<()> {
-    let handle = state.add_rust_fn("_host_decode", host_decode)?;
-    state.push_rust_fn(handle)?;
-    state.set_global("_host_decode")
-}
-
 fn find_bench(state: &mut State, script_path: &std::path::Path, phase: &str) -> Result<(), String> {
     state.get_global(BENCH_FUNCTION).map_err(|error| {
         format!(
@@ -512,8 +581,8 @@ fn run_verify(state: &mut State, result: Option<f64>, required: bool) -> Result<
         .map_err(|e| format!("verify failed: {e}"))
 }
 
-/// Both clocks bracket the same work. FIFO writes can stall, so only
-/// sidecar timestamps can include the cost of writing the START marker.
+/// The inner timer excludes marker traffic. START retries refresh the
+/// sidecar stamp, but the successful write still falls inside that span.
 fn timed_phase<T>(
     marker: &mut impl FnMut(&'static str),
     (start, end): (&'static str, &'static str),
@@ -791,8 +860,8 @@ fn take_result(state: &mut State) -> Result<f64, String> {
 }
 
 fn main() {
-    // Before anything else: the marker clock's origin is process start.
-    process_start();
+    #[cfg(not(target_os = "linux"))]
+    MAIN_START.get_or_init(Instant::now);
 
     #[cfg(feature = "hotpath")]
     let _guard = hotpath::HotpathGuardBuilder::new("dellingr::hotpath")
@@ -980,6 +1049,70 @@ mod tests {
     };
     use dellingr::State;
     use std::path::PathBuf;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn marker_origin_uses_starttime_after_the_whole_command_name() {
+        let stat = b"123 (a ) b\xff) R 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 1234 23";
+        assert_eq!(
+            super::process_start_us(stat, 100).expect("valid stat"),
+            12_340_000
+        );
+        assert!(super::process_start_us(stat, 0).is_err());
+        assert!(super::process_start_us(b"123 (a) R", 100).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_destination_must_be_a_pipe() {
+        use std::os::fd::OwnedFd;
+
+        for path in [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            "/dev/null",
+        ] {
+            let file = std::fs::File::open(path).expect("fixture is readable");
+            assert_eq!(
+                super::require_fifo(file).expect_err("non-pipe").kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let (_reader, writer) = std::io::pipe().expect("anonymous pipe is available");
+        assert!(super::require_fifo(OwnedFd::from(writer).into()).is_ok());
+    }
+
+    #[test]
+    fn only_start_markers_move_after_backpressure() {
+        use std::io::{self, Write};
+
+        #[derive(Default)]
+        struct BusyOnce(Vec<u8>);
+
+        impl Write for BusyOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                if self.0.len() == bytes.len() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for start in [true, false] {
+            let mut writer = BusyOnce::default();
+            let mut stamp = 0;
+            super::write_fifo_line(&mut writer, start, || {
+                stamp += 1;
+                Ok(stamp.to_string())
+            })
+            .expect("the second write accepts the complete line");
+            assert_eq!(writer.0.as_slice(), if start { b"12" } else { b"11" });
+        }
+    }
 
     #[test]
     fn dellingr_bench_requires_a_script_path() {

@@ -18,18 +18,6 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## TEST-004 - tombstoned_keys_and_values_are_not_gc_roots asserts the opposite of its name
-
-Scopes: `heap`, `tables`.
-
-### Account from `heap`
-
-`tests/integration/runtime/gc_literal_and_tombstone_roots.rs`, `tombstoned_keys_and_values_are_not_gc_roots`, asserts precisely one extra object survives. Its name and the comment about collected keys still in dead slots contradict the strong-key rule. A count alone cannot distinguish keeping the key from keeping the value. Render the key's identity before clearing and inspect it through a surviving control in a separate traversal case, or check the two original handles in an internal test. After forced compaction, collect and check the baseline again.
-
-### Account from `tables`
-
-**The GC test name states the opposite of its assertion.** tombstoned_keys_and_values_are_not_gc_roots in tests/integration/runtime/gc_literal_and_tombstone_roots.rs expects baseline + 1 because the key is a strong root. Its final comment speaks of collected keys still in dead slots. The value was collected. The key remains live until compaction. The separate collectable_tombstone_key_survives_next_control_lookup test keeps the control in a live local across collection and therefore cannot prove the table alone retained it.
-
 ## TEST-005 - The filter-in-place test creates no hash tombstones
 
 Scope: `tables`.
@@ -60,11 +48,11 @@ Scope: `host-api`.
 
 **The cross-thread interrupt test can pass without concurrent execution.** a_free_loop_stops_when_another_thread_triggers sleeps on the trigger thread while the other thread still has to compile, load and enter Lua. If the runner is delayed, the initial admission can observe the trigger. Use a callback that signals an already-entered chunk to coordinate the trigger and assert the interruption site. The separate synchronous loop tests do cover back edges.
 
-## TEST-018 - native_work_polls_without_running_lua stops at callback entry
+## TEST-019 - The trace guard's compile-fail examples may never run in the gate
 
-Scope: `strings`, `host-api`.
+Scope: `host-api`, `tooling`.
 
-The `native_work_polls_without_running_lua` integration test triggers the interrupt before the library callback is admitted, so the entry poll answers and the native loop it names never runs. It cannot show that the scanner, or any other loop it covers, polls. The substring scan now has its own tests that trigger from inside a replacement callback; the other native loops the test names need a trigger that lands after entry.
+`src/native_call_trace.rs` claims that a trace guard is not `Send` and cannot be built from outside, and proves both with `compile_fail` doctests. The module exists only under the `native-call-trace` feature, and from the lane names in `brokkr.toml` no documentation lane appears to enable it. Confirm which lanes compile these examples, and give them one if none does.
 
 ## TEST-017 - A fast-path assertion is satisfied by any loop in the program
 

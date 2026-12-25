@@ -35,9 +35,27 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
 - `State::open_libs` is refused while the setup of a raw save runs
   (`ErrorKind::OpenLibsInRawLoadSetup`): the save decides which environment is
   restored. It works as before once the load has returned.
+- Loading rejects a save with a zero `%p` id or counter, or a hash part past
+  the inline size without its marker. The writer never produces these; only
+  edited saves are affected.
+
+### Changed
+
+- `Error::is_recoverable` is true for input that ends in `~`, or in a `.` or
+  `..` where an expression or a vararg parameter is expected.
+- **Replay-visible (at the stack cap only):** `State::open_libs` needs two free
+  stack slots instead of four, and `getmetatable`, `setmetatable`, `rawget` and
+  `string.gmatch` steps no longer push a value they do not use, so they succeed
+  closer to the cap.
+- `cargo run` runs the `dellingr` CLI without naming it, and `--analyze` and
+  `--dump-bytecode` write their output as it is formatted.
 
 ### Fixed
 
+- A string library argument that is missing is reported as `got no value`, not
+  as a supplied nil, and an argument error from `State::to_bytes` and its
+  relatives names the running function.
+- `State::current_source` is `None` once a panic has poisoned the State.
 - **Replay-visible:** decimal literals and numeric string conversions whose
   large exponent cancels a long mantissa convert to the right value.
 - **Replay-visible (saves):** bytecode listings and interrupted-loop errors

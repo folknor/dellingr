@@ -44,8 +44,6 @@ stored history).
   workload measures the region call, not a lookup per call
   (reference/performance.md, "Method calls and field leaves in typed loop
   regions").
-- `bench/host/many_chunks.lua` says the runtime-cache prune falls on every
-  65,536th collection; name `CACHE_PRUNE_INTERVAL` instead of a number.
 - `bench/patterns.lua` says K is chosen "so one call is ~100ms and the
   standalone run takes a few seconds in a release build". The whole run now
   takes well under a second on bygg.
@@ -345,6 +343,15 @@ and interrupt behaviour, and native-stack measurements for anything live
 across a native re-entry. Gate a canonical-dispatch fusion on a profile
 isolating the work it removes and a matched net win including guard
 misses.
+
+### Bracket class ranges in pattern compilation
+
+`bracket_class` in `src/patterns/luapat.rs` sets a range one byte at a time,
+up to 256 insertions for three pattern bytes, and the class is scanned twice.
+Compilation runs without an interrupt poll, so a long pattern of distinct
+classes is the longest stretch between polls (`docs/budget.md` documents it as
+bounded). Filling a range with word masks removes most of that without
+changing a result. Promote on a workload that compiles many such patterns.
 
 ### Snapshot path
 

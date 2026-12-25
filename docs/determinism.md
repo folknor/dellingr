@@ -87,8 +87,10 @@ restore it. See `budget.md`.
   the `FPCR` reader) follows the same contract but is not compiled, linted or
   run by the gate, and counts as unverified. musl, 32-bit targets with SSE2 and
   emulated runs are checked only if a player platform needs them. The library
-  itself has no Unix dependency; only the repository's test suite and the
-  `dellingr-bench` harness are Unix-only, so they do not build on Windows.
+  itself has no Unix dependency. The repository's test suite and
+  `dellingr-bench` are unverified on Windows. The harness uses Unix FIFOs
+  for optional phase markers and rejects a configured `BROKKR_MARKER_FIFO`
+  at runtime on non-Unix platforms.
 - The compiler never constant-folds (each operator is charged however it is
   spelled), so bytecode carries no precomputed arithmetic results.
 

@@ -10,6 +10,7 @@ static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::panic::resume_unwind;
@@ -123,6 +124,8 @@ impl Input {
 }
 
 fn read_source(reader: impl Read) -> io::Result<Vec<u8>> {
+    // Bound the bytes handed to the compiler. StdinLock can read ahead
+    // into its own buffer underneath Take.
     let read_limit = u64::try_from(dellingr::limits::MAX_SOURCE_BYTES + 1)
         .map_err(|_| io::Error::other("the source size limit does not fit in u64"))?;
     let mut source = Vec::new();
@@ -255,7 +258,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<CliArgs
 // The CLI's handled input, parse and runtime failures exit 1. A broken stdout
 // pipe exits quietly with status 0 because there is no reader for additional
 // output. Unhandled panics and process aborts are outside this exit policy.
-fn report_error(error: impl std::fmt::Display) -> ! {
+fn report_error(error: impl Display) -> ! {
     write_stderr(&format!("{ERROR_PREFIX}{error}\n"));
     exit(1);
 }
@@ -265,18 +268,21 @@ fn report_usage_error(error: &str) -> ! {
     exit(1);
 }
 
+// Stream reports so a failed write stops even a large listing mid-format.
+fn write_stdout<T: Display + ?Sized>(stdout: &mut impl Write, output: &T) -> io::Result<()> {
+    write!(stdout, "{output}")?;
+    stdout.flush()
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "The CLI is the host process; printing is its job."
 )]
-fn write_stdout(output: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(output.as_bytes())?;
-    stdout.flush()
-}
-
-fn write_stdout_or_exit(output: &str) {
-    if let Err(error) = write_stdout(output) {
+fn write_stdout_or_exit<T: Display + ?Sized>(output: &T) {
+    // Stdout flushes at every newline, which would make a listing one write
+    // per line.
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    if let Err(error) = write_stdout(&mut stdout, output) {
         exit_for_stdout_error(&error);
     }
 }
@@ -323,7 +329,7 @@ fn write_stderr(output: &str) {
 struct CliCallbacks;
 
 impl HostCallbacks for CliCallbacks {
-    /// Writes the script's bytes unchanged, as reference Lua's `print` does.
+    /// Pass the original bytes to stdout. Windows consoles interpret them as UTF-8.
     fn on_print(&mut self, _source: Option<&[u8]>, _line: u32, message: &[u8]) {
         write_stdout_line_or_exit(message);
     }
@@ -377,7 +383,7 @@ fn run_cli(args: &CliArgs) {
     };
 
     if args.analyze {
-        write_stdout_or_exit(&program.analyze_cost().to_string());
+        write_stdout_or_exit(&program.analyze_cost());
         write_stderr(&format!(
             "{ANALYSIS_WARNING_PREFIX}{}\n",
             CostAnalysis::caveat()
@@ -386,7 +392,7 @@ fn run_cli(args: &CliArgs) {
     }
 
     if args.dump_bytecode {
-        write_stdout_or_exit(&program.disassemble().to_string());
+        write_stdout_or_exit(&program.disassemble());
         return;
     }
 
@@ -419,6 +425,17 @@ fn run_cli(args: &CliArgs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_output_stops_formatting_the_report() {
+        let report = std::fmt::from_fn(|f| {
+            f.write_str("first line\n")?;
+            panic!("formatting continued after the writer ran out of space");
+        });
+        let mut empty: &mut [u8] = &mut [];
+        let error = write_stdout(&mut empty, &report).expect_err("the writer has no capacity");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
 
     fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
         parse_args(args.iter().map(OsString::from))

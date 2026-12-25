@@ -23,12 +23,6 @@ worked the numeric witnesses with integer and rational arithmetic. It has no
 example of a wrong final Lua result: the kernel entries concern intermediate
 helpers.
 
-## MATH-006 - crmath_tables.py mishandles some initializers, missing outputs and interrupted writes
-
-Scope: `math`.
-
-**Generator edge cases and partial failure.** `scripts/crmath_tables.py` advertises standalone specs. Both `dims` and `render` classify a group of strings starting with dots as a struct, so the valid f64 initializer `{.5, .25}` fails splitting on a missing equals sign despite scalar support for leading dots. A decimal `1e-3` also fails the mandatory-dot pattern. The registered files passed. In generation mode the exact output inventory check runs before writing, so a missing generated file prevents regenerating it. All translations finish before writes, but `write_if_changed` writes destinations directly in sequence. An interrupted write can leave a truncated file or mixed generations. The two checks detect drift afterwards. Make the inventory check strict in verification mode, allow generation to recreate missing outputs, and stage complete files before replacement. No atomic batch guarantee is currently documented.
-
 ## MATH-007 - The unbiased random range claim is too broad, and an example names a missing constant
 
 Scopes: `math`; in the performance hunt, `math`.

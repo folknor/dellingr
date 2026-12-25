@@ -130,11 +130,16 @@ type and a string that is not valid UTF-8. `State::raw_fields` reads its
 tuple of fields in order and returns the first of these errors, the one the
 same reads made one by one would have returned.
 
-The host-facing `State::check_any` and `State::check_type` helpers set the
-function name only when validation fails. They ask the active Rust callback for
-its name while that callback is running. `check_optional_type` uses the same
-path when a present, non-nil value has the wrong type. Other errors returned
-directly by a callback are not given a function name automatically.
+The host-facing `State::check_any` and `State::check_type` helpers and the
+string check behind `State::to_bytes` resolve the active Rust callback's name
+only when validation fails. `check_optional_type` uses the same path when a
+present, non-nil value has the wrong type. Returning an error from a callback
+does not assign or replace its function name.
+
+For a required argument's type mismatch, `ArgError::received` distinguishes
+an omitted argument (`None`, displayed as `got no value`) from an explicit
+nil (`Some(LuaType::Nil)`, displayed as `got nil`). This also applies when
+the function accepts several types, as with a string or number in `string.sub`.
 
 The name is the active Rust function's own diagnostic name, a property of its
 function-table entry fixed when the entry was created:

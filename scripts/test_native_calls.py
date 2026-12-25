@@ -9,6 +9,35 @@ from unittest.mock import patch
 import native_calls as guard
 
 
+class SanitizeTests(unittest.TestCase):
+    def test_incomplete_delimiters_report_the_opening_offset(self):
+        for source in ('r"open', 'br###"short"##', 'cr#"open', r"'\n", r"b'\x41",
+                       r"'\n; let x = 'a';", "b'x", '"open\\', "/* /* closed */"):
+            for prefix in ("", "fn f() {\n    "):
+                with self.subTest(source=source, prefix=prefix):
+                    with self.assertRaisesRegex(ValueError, f"offset {len(prefix)}$"):
+                        guard.sanitize(prefix + source)
+
+    def test_raw_strings_match_the_full_delimiter(self):
+        for prefix in ("r", "br", "cr"):
+            for count in (0, 24, 255):
+                hashes = "#" * count
+                inner = '"' + hashes[:-1] if count else ""
+                literal = prefix + hashes + '"' + inner + "// hidden\ncall()" + '"' + hashes
+                source = "x = " + literal + "; // visible"
+                blank = "".join("\n" if c == "\n" else " " for c in literal)
+                for keep in (False, True):
+                    code, comments = guard.sanitize(source, keep_strings=keep)
+                    tail = ";" + " " * len(" // visible")
+                    self.assertEqual(code, "x = " + (literal if keep else blank) + tail)
+                    self.assertEqual(comments, [(2, "// visible")])
+
+    def test_character_escapes_and_lifetimes(self):
+        for literal in (r"'\''", r"b'\\'", r"'\n'", r"b'\x41'", r"'\u{1_f600}'"):
+            code, _ = guard.sanitize(literal + " &'a T", keep_strings=True)
+            self.assertEqual(code, " " * len(literal) + " &'a T")
+
+
 class SourceFixture(unittest.TestCase):
     """A throwaway source tree under .scratch/, shared by the checkers built
     on native_calls' lexer (test_poison_contract.py subclasses it)."""
@@ -282,7 +311,7 @@ fn plain() { hotpath::measure(); }
 
 
 def main():
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeCallTests)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(stream=sys.stderr).run(suite)
     if not result.wasSuccessful():
         return 1

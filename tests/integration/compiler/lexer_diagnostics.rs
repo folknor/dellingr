@@ -29,6 +29,51 @@ fn unfinished_long_comment_has_its_own_message() {
 }
 
 #[test]
+fn unfinished_operators_and_dots_need_immediate_continuation() {
+    for (prefix, suffix, token) in [
+        ("return 1 ~", "= 2", "~"),
+        ("return .", "5", "."),
+        ("return ..", ".", ".."),
+        ("function f() return .", "5 end", "."),
+        ("function f(...) return ..", ". end", ".."),
+        ("function f(.", "..) end", "."),
+        ("function f(x, ..", ".) end", ".."),
+    ] {
+        let err = load_error(prefix);
+        match err.kind() {
+            ErrorKind::SyntaxError(SyntaxError::UnfinishedNotEqual) => assert_eq!(token, "~"),
+            ErrorKind::SyntaxError(SyntaxError::UnfinishedDots { found }) => {
+                assert_eq!(found, token.as_bytes());
+            }
+            _ => panic!("{prefix:?}: {err}"),
+        }
+        assert_eq!(err.column() as usize, prefix.len() - token.len() + 1);
+        assert!(err.is_recoverable(), "{prefix:?}");
+        dellingr::Program::compile(format!("{prefix}{suffix}"), None)
+            .expect("appending directly completes the source");
+
+        for gap in [" ", "\n"] {
+            for rest in ["", suffix] {
+                let source = format!("{prefix}{gap}{rest}");
+                assert!(!load_error(&source).is_recoverable(), "{source:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dot_prefixes_require_a_legal_expression_or_vararg_parameter() {
+    for source in [
+        "local .",
+        "local ..",
+        "function f() return ..",
+        "return 1 ~x",
+    ] {
+        assert!(!load_error(source).is_recoverable(), "{source:?}");
+    }
+}
+
+#[test]
 fn incomplete_numbers_at_eof_are_recoverable() {
     for source in [
         "x = 1e",

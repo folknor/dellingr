@@ -22,34 +22,6 @@ On the limit-wording entries the bytecode hunter calls the current behavior
 useful, and notes that tightening the compiler to fit the descriptions could
 change accepted scripts and replay behavior.
 
-## FRONT-003 - Recoverable prefixes fall through to permanent token errors
-
-Scope: `frontend`.
-
-**Claim.** `SyntaxError::is_recoverable` says it recognizes a construct appending text can complete. `Error::is_recoverable` describes a host deciding whether to keep reading. The compatibility guide narrows the guarantee for incomplete tokens to the token itself. These examples can complete the whole source.
-
-| Source at EOF | Append exactly | Current result |
-| --- | --- | --- |
-| `return 1 ~` | `= 2` | InvalidCharacter('~'), false |
-| `return .` | `5` | UnexpectedSymbol near '.', false |
-| `return ..` | `.` | UnexpectedSymbol near '..', false |
-
-The first becomes inequality, the second a fractional literal, the third the root vararg. In particular the lexer itself says the tilde is the first half of a supported token. It treats EOF like a present wrong second byte. For dots the lexer commits to punctuation, and the parser sees a real token where it requires an expression. `err_near` only recognizes an actual EOF token. An appended newline would destroy these completions, just as it would for an incomplete exponent.
-
-This is a gap in the broad public description. The documented specific cases for exponents, short strings and comments do have dedicated handling. Decide whether the API promises a lexical continuation check or a narrower list of recognized cases. For the former, distinguish EOF after a partial operator and use expression context for dot prefixes. Test actual concatenation of the two inputs and permanent errors with an intervening space. For the latter, document the false negatives explicitly. The existing exceptions for earlier invalid syntax still apply.
-
-## FRONT-006 - MAX_EXPRESSIONS and MAX_FRAME_SLOTS are described too broadly
-
-Scopes: `frontend`, `bytecode`.
-
-### Account from `frontend`
-
-**Expression count.** `MAX_EXPRESSIONS` is advertised as the maximum expressions in one source construct. It bounds comma expression lists and flattened concatenations. A single addition chain with 256 terms works, as do long logical chains and constructors. The long flat chain tests depend on this. Name the two bounded lists in rustdoc and the source limits guide.
-
-### Account from `bytecode`
-
-MAX_EXPRESSIONS is described as the maximum expressions in one source construct. It bounds comma-separated expression lists and flattened concat operands. A single logical chain of 256 comparisons, a 256-term sum and a 256-entry constructor all compile under the relevant parser loops. Name the limited lists explicitly. Likewise MAX_FRAME_SLOTS bounds parameters plus simultaneous locals. The actual register frame can exceed 255, as a table plus 255 positional registers already demonstrates. The verifier deliberately checks max_stack separately.
-
 ## FRONT-009 - Program::compile documents constant folding that does not exist
 
 Scopes: `cost-and-errors`, `host-api`, `frontend`, `heap`; in the performance hunt, `startup`.
@@ -82,15 +54,3 @@ Program::compile says compilation folds constant arithmetic. docs/budget.md and 
 ### Account from `startup` (performance hunt)
 
 **Documentation discrepancy in code.** The public comment on `Program::compile` says compilation folds constant arithmetic. The arithmetic generator emits it even with two literals, and the unary parser emits negation. FastPass can factor computations at execution while retaining charges. The public wording is misleading. Keep the floating-point environment check and its precedence.
-
-## FRONT-010 - Open constructor batches exceed the advertised maximum
-
-Scopes: `bytecode`, `tables`.
-
-### Account from `bytecode`
-
-docs/limits.md describes MAX_TABLE_BATCH_SIZE as array entries per constructor batch. The public constant in src/limits.rs says maximum array entries emitted in a batch. It is the fixed count limit and batch stride. With 254 positional literals followed by a call returning two values, parse_table has no earlier flush, Generator::table emits a single open SET_LIST, and Frame::run_frame charges and reg_set_list writes **256** entries in one operation. With 255 returned values that becomes 509. A host reasoning about the largest atomic ArrayElement debit from the published 255 would be wrong. docs/budget.md correctly gives the live-count rule and zero static units. The dynamic constructor integration test uses 255 preceding entries, which flush first and miss this boundary. Test 254 plus two with a budget that admits the batch and then refuses a following positive charge. Document the fixed stride and open exception. Splitting the batch would change refusal points.
-
-### Account from `tables`
-
-**Open constructor batches exceed the advertised maximum.** src/limits.rs describes MAX_TABLE_BATCH_SIZE as the maximum array entries emitted in a batch and docs/limits.md says entries per constructor batch. In `local t = {1, table.unpack({}, 1, 255)} return t[1]` the parser keeps the one pending value and emits an open final flush. The unpack returns 255 nil results. OP_SET_LIST in src/vm/frame.rs counts 256 slots, charges 256 ArrayElements atomically, and reg_set_list stores all 256. The limit is the fixed batch size and key stride. An open batch may include 254 pending values plus 255 results. Document that distinction. Splitting the batch would change budget admission. The compiler test dynamic_table_tail_uses_the_batch_after_flushed_values starts with a full prefix, which flushes before the expandable call.

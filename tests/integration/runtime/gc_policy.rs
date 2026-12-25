@@ -1,6 +1,33 @@
 use dellingr::State;
 
 #[test]
+fn initial_zero_collects_once_before_switching_to_the_recomputed_threshold() {
+    let minimum = 1_000_000;
+    let mut state = State::builder().raw().gc_policy(0, minimum, 2).build();
+    assert!(state.heap_size() > 0);
+    assert_eq!(state.gc_threshold(), 0);
+    assert!(state.gc_should_run());
+
+    state.new_table().expect("room for the first table");
+    assert_eq!(state.gc_threshold(), minimum);
+    let with_one = state.heap_size();
+    state.pop(1).expect("one table on the stack");
+    state.new_table().expect("room for the second table");
+    assert_eq!(state.heap_size(), with_one + 1);
+
+    state.gc_set_threshold(0);
+    for _ in 0..2 {
+        state.pop(1).expect("one table on the stack");
+        state.new_table().expect("room for a replacement table");
+        assert_eq!(state.heap_size(), with_one);
+        assert_eq!(state.gc_threshold(), 0);
+    }
+
+    let standard = State::builder().gc_policy(0, minimum, 2).build();
+    assert_eq!(standard.gc_threshold(), minimum);
+}
+
+#[test]
 fn custom_gc_policy_sets_initial_and_recomputed_thresholds() {
     let initial_threshold = 1_000_000;
     let minimum_threshold = 7;

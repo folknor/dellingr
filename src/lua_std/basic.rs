@@ -370,9 +370,11 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     ("getmetatable", |state| {
         check_any_named(state, 1, "getmetatable")?;
         state.set_top(1)?;
-        raw_metafield(state, 1)?;
-        // Stack: [object, metatable_or_nil]
-        state.remove(1)?;
+        let (result, _) = state.visible_metatable(1)?;
+        *state
+            .stack
+            .last_mut()
+            .expect("the object is the sole argument") = result;
         Ok(1)
     }),
     // setmetatable(table, metatable)
@@ -385,10 +387,10 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // Ignore any extra arguments (Lua does) so set_metatable_of below reads
         // the replacement metatable, not a trailing argument.
         state.set_top(2)?;
-        if raw_metafield(state, 1)? {
+        let (_, protected) = state.visible_metatable(1)?;
+        if protected {
             return Err(state.library_error(LibraryError::ProtectedMetatable));
         }
-        state.pop(1)?;
         // Stack: [table, metatable]
         state.set_metatable_of(1)?;
         // Stack: [table]
@@ -400,12 +402,7 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         check_type_named(state, 1, LuaType::Table, "rawget")?;
         check_any_named(state, 2, "rawget")?;
         state.set_top(2)?;
-        // Stack: [table, key]
-        // Use the raw table access (set_table_raw's counterpart)
-        state.push_value(2)?; // push key
-        state.get_table_raw(1)?;
-        // Stack: [table, key, value]
-        state.remove(1)?;
+        state.get_table_raw(1)?; // Replace the key in place.
         state.remove(1)?;
         Ok(1)
     }),
@@ -541,23 +538,4 @@ pub(crate) fn open_base(state: &mut State) -> Result<()> {
     state.pop_metatable_onto(-2)?;
     state.pop_to_global("_G")?;
     Ok(())
-}
-
-/// Pushes the raw metatable when unprotected, otherwise its `__metatable` value.
-fn raw_metafield(state: &mut State, idx: isize) -> Result<bool> {
-    state.get_metatable_of(idx)?;
-    if state.typ(-1) == LuaType::Nil {
-        return Ok(false);
-    }
-    state.push_value(-1)?;
-    state.push_meta_name(MetaName::Metatable)?;
-    state.get_table_raw(-2)?;
-    if state.typ(-1) != LuaType::Nil {
-        state.remove(-2)?;
-        state.remove(-2)?;
-        Ok(true)
-    } else {
-        state.pop(2)?;
-        Ok(false)
-    }
 }

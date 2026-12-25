@@ -8,6 +8,8 @@
 //! below is one such path, named in reference/native-calls.toml with its
 //! ordered edges; `scripts/native_calls.py` keeps that inventory, the
 //! `native_call!` wrappers in src/ and these lists in agreement.
+//! Coverage is exhaustive over non-excluded edges. At the Rust function
+//! pointer boundary we sample combinations of caller and callback body.
 //!
 //! Every scenario recurses through its own path until `MAX_NATIVE_CALL_DEPTH`
 //! is used up (callthrough levels fill any remainder its cycle size leaves),
@@ -361,6 +363,28 @@ const SCENARIOS: &[Scenario] = &[
         raises: false,
     },
     Scenario {
+        // Keep the same comparator body under both tail prefixes. The Lua
+        // wrapper lets the caller check the sorted table after the tail call.
+        name: "tail_sort",
+        setup: "local function sort(t, cmp) return table.sort(t, cmp) end",
+        step: "local t = {2, 1}
+            sort(t, function(a, b) DESCEND return a < b end)
+            if t[1] ~= 1 or t[2] ~= 2 then error('sort') end",
+        native: 1,
+        meta: 0,
+        raises: false,
+    },
+    Scenario {
+        name: "tail_callable_sort",
+        setup: "local function sort(t, cmp) return t(cmp) end",
+        step: "local t = setmetatable({2, 1}, {__call = table.sort})
+            sort(t, function(a, b) DESCEND return a < b end)
+            if t[1] ~= 1 or t[2] ~= 2 then error('sort') end",
+        native: 1,
+        meta: 0,
+        raises: false,
+    },
+    Scenario {
         name: "sort_metamethods_comparator",
         setup: "",
         step: "local calls, t = 0, setmetatable({2, 1}, {__index = function() end})
@@ -625,6 +649,15 @@ const SCENARIOS: &[Scenario] = &[
         setup: "",
         step: "local r = string.gsub('a', '%a', function() DESCEND return 'b' end)
             if r ~= 'b' then error('gsub') end",
+        native: 1,
+        meta: 0,
+        raises: false,
+    },
+    Scenario {
+        name: "tail_gsub_pattern_function",
+        setup: "local function sub(f) return string.gsub('a', '%a', f) end",
+        step: "local r, count = sub(function() DESCEND return 'b' end)
+            if r ~= 'b' or count ~= 1 then error('gsub') end",
         native: 1,
         meta: 0,
         raises: false,
@@ -1350,11 +1383,29 @@ fn assert_scenario_path(name: &str, path: &[&str]) {
     }
 }
 
+#[cfg(feature = "native-call-trace")]
+fn check_trace_guard_order() {
+    use dellingr::native_call_trace::{active_path, record};
+
+    let ((), edges) = dellingr::with_native_call_trace(|| {
+        let outer = record("recursive");
+        let middle = record("middle");
+        let inner = record("recursive");
+        assert!(std::panic::catch_unwind(|| drop(outer)).is_err());
+        assert_eq!(active_path(), Some(vec!["middle", "recursive"]));
+        drop(inner);
+        drop(middle);
+        assert_eq!(active_path(), Some(vec![]));
+    });
+    assert_eq!(edges, ["middle", "recursive"]);
+}
+
 // This build observes control flow, not the shipped stack envelope. Its
 // instrumentation has its own generous stack and never enters a release lane.
 #[cfg(feature = "native-call-trace")]
 #[test]
 fn native_call_edge_coverage() {
+    check_trace_guard_order();
     stack::on_stack("native_call_edge_coverage", 32 << 20, || {
         let inventory = native_call_inventory();
         let mut covered = std::collections::BTreeSet::new();
@@ -1434,6 +1485,8 @@ scenario_tests!(
     callable_rust,
     tail_rust,
     tail_callable_rust,
+    tail_sort,
+    tail_callable_sort,
     sort_metamethods_comparator,
     sort_metamethods_length,
     sort_metamethods_read,
@@ -1456,6 +1509,7 @@ scenario_tests!(
     gsub_empty_function,
     gsub_plain_function,
     gsub_pattern_function,
+    tail_gsub_pattern_function,
     gsub_pattern_captures,
     gsub_empty_table,
     gsub_plain_table,

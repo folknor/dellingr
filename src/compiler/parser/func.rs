@@ -97,21 +97,22 @@ impl<'a> Parser<'a> {
             return Ok((args, is_vararg));
         }
 
-        // Check for vararg-only function: function(...)
-        if self.input.try_pop(TokenKind::DotDotDot)?.is_some() {
-            is_vararg = true;
-            self.expect(TokenKind::RParen)?;
-            return Ok((args, is_vararg));
-        }
-
-        args.push(self.expect_variable_identifier()?);
-        while self.input.try_pop(TokenKind::Comma)?.is_some() {
-            // Check for vararg after comma: function(a, b, ...)
-            if self.input.try_pop(TokenKind::DotDotDot)?.is_some() {
+        loop {
+            let token = *self.input.peek()?;
+            if token.typ == TokenKind::DotDotDot {
+                self.input.next()?;
                 is_vararg = true;
                 break;
             }
+            if matches!(token.typ, TokenKind::Dot | TokenKind::DotDot)
+                && self.input.ends_source(token)
+            {
+                return Err(self.err_near(token, |found| SyntaxError::UnfinishedDots { found }));
+            }
             args.push(self.expect_variable_identifier()?);
+            if self.input.try_pop(TokenKind::Comma)?.is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::RParen)?;
         Ok((args, is_vararg))

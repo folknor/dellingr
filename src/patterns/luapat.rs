@@ -495,7 +495,10 @@ impl<'a> Compiler<'a> {
     /// the `Item::Fail` the caller appends sits exactly where the malformed
     /// item would have been.
     fn compile_items(&mut self) -> Result<()> {
-        // bounded: one pass over the pattern string's bytes.
+        // bounded: each item consumes pattern bytes. The entire compile
+        // runs before any matcher poll, even for a new gmatch iterator.
+        // Brackets take two scans and up to 256 inserts per range, and
+        // class interning searches a tree bounded by the atom count.
         while self.pos < self.pattern.len() {
             let byte = self.pattern[self.pos];
             self.pos += 1;

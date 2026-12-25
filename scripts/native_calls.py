@@ -54,6 +54,9 @@ EDGE_ID = re.compile(r"^([\w:.]+)->(\w+)(?::([\w-]+))?$")
 
 # ---------------------------------------------------------------- lexing
 
+RAW_STRING = re.compile(r'(?:b|c)?r(#*)"')
+ESCAPED_CHAR = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)'")
+
 
 def sanitize(text, keep_strings=False):
     """Blank literals and comments, keeping offsets and newlines.
@@ -85,6 +88,7 @@ def sanitize(text, keep_strings=False):
             out.append(blank(text[i:j]))
             i = j
             continue
+        keep = False
         if text.startswith("/*", i):
             depth = 0
             j = i
@@ -99,48 +103,47 @@ def sanitize(text, keep_strings=False):
                         break
                 else:
                     j += 1
-            seg = text[i:j]
-            line += seg.count("\n")
-            out.append(blank(seg))
-            i = j
-            continue
-        raw = re.match(r'(?:b|c)?r(#*)"', text[i:i + 24])
-        if raw and not ident_before(i):
+            if depth:
+                raise ValueError(f"unterminated block comment at offset {i}")
+        elif (raw := RAW_STRING.match(text, i)) and not ident_before(i):
             hashes = raw.group(1)
-            end = text.find('"' + hashes, i + raw.end())
+            end = text.find('"' + hashes, raw.end())
+            if end < 0:
+                raise ValueError(f"unterminated raw string at offset {i}")
             j = end + 1 + len(hashes)
-            seg = text[i:j]
-            line += seg.count("\n")
-            out.append(seg if keep_strings else blank(seg))
-            i = j
-            continue
-        if c == '"' or (c in "bc" and text.startswith('"', i + 1) and not ident_before(i)):
+            keep = keep_strings
+        elif c == '"' or (c in "bc" and text.startswith('"', i + 1) and not ident_before(i)):
             j = i + (1 if c == '"' else 2)
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                raise ValueError(f"unterminated string at offset {i}")
             j += 1
-            seg = text[i:j]
-            line += seg.count("\n")
-            out.append(seg if keep_strings else blank(seg))
-            i = j
-            continue
-        if c == "'" or (c == "b" and text.startswith("'", i + 1) and not ident_before(i)):
+            keep = keep_strings
+        elif c == "'" or (c == "b" and text.startswith("'", i + 1) and not ident_before(i)):
             k = i + (1 if c == "'" else 2)
             if k < n and text[k] == "\\":
-                j = text.find("'", k + 2) + 1
-                out.append(blank(text[i:j]))
-                i = j
+                escape = ESCAPED_CHAR.match(text, k)
+                if not escape:
+                    raise ValueError(f"invalid or unterminated character literal at offset {i}")
+                j = escape.end()
+            elif k + 1 < n and text[k + 1] == "'":
+                j = k + 2
+            elif c == "b":
+                raise ValueError(f"unterminated byte literal at offset {i}")
+            else:
+                # A lifetime or a label.
+                out.append(c)
+                i += 1
                 continue
-            if k + 1 < n and text[k + 1] == "'":
-                out.append(blank(text[i:k + 2]))
-                i = k + 2
-                continue
-            # A lifetime or a label.
+        else:
             out.append(c)
             i += 1
             continue
-        out.append(c)
-        i += 1
+        seg = text[i:j]
+        line += seg.count("\n")
+        out.append(seg if keep else blank(seg))
+        i = j
     return "".join(out), comments
 
 

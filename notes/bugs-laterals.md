@@ -49,18 +49,6 @@ Scopes: `fast-paths`; in the performance hunt, `loop-regions`.
 
 eval treats every non-arithmetic variant as a copy. The runner relies on shape flags and match guards to ensure only Copy reaches that fallback. A future misclassification could silently compute a value. Give pure operations a distinct representation or make impossible operations fail at plan construction with an exhaustive check.
 
-## LAT-010 - The base library makes avoidable stack pushes
-
-Scope: `strings`.
-
-**Simplify stack use in the base library.** `rawget` duplicates its key before calling `get_table_raw`, although that method replaces the top key in place. The leaf even simulates this temporary push. `raw_metafield` duplicates the metatable and pushes the event name although `State::metatable_field` already performs raw lookup without either push. The general `gmatch` step explicitly pushes an unread pattern to preserve an older refusal point. These are candidates for removing avoidable stack failures together with the corresponding simulated checks. Test the actual cap and fault injection across both calling routes. The iterator must remain rooted through result staging and commit only after all pushes succeed.
-
-## LAT-014 - Snapshots write the source name once per chunk
-
-Scope: `frontend`.
-
-**Snapshot size outside scope.** All children share one source-name Arc in memory. `encode_bytecode` visits every nested chunk of a reachable function and the wire encoder writes the full name per chunk. `intern_bytecode_sources` only restores sharing after decode. A reachable root with 255 empty direct children and a 256 KiB source name writes 64 MiB of identical name bytes alone. Consider a deterministic source-name table indexed by first occurrence on a future format revision. This is a space tradeoff and would change snapshot contents.
-
 ## LAT-019 - The shared math evaluation has not been measured
 
 Scope: `math`, `fast-paths`.
@@ -68,9 +56,3 @@ Scope: `math`, `fast-paths`.
 The math library's callbacks and its library leaves now share one validate, price and evaluate definition (`Operation::evaluate` in `src/lua_std/math.rs`). Each leaf used to be a direct, force-inlined call; it now goes through a second dispatch, and through a function pointer for the one-argument functions. Two readers flagged this as a possible slowdown and neither measured it. A matched A/B between the commit that introduced the shared definition and its parent, on a registered workload heavy in `math.floor` or `math.sqrt` and with `--meter finite` as well, settles it. If it costs, keep the one definition and make the leaf resolve its operation at compile time.
 
 Three later changes to the table library are unmeasured in the same way, all in the commit after 0b48ebb. A raw `table.move` charges each copy as it makes it. A sort of strings keeps one value buffer and looks up the interned bytes in every comparison, where it used to build a second buffer of keys. The raw positional shifts go through one shared admission function.
-
-## LAT-018 - Two recipes build the same bytecode runtime
-
-Scope: `host-api`.
-
-**One runtime construction recipe would reduce replay drift risk.** resolve_bytecode_runtime and resolve_bytecode_runtime_no_gc in src/vm.rs independently build the same BytecodeRuntime, including numeric loop and leaf recognition under the State's costing. Keep their distinct literal allocation and rooting protocols, but construct the runtime from the finalized literals, bytecode and costing in one place. There is no observed pricing mismatch today.

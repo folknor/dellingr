@@ -1,5 +1,6 @@
 [package]
 name = "dellingr"
+default-run = "dellingr"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.99"

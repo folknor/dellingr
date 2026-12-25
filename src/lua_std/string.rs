@@ -254,9 +254,9 @@ fn map_ascii_case(
     map: fn(&mut [u8]),
 ) -> Result<u8> {
     check_string_or_number(state, 1, function_name)?;
-    // A string is read once: the first byte the mapping changes, if any,
-    // decides between returning it and copying it, and the copy is mapped
-    // from there (the bytes before it map to themselves).
+    // The first changed byte decides whether a copy is needed. Even a
+    // change at the last byte copies the whole string after the scan.
+    // Only the suffix starting at that byte needs mapping.
     let (mut s, first) = if state.typ(1) == LuaType::String {
         let bytes = state.to_bytes(1)?;
         let Some(first) = bytes.iter().position(changes) else {
@@ -558,6 +558,9 @@ impl<'r> Template<'r> {
         weights: GsubWeights,
         joined: bool,
     ) -> std::result::Result<(), GsubStop> {
+        // One application is a bounded batch under the search or position
+        // poll. On the second match it includes both building the plan and
+        // executing it. The string cap bounds the total capture output.
         if self.applied && self.plan.is_none() {
             self.plan = self.compile();
         }
@@ -1818,14 +1821,10 @@ pub(super) fn gmatch_step(state: &mut State) -> Result<u8> {
     // every accepted match leaves the iterator at its end, and a fresh one
     // has none.
     let lastmatch = resumed.then_some(pos);
-    // The subject goes into slot 2 for the search and the capture pushes,
-    // which read it from the stack. The iterator holds its compiled program,
-    // so nothing reads the pattern in slot 3; it is pushed anyway so the
-    // step's stack footprint, and with it where a call at the stack cap is
-    // refused, stays as it was when the matcher looked the program up there.
+    // Slot 1 roots the iterator, including its pattern, through the last
+    // capture push. Search and capture staging read the subject in slot 2.
     state.set_top(1)?;
     state.push_string_ptr(subject)?;
-    state.push_string_ptr(pattern)?;
 
     // Lua 5.4 semantics: an empty match ending where the previous accepted
     // match ended is rejected and the scan resumes one byte later, so

@@ -64,8 +64,9 @@
 # before 0cc99ec, a `_v2` kind before the commit that added it) exits without
 # the scenario KVs, a bound meter before 183b8ea exits 2, and a workload
 # whose `since` names a later commit is refused by bench.lua's preflight.
-# Markers before 2ddf06b are stamped from the first emit, not process start: durations between
-# them hold, their positions against brokkr's process samples do not.
+# Linux markers use boot time since procfs process start. Allow for tick
+# resolution and brokkr's pre-spawn reading when comparing with samples.
+# Older runs used Rust main (first emit before 2ddf06b) and missed suspend.
 
 bench_lib = "lib"
 
@@ -339,6 +340,13 @@ xxhash = "7b837e19b952532d8c542649a9811e03"
 file = "bench/list_literals.lua"
 xxhash = "69948cfa2e1cb8ea44e935f481d3fa16"
 
+[data.workloads.bench.gc_retained_churn]
+file = "bench/gc_retained_churn.lua"
+xxhash = "56575d44ead7e8eb0a7a6cd31b1984ea"
+
+# Historical gc_churn keeps its world only through the standalone footer.
+# After SETUP it can be collected. Use gc_retained_churn for a live world
+# across POST_SETUP and WARM as well.
 [data.workloads.bench.gc_churn]
 file = "bench/gc_churn.lua"
 xxhash = "1ed1ab2e97827b61e317a94d3f197a5a"
@@ -642,6 +650,13 @@ xxhash = "e4b06b2405ded3bf4515ca750eb84976"
 file = "examples/alloc/list_literals.lua"
 xxhash = "f1242d5988d552fa7c7f3d23855f9696"
 
+[data.workloads.hotpath.gc_retained_churn]
+file = "examples/alloc/gc_retained_churn.lua"
+xxhash = "3b0b22944f407cb04b68ac7417bec7b7"
+
+# Historical gc_churn keeps its world only through the standalone footer.
+# After SETUP it can be collected. Use gc_retained_churn for a live world
+# across POST_SETUP and WARM as well.
 [data.workloads.hotpath.gc_churn]
 file = "examples/alloc/gc_churn.lua"
 xxhash = "9c89ca315d197f5c3bd4c31cfd79d065"
@@ -828,7 +843,7 @@ xxhash = "2b5ba612c2a968102ebd90fbaf2c87d9"
 [data.scenarios.bench.many_chunks_v2]
 file = "bench/host/many_chunks_v2.lua"
 count = 70000
-xxhash = "a27ed31d2ada6d828783c2f7944af216"
+xxhash = "1f7d93d02da8db6e3cb8baf3e277c7de"
 
 [data.scenarios.bench.invoke_typed_v2]
 file = "bench/host/invoke_typed_v2.lua"
@@ -858,7 +873,7 @@ xxhash = "b52e4d7e6e698456d51ebf4eb044f597"
 [data.scenarios.hotpath.many_chunks_v2]
 file = "bench/host/small/many_chunks_v2.lua"
 count = 200
-xxhash = "b898035c5e1d0547a7afe3425fab21ad"
+xxhash = "199ba9cd6a6690a39b0272e6359d4a18"
 
 [data.scenarios.hotpath.invoke_typed_v2]
 file = "bench/host/small/invoke_typed_v2.lua"

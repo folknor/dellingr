@@ -460,6 +460,14 @@ impl Parser<'_> {
             TokenKind::Nil => Expr::new(tok.origin(), ExprKind::Nil),
             TokenKind::False => Expr::new(tok.origin(), ExprKind::False),
             TokenKind::True => Expr::new(tok.origin(), ExprKind::True),
+            // A single dot can always become a fraction. Two dots can
+            // only become an expression where `...` is legal.
+            TokenKind::Dot | TokenKind::DotDot
+                if (tok.typ == TokenKind::Dot || self.funcs.chunk.is_vararg)
+                    && self.input.ends_source(tok) =>
+            {
+                return Err(self.err_near(tok, |found| SyntaxError::UnfinishedDots { found }));
+            }
             TokenKind::DotDotDot => {
                 if !self.funcs.chunk.is_vararg {
                     return Err(self.error_at(SyntaxError::VarargOutsideVarargFunction, tok.start));

@@ -19,6 +19,18 @@ pub(super) fn wants_host_records(source: &[u8]) -> bool {
         .any(|line| line.trim_ascii_end() == HOST_RECORDS_DIRECTIVE)
 }
 
+fn host_decode(state: &mut State) -> dellingr::Result<u8> {
+    let (sum, _) = decode(state)?;
+    state.push_number(sum)?;
+    Ok(1)
+}
+
+pub(super) fn install_host_records(state: &mut State) -> dellingr::Result<()> {
+    let handle = state.add_rust_fn("_host_decode", host_decode)?;
+    state.push_rust_fn(handle)?;
+    state.set_global("_host_decode")
+}
+
 /// The line prefix that makes a file a Rust-driven scenario rather than a
 /// `_bench` workload: `-- Harness scenario: <kind>`, exactly one whole line.
 const SCENARIO_DIRECTIVE: &[u8] = b"-- Harness scenario:";
@@ -166,7 +178,7 @@ static ALIVE: FieldName = FieldName::new("alive");
 
 /// Decode eight own fields in one batch. Both callbacks return the Lua
 /// fallback's sum. The updating callback also needs the original x.
-pub(super) fn decode(state: &State) -> dellingr::Result<(f64, f64)> {
+fn decode(state: &State) -> dellingr::Result<(f64, f64)> {
     let (x, y, vx, vy, hp, player, kind, alive): (f64, f64, f64, f64, f64, u32, &str, bool) =
         state.raw_fields(1, (&X, &Y, &VX, &VY, &HP, &PLAYER, &KIND, &ALIVE))?;
     let kind_len = kind.len() as f64;

@@ -96,6 +96,33 @@ fn dump_bytecode_lists_the_program_without_running_it() {
 }
 
 #[test]
+fn help_skips_remaining_arguments_and_final_checks_only() {
+    let help = run(["--help"]);
+    let early = run(["--analyze", "--dump-bytecode", "-h", "--unknown"]);
+    assert!(early.status.success());
+    assert_eq!(early.stdout, help.stdout);
+    assert!(early.stderr.is_empty());
+
+    let late = run(["--unknown", "--help"]);
+    assert_eq!(late.status.code(), Some(1));
+    assert!(late.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&late.stderr).contains("unknown option"));
+}
+
+#[test]
+fn snapshot_probe_is_private_and_requires_a_standalone_invocation() {
+    // dellingr_bin already verifies the exact standalone reply for this build.
+    let probe = "--internal-snapshot-shape";
+    let help = run(["--help"]);
+    assert!(!String::from_utf8_lossy(&help.stdout).contains(probe));
+
+    let combined = run([probe, "--help"]);
+    assert_eq!(combined.status.code(), Some(1));
+    assert!(combined.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&combined.stderr).contains("unknown option"));
+}
+
+#[test]
 fn help_and_usage_errors_share_the_generated_usage_line() {
     let help = run(["--help"]);
     let missing_file = run(Vec::<OsString>::new());

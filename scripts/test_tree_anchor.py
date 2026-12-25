@@ -6,7 +6,12 @@ are compiled and run.
 named targets and every source reachable from `main.rs`, but a `cfg` on its own
 `mod` line, an inner `cfg`, an `#[ignore]` or a deleted declaration would
 switch it off without any test failing. A `brokkr check` script check runs
-this, so that switch-off fails the gate. Prints `ok`.
+this to catch ordinary edits that switch the checks off. Prints `ok`.
+
+This line check can mistake a declaration inside a multiline literal for
+code, miss a split ignore attribute, or accept a deleted reachability test
+while another test remains. Those edits are unlikely enough here that we
+keep the anchor simple instead of parsing Rust and checking built test names.
 """
 import pathlib
 import re

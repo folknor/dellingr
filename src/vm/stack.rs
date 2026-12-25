@@ -16,7 +16,8 @@ pub(crate) const RESULT_BUFFER_CAPACITY: usize = 4096;
 impl State {
     /// Returns the index of the top element in the stack. Because indices start
     /// at 1, this result is equal to the number of elements in the stack (and
-    /// so 0 means an empty stack).
+    /// so 0 means an empty stack). On a poisoned State this count can reflect
+    /// an abandoned callback frame and does not describe usable arguments.
     pub fn get_top(&self) -> usize {
         self.stack.len() - self.in_flight.stack_bottom
     }
@@ -140,12 +141,17 @@ impl State {
         Ok(())
     }
 
-    /// Pushes the State's interned key for a metamethod event. Unlike
-    /// `push_string` it never allocates, so it cannot collect.
-    pub(crate) fn push_meta_name(&mut self, name: super::MetaName) -> Result<()> {
-        self.check_stack_slot()?;
-        self.push_unchecked(self.meta_names.get(name));
-        Ok(())
+    /// The result of Lua's getmetatable and whether replacement is forbidden.
+    /// The argument roots both the table and its protection value through
+    /// the lookup. A false protection value still forbids replacement.
+    pub(crate) fn visible_metatable(&self, idx: isize) -> Result<(Val, bool)> {
+        let mt = self.value_metatable(self.at_index(idx)?);
+        let protection = self.metatable_field(mt, super::MetaName::Metatable);
+        if protection.is_nil() {
+            Ok((mt.map_or(Val::NIL, Val::table), false))
+        } else {
+            Ok((protection, true))
+        }
     }
 
     /// Pushes the given raw Lua string bytes onto the stack. A concrete
@@ -523,10 +529,6 @@ impl State {
 
     /// Validate a string while preserving the caller's relative argument index.
     pub(super) fn expect_string_at(&self, idx: isize) -> Result<usize> {
-        self.expect_string_at_inner(idx, None)
-    }
-
-    fn expect_string_at_inner(&self, idx: isize, function_name: Option<&str>) -> Result<usize> {
         let i = self.convert_idx(idx)?;
         let val = &self.stack[i];
         if val.as_string_ptr().is_some() {
@@ -536,10 +538,11 @@ impl State {
         // including when a snapshot supplies a wrong type. Reserve internal
         // errors for missing cache entries and failed-compilation ordering;
         // neither changes the argument index or the expected value type.
+        let function_name = self.active_rust_function_name();
         Err(
             self.error(ErrorKind::ArgError(crate::error::ArgError::type_mismatch(
                 idx,
-                function_name,
+                function_name.as_deref(),
                 super::LuaType::String,
                 Some(val.typ()),
             ))),

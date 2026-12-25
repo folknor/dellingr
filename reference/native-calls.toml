@@ -22,9 +22,9 @@
 #               both.
 # [segment]     Named runs of edges that scenario paths share; `@name` in a
 #               path expands to one.
-# [[scenario]]  One kind of native level in tests/native_stack.rs: its path
-#               is the ordered edges from one entry into `call_unguarded` to
-#               the next.
+# [[scenario]]  One recursion cycle in tests/native_stack.rs, possibly
+#               spanning several native levels. Scenarios sample the ways
+#               into each callback across the function pointer boundary.
 
 # ---------------------------------------------------------------- functions
 
@@ -266,7 +266,7 @@ name = "gsub_lua_pattern"
 [[function]]
 name = "lib:error"
 root = "callback"
-evidence = "the global error, a closure in NON_BUILTIN_GLOBALS"
+evidence = "the global error, a closure in BASE_FUNCTIONS"
 
 [[function]]
 name = "lib:print"
@@ -712,6 +712,35 @@ sort_comparator = [
     "table_sort_less->call_unguarded",
 ]
 
+tail_rust = [
+    "run_frame->tail_call_from_lua",
+    "tail_call_from_lua->begin_call",
+    "begin_call->invoke_rust_fn",
+]
+
+tail_callable_rust = [
+    "run_frame->tail_call_from_lua",
+    "tail_call_from_lua->begin_call",
+    "begin_call->begin_callable_call",
+    "begin_callable_call->invoke_rust_fn",
+]
+
+sort_heapify_left = [
+    "lib:table.sort->table_sort",
+    "table_sort->table_sort_rooted",
+    "table_sort_rooted->table_sort_heap",
+    "table_sort_heap->table_sort_sift_down:heapify",
+    "table_sort_sift_down->heap_less:left",
+    "heap_less->table_sort_less",
+]
+
+gsub_pattern_function = [
+    "lib:string.gsub->gsub_lua_pattern",
+    "gsub_lua_pattern->append_gsub_replacement",
+    "append_gsub_replacement->append_function_replacement",
+    "append_function_replacement->call_unguarded:whole",
+]
+
 # ---------------------------------------------------------------- scenarios
 
 [[scenario]]
@@ -851,12 +880,7 @@ path = [
 name = "sort_comparator"
 path = [
     "@lua", "@rust",
-    "lib:table.sort->table_sort",
-    "table_sort->table_sort_rooted",
-    "table_sort_rooted->table_sort_heap",
-    "table_sort_heap->table_sort_sift_down:heapify",
-    "table_sort_sift_down->heap_less:left",
-    "heap_less->table_sort_less",
+    "@sort_heapify_left",
     "@sort_comparator",
 ]
 
@@ -894,12 +918,7 @@ path = [
     "call_from_lua->begin_call",
     "begin_call->begin_callable_call",
     "begin_callable_call->invoke_rust_fn",
-    "lib:table.sort->table_sort",
-    "table_sort->table_sort_rooted",
-    "table_sort_rooted->table_sort_heap",
-    "table_sort_heap->table_sort_sift_down:heapify",
-    "table_sort_sift_down->heap_less:left",
-    "heap_less->table_sort_less",
+    "@sort_heapify_left",
     "@sort_comparator",
 ]
 
@@ -907,9 +926,7 @@ path = [
 name = "tail_rust"
 path = [
     "@lua",
-    "run_frame->tail_call_from_lua",
-    "tail_call_from_lua->begin_call",
-    "begin_call->invoke_rust_fn",
+    "@tail_rust",
     "call->call_unguarded",
 ]
 
@@ -917,12 +934,17 @@ path = [
 name = "tail_callable_rust"
 path = [
     "@lua",
-    "run_frame->tail_call_from_lua",
-    "tail_call_from_lua->begin_call",
-    "begin_call->begin_callable_call",
-    "begin_callable_call->invoke_rust_fn",
+    "@tail_callable_rust",
     "call->call_unguarded",
 ]
+
+[[scenario]]
+name = "tail_sort"
+path = ["@lua", "@tail_rust", "@sort_heapify_left", "@sort_comparator"]
+
+[[scenario]]
+name = "tail_callable_sort"
+path = ["@lua", "@tail_callable_rust", "@sort_heapify_left", "@sort_comparator"]
 
 [[scenario]]
 name = "sort_metamethods_comparator"
@@ -1117,11 +1139,12 @@ path = [
 name = "gsub_pattern_function"
 path = [
     "@lua", "@rust",
-    "lib:string.gsub->gsub_lua_pattern",
-    "gsub_lua_pattern->append_gsub_replacement",
-    "append_gsub_replacement->append_function_replacement",
-    "append_function_replacement->call_unguarded:whole",
+    "@gsub_pattern_function",
 ]
+
+[[scenario]]
+name = "tail_gsub_pattern_function"
+path = ["@lua", "@tail_rust", "@gsub_pattern_function"]
 
 [[scenario]]
 name = "gsub_pattern_captures"

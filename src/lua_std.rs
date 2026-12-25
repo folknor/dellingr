@@ -87,8 +87,7 @@ use crate::vm::{Leaf, RustFnId};
 
 /// Capacity reservations for the standard-library setup path.
 ///
-/// Math includes its `pi` and `huge` constants. The setup preflight reserves
-/// four slots before any library has been installed.
+/// Math includes its `pi` and `huge` constants.
 const MATH_LIBRARY_CAPACITY: usize = math::MATH_FUNCTIONS.len() + math::MATH_CONSTANTS.len();
 const STRING_LIBRARY_CAPACITY: usize = string::STRING_FUNCTIONS.len();
 const TABLE_LIBRARY_CAPACITY: usize = table::TABLE_FUNCTIONS.len();
@@ -112,9 +111,10 @@ pub(crate) const STDLIB_INTERNED_TABLE_KEYS: usize = MATH_LIBRARY_CAPACITY
 /// Headroom the library setup reserves on the value stack.
 ///
 /// `open_libs` is reachable from the public `State::open_libs`, so the
-/// preflight accounts for values already on the stack. The largest setup
-/// overlap is `_G` in `open_base`: its table, metatable, `__metatable` key
-/// and protection value occupy exactly four slots at once.
+/// preflight accounts for values already on the stack. Both `open_base`
+/// and `open_string` hold a table and its metatable at once. Field installs
+/// root the value off-stack and intern the key locally. Math and table
+/// each hold only their library table.
 /// The current setup fits this reservation, so a stack-cap refusal happens
 /// before any library or catalog mutation. Under `snapshot`, catalog conflicts
 /// are also rejected before the catalog is bound. These checks make setup
@@ -125,7 +125,7 @@ pub(crate) const STDLIB_INTERNED_TABLE_KEYS: usize = MATH_LIBRARY_CAPACITY
 /// The per-push checks remain the backstop if a future library ever exceeds
 /// this reservation; they would report the overflow correctly, but setup
 /// could already be partially installed.
-const STDLIB_SETUP_HEADROOM: usize = 4;
+const STDLIB_SETUP_HEADROOM: usize = 2;
 
 pub(crate) fn open_libs(state: &mut State) -> Result<()> {
     state.check_stack_space(STDLIB_SETUP_HEADROOM)?;
@@ -764,4 +764,98 @@ pub(super) fn unpack_values(state: &mut State) -> Result<u8> {
         })
     })?;
     crate::error::results_count(result_count).map_err(|kind| state.error(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorKind, GMATCH_STEP, State};
+    use crate::error::LibraryError;
+    use crate::limits::MAX_STACK_SIZE;
+    use crate::{ArgCount, Program, RetCount};
+
+    #[test]
+    fn metatable_protection_needs_no_temporary_slots() {
+        let mut state = State::new();
+        for (function, nargs) in [("getmetatable", 1), ("setmetatable", 2)] {
+            let base = MAX_STACK_SIZE - 1 - usize::from(nargs);
+            state.set_top(isize::try_from(base).unwrap()).unwrap();
+            state.get_global(function).unwrap();
+            state.get_global("_G").unwrap();
+            if nargs == 2 {
+                state.push_nil().unwrap();
+            }
+            #[cfg(feature = "fault-injection")]
+            state.arm_fault_injection(Some(1));
+            let result = state.call(ArgCount::Fixed(nargs), RetCount::All);
+            #[cfg(feature = "fault-injection")]
+            assert!(state.finish_fault_injection().iter().all(|e| !e.eligible));
+            if nargs == 1 {
+                result.unwrap();
+                assert_eq!(state.get_top(), base + 1);
+                assert_eq!(state.stack.last(), Some(&crate::vm::Val::boolean(false)));
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::LibraryError(LibraryError::ProtectedMetatable)
+                ));
+                assert_eq!(state.get_top(), base);
+            }
+        }
+    }
+
+    #[test]
+    fn gmatch_stages_only_subject_and_captures_above_iterator() {
+        let mut state = State::new();
+        let setup = Program::compile("iter = string.gmatch('abcd', '(.)(.)')", None).unwrap();
+        // Exercise both the iterator call and the registered step called
+        // directly. Only the latter loses a callee slot before entry.
+        for direct in [false, true] {
+            state.set_top(0).unwrap();
+            state.load(&setup).unwrap();
+            state.call(ArgCount::Fixed(0), RetCount::All).unwrap();
+            let prepare = |state: &mut State, slots: usize| {
+                let base = MAX_STACK_SIZE - slots;
+                state.set_top(isize::try_from(base).unwrap()).unwrap();
+                if direct {
+                    state.push_rust_fn_id(GMATCH_STEP).unwrap();
+                }
+                state.get_global("iter").unwrap();
+            };
+            let args = ArgCount::Fixed(u8::from(direct));
+
+            // Refuse each push in turn on the same iterator. All retries
+            // must still see the first pair.
+            #[cfg(feature = "fault-injection")]
+            for target in 1..=3 {
+                prepare(&mut state, 4);
+                state.arm_fault_injection(Some(target));
+                let error = state.call(args, RetCount::All).unwrap_err();
+                let events = state.finish_fault_injection();
+                assert!(matches!(error.kind(), ErrorKind::StackOverflow { .. }));
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e.fired && e.site == crate::FaultSite::StackSlot)
+                );
+                assert_eq!(state.get_top(), MAX_STACK_SIZE - 4);
+            }
+
+            let step = |state: &mut State, slots: usize| {
+                prepare(state, slots);
+                state.call(args, RetCount::All)
+            };
+            // Refuse the second capture, then retry with exactly enough room.
+            let error = step(&mut state, 3).unwrap_err();
+            assert!(matches!(error.kind(), ErrorKind::StackOverflow { .. }));
+            assert_eq!(state.get_top(), MAX_STACK_SIZE - 3);
+            step(&mut state, 4).unwrap();
+            assert_eq!(state.to_bytes(-2).unwrap(), b"a");
+            assert_eq!(state.to_bytes(-1).unwrap(), b"b");
+            step(&mut state, 4).unwrap();
+            assert_eq!(state.to_bytes(-2).unwrap(), b"c");
+            assert_eq!(state.to_bytes(-1).unwrap(), b"d");
+            step(&mut state, 2).unwrap();
+            assert_eq!(state.get_top(), MAX_STACK_SIZE - 2);
+        }
+    }
 }

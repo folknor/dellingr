@@ -162,7 +162,10 @@ rendering").
   `python3 scripts/crmath_tables.py --check` after regenerating, to verify the
   pinned upstream commit and source files, the table registry, and every
   generated table byte for byte (a manual command, not part of `brokkr
-  check`); `--generate` rewrites the tables from that same pinned checkout.
+  check`). `--generate` rewrites the tables from that same pinned checkout,
+  recreating missing outputs and rejecting unexpected Rust files. Each
+  replacement is atomic. After an interruption, rerun generation to finish
+  the set before checking it.
   Only the source files the registry names are checked. Where upstream
   carries identical copies of a table in several files, the registry names
   one: `cos` uses `sin.c`'s tables and helpers (upstream `cos.c` copies

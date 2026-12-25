@@ -37,7 +37,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use dellingr::{COST_MODEL_VERSION, Program};
+use dellingr::COST_MODEL_VERSION;
 
 use super::{check_list, require_build};
 use crate::support::corpus_cost_golden as corpus_cost;
@@ -139,34 +139,6 @@ fn run_feature_test_extended_in_process() {
             .any(|line| line.as_slice() == b"\n=== All extended tests passed! ==="),
         "feature_test_extended.lua must print its completion marker"
     );
-}
-
-pub(super) fn defines_global_bench(source: &str) -> bool {
-    if !source.contains("_bench") {
-        return false;
-    }
-
-    let Ok(program) = Program::compile(source, None) else {
-        return false;
-    };
-    let listing = program.disassemble().to_string();
-    let root = listing
-        .split_once("\nfunction main/")
-        .map_or(listing.as_str(), |(root, _)| root);
-
-    // Root bytecode writes distinguish a global bench from a local function.
-    root.lines().any(|line| {
-        let Some((instruction, annotation)) = line.split_once("  ; ") else {
-            return false;
-        };
-        let writes_global = instruction
-            .split_whitespace()
-            .any(|part| part == "SET_GLOBAL");
-        let global_name = annotation
-            .split_once(", ")
-            .map_or(annotation, |(name, _)| name);
-        writes_global && global_name == "\"_bench\""
-    })
 }
 
 /// The oracle an example is judged by, beyond the pass rules, read from its
@@ -389,7 +361,6 @@ fn judge_example(
     source: &str,
 ) -> Result<(), String> {
     let oracle = oracle(source).map_err(|error| format!("{display}: {error}"))?;
-    let defines_bench = defines_global_bench(source);
 
     // `capture` starts nothing once the deadline has passed. Without `--quiet`
     // the CLI reports `Cost used: N` on stderr, which the corpus cost golden
@@ -405,22 +376,17 @@ fn judge_example(
             EXAMPLE_DEADLINE.as_secs()
         )
     })?;
-    let cost = check_cli_run(display, &run, defines_bench)?;
+    let cost = check_cli_run(display, &run)?;
     check_corpus_cost(display, source.as_bytes(), cost)?;
     check_transcript(display, &oracle, &run.stdout)?;
+    check_bench_footer(display, source, &run.stdout)?;
     compare_with_references(path, display, &oracle, &run.stdout, deadline)
 }
 
 /// The example conventions for the CLI run: it exits 0 and writes nothing to
 /// stderr but its one `Cost used: N` line, whose `N` is returned; no stdout
-/// line ends in `: false` (examples print `name: <condition>`); and a file
-/// whose main chunk assigns a global `_bench` prints a line ending in
-/// `: true`.
-fn check_cli_run(
-    display: &str,
-    run: &process::Captured,
-    defines_bench: bool,
-) -> Result<u64, String> {
+/// line ends in `: false`.
+fn check_cli_run(display: &str, run: &process::Captured) -> Result<u64, String> {
     let status = match &run.end {
         End::Exited(status) => status,
         End::Cut(cut) => return Err(cut_failure(display, "dellingr", cut, run)),
@@ -447,12 +413,80 @@ fn check_cli_run(
             "{display}: test assertion failed\noutput: {stdout}"
         ));
     }
-    if defines_bench && !stdout.lines().any(|line| line.ends_with(": true")) {
-        return Err(format!(
-            "{display}: _bench example did not print a success line\noutput: {stdout}"
-        ));
-    }
     Ok(cost)
+}
+
+/// An example whose code mentions `_bench` ends by printing that function's
+/// result, and the CLI run printed that line last.
+///
+/// The print must be the file's last line and start at column one. No block,
+/// comment or string can then still be open around it, so a run that reached
+/// the end of the file executed it, and the run already made is the evidence:
+/// executing the example again to look at its globals would double the
+/// corpus's work outside the deadline that bounds the CLI run. Two evasions
+/// are left open as too contrived to pay for: a name assembled so that
+/// `_bench` never appears in the source, and an early return behind a forged
+/// line.
+fn check_bench_footer(display: &str, source: &str, stdout: &[u8]) -> Result<(), String> {
+    let mentions_bench = source
+        .lines()
+        .any(|line| !line.trim_start().starts_with("--") && line.contains("_bench"));
+    if !mentions_bench {
+        return Ok(());
+    }
+    // The path below examples/, without `.lua`.
+    let stem = display
+        .split_once('/')
+        .and_then(|(_, below)| below.strip_suffix(".lua"))
+        .expect("listed examples are .lua files under examples/");
+    let footer = format!("print(\"{stem}: \" .. tostring(_bench()) .. ");
+    let printed = format!("{stem}: ");
+    let ends_with_footer = source
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with(&footer));
+    let last_output = stdout
+        .strip_suffix(b"\n")
+        .and_then(|text| text.rsplit(|&byte| byte == b'\n').next())
+        .unwrap_or_default();
+    if ends_with_footer
+        && last_output.starts_with(printed.as_bytes())
+        && last_output.ends_with(b": true")
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{display}: a _bench example must end with an unindented `{footer}...` line whose \
+         output is the last line printed and ends in `: true`"
+    ))
+}
+
+#[test]
+fn bench_footer_must_be_the_live_last_line() {
+    let check = |source: &str, stdout: &str| {
+        check_bench_footer("examples/calls/probe.lua", source, stdout.as_bytes())
+    };
+    let define = "function _bench() return 7 end\n";
+    let print = "print(\"calls/probe: \" .. tostring(_bench()) .. \": true\")\n";
+    let output = "calls/probe: 7: true\n";
+    check(&format!("{define}{print}"), output).expect("a live computed result passes");
+    check(&format!("{define}{print}"), &format!("first\n{output}"))
+        .expect("earlier output is allowed");
+    check("-- like _bench elsewhere\nprint(1)\n", "1\n").expect("a comment defines nothing");
+
+    for (source, stdout) in [
+        // Dead, behind a constant line that prints the same text.
+        (
+            format!("{define}if false then\n{print}end\nprint('calls/probe: 7: true')\n"),
+            output,
+        ),
+        (define.to_owned(), ""),
+        ("_G[\"_bench\"] = print\n".to_owned(), ""),
+        (format!("{define}{print}"), "calls/probe: 7: false\n"),
+        (format!("{define}{print}"), "calls/other: 7: true\n"),
+    ] {
+        assert!(check(&source, stdout).is_err(), "{source:?}");
+    }
 }
 
 /// The recorded corpus costs (`tests/common/corpus_cost_golden.rs` describes the

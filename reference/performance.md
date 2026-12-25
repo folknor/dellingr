@@ -12,10 +12,10 @@ codegen unit, and every release benchmark, envelope figure and README timing
 taken before then is under that profile. Since the change after 0779c08 the
 repository sets no release overrides, so release means Cargo's default
 release profile (opt-level 3, thin-local LTO, 16 codegen units), the profile
-an embedder most likely builds dellingr under. The current native-stack
-figures are in reference/native-calls.md ("Current native bytes per level");
-the history of the largest cycle across both profiles is under "Native stack
-frames and cycles" below.
+an embedder most likely builds dellingr under. See reference/native-calls.md
+("Current native bytes per level") for the probe and dated measurements.
+"Native stack frames and cycles" below tracks the largest measured cycle
+across both profiles.
 
 ## Alternate field positions per site, 2026-12-01
 

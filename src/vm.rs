@@ -533,7 +533,9 @@ impl StateBuilder {
 
     /// A host-selected garbage collection policy.
     ///
-    /// The initial threshold is active while the standard library is opened.
+    /// Bootstrap allocates the metamethod names and global environment without
+    /// collecting. The initial threshold applies from the first GC check,
+    /// including while the standard library is opened.
     /// After a collection while automatic mode is active, the next threshold is
     /// `max(live_score * growth_factor, minimum_threshold, live_score + 1)`
     /// (saturating), in `State::gc_score` units. These values
@@ -541,8 +543,10 @@ impl StateBuilder {
     /// `usize::MAX` remains automatic and is recomputed by later collections.
     ///
     /// `usize::MAX` as `initial_threshold` disables automatic collection until
-    /// the threshold is changed. A zero threshold triggers collection before
-    /// each allocation. The default policy is `(20, 20, 2)`.
+    /// the threshold is changed. Zero makes the first check collect, then the
+    /// formula above sets the next threshold. To collect at every allocation
+    /// check after construction, call [`State::gc_set_threshold`] with zero.
+    /// The default policy is `(20, 20, 2)`.
     pub fn gc_policy(
         mut self,
         initial_threshold: usize,
@@ -659,8 +663,9 @@ impl State {
         Self::builder().raw().build()
     }
 
-    /// The State every constructor starts from: the GC policy is active from
-    /// the first allocation, the costing is fixed, and nothing is opened.
+    /// Every constructor starts with fixed costing and no libraries. The
+    /// bootstrap allocations count toward the initial GC threshold but do
+    /// not check it until the State can trace its roots.
     fn build_raw(
         callbacks: Box<dyn HostCallbacks>,
         gc_policy: GcPolicy,
@@ -1460,15 +1465,7 @@ impl State {
                 self.in_flight.rooted_values.push(value);
                 literals.push(value);
             }
-            let runtime = Arc::new(BytecodeRuntime {
-                bytecode: Arc::clone(bytecode),
-                literals: literals.into_boxed_slice(),
-                caches: RuntimeCaches::new(bytecode),
-                numeric_loops: numeric_loop::NumericLoops::new(bytecode, &self.cost),
-                numeric_leaf: numeric_loop::NumericLeaf::recognize(bytecode, &self.cost),
-            });
-            self.bytecode_caches.insert(identity, Arc::clone(&runtime));
-            Ok(runtime)
+            Ok(self.cache_bytecode_runtime(bytecode, literals.into_boxed_slice()))
         })();
         self.in_flight.rooted_values.truncate(watermark);
         result
@@ -1486,6 +1483,18 @@ impl State {
             .map(|literal| Val::str(self.heap.no_gc_allocator().alloc_string(literal)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        self.cache_bytecode_runtime(bytecode, literals)
+    }
+
+    /// Ordinary loading and snapshot materialization supply literals under
+    /// different rooting protocols. Neither can collect here. Derive both
+    /// execution plans with the receiving State's weights in one place.
+    fn cache_bytecode_runtime(
+        &mut self,
+        bytecode: &Arc<Bytecode>,
+        literals: Box<[Val]>,
+    ) -> Arc<BytecodeRuntime> {
+        let identity = Arc::as_ptr(bytecode) as usize;
         let runtime = Arc::new(BytecodeRuntime {
             bytecode: Arc::clone(bytecode),
             literals,
@@ -1540,8 +1549,13 @@ impl State {
     }
 
     /// Returns the active script caller's chunk name, byte-exact, or `None`
-    /// outside execution or in an unnamed chunk.
+    /// outside execution, in an unnamed chunk or on a poisoned State.
     pub fn current_source(&self) -> Option<&[u8]> {
+        // Panic unwinding abandons the activation records. Even a callback
+        // that caught a nested panic has no reliable caller left to report.
+        if self.poisoned {
+            return None;
+        }
         Self::host_context_frame(&self.bytecode_caches, &self.in_flight.call_stack)
             .and_then(|(bytecode, _)| bytecode.source.as_deref())
     }
@@ -1661,11 +1675,11 @@ impl State {
     /// setup, rather than per call.
     ///
     /// `name` is the function's diagnostic name: argument errors raised while
-    /// it runs (through [`State::check_type`], [`State::check_any`] or
-    /// [`State::raw_field`]) name it, whatever the script calls it, so give
-    /// the name scripts know it by (`"game.spawn"`). It is fixed here, need
-    /// not be unique, and is neither saved nor part of the function's
-    /// identity.
+    /// it runs (through [`State::check_type`], [`State::check_any`],
+    /// [`State::to_bytes`] or [`State::raw_field`]) name it, whatever the
+    /// script calls it, so give the name scripts know it by
+    /// (`"game.spawn"`). It is fixed here, need not be unique, and is neither
+    /// saved nor part of the function's identity.
     ///
     /// The entry has no stable id, so a save that reaches it fails with
     /// `SaveError::UnregisteredFunction`; under the `snapshot` feature,
@@ -2210,6 +2224,53 @@ mod runtime_tests {
             .expect("first value is a closure");
         assert!(Arc::ptr_eq(&first.runtime, &second.runtime));
         assert_eq!(state.bytecode_caches.len(), 1);
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn both_runtime_resolvers_use_custom_numeric_weights() {
+        let program = crate::Program::compile(
+            "local function bump(x) return x + 1 end
+             local s = 0
+             for i = 1, 3 do s = s + i end
+             local result = bump(s)
+             return 'total', result",
+            None,
+        )
+        .expect("the loop and leaf are valid Lua");
+        let code = &program.bytecode;
+        let prep = code
+            .code
+            .iter()
+            .position(|inst| inst.opcode() == Instr::OP_FOR_PREP)
+            .expect("the numeric loop has a prep");
+        for snapshot in [false, true] {
+            let model = crate::CostModel::zero().with(Charge::Add, 5);
+            let mut state = State::builder()
+                .raw()
+                .costing(Costing::Metered(model))
+                .build();
+            // As in snapshot materialization, keep collection off until the
+            // closures that use these runtimes have been installed.
+            state.gc_disable_auto();
+            let mut resolve = |bc: &Arc<Bytecode>| {
+                if snapshot {
+                    state.resolve_bytecode_runtime_no_gc(bc)
+                } else {
+                    state.resolve_bytecode_runtime(bc).expect("valid literals")
+                }
+            };
+            assert!(resolve(code).numeric_loops.get(prep).is_some());
+            assert!(resolve(&code.nested[0]).numeric_leaf.is_some());
+            state.load(&program).expect("the chunk fits");
+            state
+                .call(ArgCount::Fixed(0), RetCount::Fixed(2))
+                .expect("the loop and leaf run");
+            assert_eq!(state.to_bytes(1).expect("literal result"), b"total");
+            assert_eq!(state.to_number(2).expect("numeric result"), 7.0);
+            // Three body adds, three advances and one leaf add.
+            assert_eq!(state.cost_used(), 7 * 5);
+        }
     }
 
     #[test]

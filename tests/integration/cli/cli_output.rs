@@ -50,6 +50,14 @@ fn closed_pipes_do_not_panic_and_error_display_has_one_final_newline() {
 }
 
 #[test]
+fn closed_stdout_stops_analysis_and_disassembly_quietly() {
+    for mode in ["--analyze", "--dump-bytecode"] {
+        let status = run_closed(&[mode, "-"], "return 1 + 2\n", ClosedPipe::Stdout);
+        assert!(status.success(), "{mode} should stop quietly on EPIPE");
+    }
+}
+
+#[test]
 fn analyze_warning_uses_the_library_caveat() {
     let output = run_stdin(["--analyze", "-"], "return 1 + 2\n");
     assert!(output.status.success(), "analysis should succeed");

@@ -1050,6 +1050,13 @@ pub enum SyntaxError {
     /// Numeric literal ended at EOF before its exponent or hexadecimal
     /// mantissa was complete.
     UnfinishedNumber,
+    /// EOF after the first byte of `~=`.
+    UnfinishedNotEqual,
+    /// A final `.` or `..` that could start a numeral or vararg here.
+    UnfinishedDots {
+        /// The dots as written.
+        found: Vec<u8>,
+    },
     /// `break` used outside any enclosing loop.
     BreakOutsideLoop,
     /// Character not valid as part of any token.
@@ -1069,7 +1076,7 @@ pub enum SyntaxError {
     DecimalEscapeTooLarge,
     /// Long bracketed strings are deliberately unsupported.
     LongStringUnsupported,
-    /// More expressions in a single source construct than the VM accepts.
+    /// Too many expressions in a comma-separated list or operands in a concatenation.
     TooManyExpressions,
     /// An assignment has more targets than the compiler accepts.
     TooManyAssignmentTargets {
@@ -1534,11 +1541,9 @@ impl Error {
         self.0.line_num
     }
 
-    /// Whether the host can plausibly retry the operation after handling the
-    /// error. Currently only some [`SyntaxError`] variants are recoverable:
-    /// those that appending more source text can fix. Intended for host REPLs
-    /// that keep reading lines until a chunk is complete; the crate's own CLI
-    /// has no REPL and does not call it.
+    /// Whether a host should consider reading more source after a syntax
+    /// error. See [`SyntaxError::is_recoverable`]. Some completions require
+    /// appending bytes directly, without inserting a newline.
     pub fn is_recoverable(&self) -> bool {
         self.0.kind.is_recoverable()
     }
@@ -1666,13 +1671,18 @@ impl ArgError {
 }
 
 impl SyntaxError {
-    /// Returns true if appending more text can complete this syntax construct.
+    /// Reports a missing token at EOF or a recognized unfinished token.
+    /// This is a hint about the reported construct. Earlier syntax can still
+    /// prevent compilation, and a false result does not rule out every way
+    /// of extending the source (for example, extending a name into a keyword).
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
             Self::UnexpectedEof
                 | Self::UnfinishedLongComment
                 | Self::UnfinishedNumber
+                | Self::UnfinishedNotEqual
+                | Self::UnfinishedDots { .. }
                 | Self::UnfinishedString
         )
     }
@@ -2034,6 +2044,7 @@ impl fmt::Display for SyntaxError {
             // The source location belongs to the enclosing Error, which
             // formats the actual line and column for this syntax error.
             BreakOutsideLoop => write!(f, "<break> not inside a loop"),
+            UnfinishedNotEqual => f.write_str("invalid character '~'"),
             InvalidCharacter(c) => write!(f, "invalid character '{c}'"),
             InvalidByte(byte) => write!(f, "invalid character '<\\{byte}>'"),
             InvalidEscapeSequence => write!(f, "invalid escape sequence"),
@@ -2086,7 +2097,7 @@ impl fmt::Display for SyntaxError {
             ExpectedToken { expected, found } => {
                 write!(f, "{expected} expected near '{}'", LossyBytes(found))
             }
-            UnexpectedSymbol { found } => {
+            UnexpectedSymbol { found } | UnfinishedDots { found } => {
                 write!(f, "unexpected symbol near '{}'", LossyBytes(found))
             }
             MalformedStatement { found } => {

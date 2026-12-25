@@ -99,7 +99,8 @@ pub const MAX_UPVALUES: usize = u8::MAX as usize;
 pub const MAX_FIXED_ARGS: usize = MAX_ARGUMENTS as usize - 1;
 /// Maximum fixed results requested by a call or assignment.
 pub const MAX_FIXED_RESULTS: usize = MAX_RESULTS as usize - 1;
-/// Maximum expressions in one source construct.
+/// Maximum expressions in a comma-separated expression list or operands in
+/// a flattened concatenation. Constructor fields have their own batching.
 pub const MAX_EXPRESSIONS: u8 = u8::MAX;
 /// Maximum targets in one assignment.
 pub const MAX_ASSIGNMENT_TARGETS: usize = MAX_EXPRESSIONS as usize;
@@ -115,9 +116,12 @@ pub const MAX_LITERALS: usize = u16::MAX as usize + 1;
 pub const MAX_TABLE_TEMPLATES: usize = u8::MAX as usize;
 /// Maximum fields in a single inline table template.
 pub const MAX_TABLE_TEMPLATE_FIELDS: usize = u8::MAX as usize;
-/// Maximum array entries emitted in a table-constructor batch.
+/// Maximum fixed positional count and key stride for compiler-emitted batches.
+/// An open final batch can combine up to 254 pending values with up to
+/// [`MAX_RESULTS`] results from a call or [`MAX_ARGUMENTS`] values from `...`.
 pub const MAX_TABLE_BATCH_SIZE: u8 = u8::MAX;
-/// Maximum frame slots permitted by the compiler and bytecode verifier.
+/// Maximum parameters plus simultaneously active local slots per function.
+/// [`MAX_REGISTERS`] bounds the full frame including temporaries.
 pub const MAX_FRAME_SLOTS: usize = u8::MAX as usize;
 
 /// Maximum size in bytes of any Lua string.

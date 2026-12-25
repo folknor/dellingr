@@ -164,9 +164,9 @@ pub(super) enum GcRoot<'a> {
     /// The value stack: host-pushed values and every live Lua register,
     /// executing closures included (each sits in its function slot).
     Stack(&'a [Val]),
-    /// The global table, its builtin names and mirror, and the environment
-    /// tables `open_libs` built, kept even when user code reaches none of
-    /// them, with their pins.
+    /// The global table, builtin names, environment tables built by
+    /// `open_libs` and snapshot pins. Debug builds check current mirror
+    /// entries against the table. Stale mirror values must never be roots.
     Globals(&'a GlobalEnv),
     /// The interned literals of one runtime-cache entry. At the final
     /// load collection this root is deferred until the runtime sweep.

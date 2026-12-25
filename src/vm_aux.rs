@@ -67,8 +67,7 @@ impl State {
     ///
     /// The first type owns the rendered expectation, preserving a library
     /// function's established message while the check accepts additional
-    /// types. Missing arguments have Lua's visible `nil` type here, as in the
-    /// string library's string-or-number checks.
+    /// types. A required argument must be present even if nil is accepted.
     pub(crate) fn check_type_in(
         &mut self,
         arg_number: isize,
@@ -81,15 +80,16 @@ impl State {
         let expected_type = *accepted_types
             .first()
             .expect("a type check requires at least one accepted type");
-        let received_type = self.typ(arg_number);
-        if accepted_types.contains(&received_type) {
+        let received_type =
+            (self.get_top() >= arg_number.unsigned_abs()).then(|| self.typ(arg_number));
+        if received_type.is_some_and(|ty| accepted_types.contains(&ty)) {
             return Ok(());
         }
         let error = ArgError::type_mismatch(
             arg_number,
             Some(function_name),
             expected_type,
-            Some(received_type),
+            received_type,
         );
         Err(self.error(ErrorKind::ArgError(error)))
     }

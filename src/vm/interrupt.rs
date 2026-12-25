@@ -35,13 +35,12 @@
 //!   body runs, including library functions and Rust metamethod handlers.
 //!   A library leaf the dispatch loop executes directly (`vm/leaf.rs`) takes
 //!   the same poll once it commits, before its charge;
-//!   The generic `for` fast paths for `next` and the `ipairs` iterator run
-//!   without entering a callback and skip this poll; the loop's back edge
-//!   polls instead when the iteration continues. A step that ends the loop
-//!   falls through without a poll, so a pending interrupt is observed at the
-//!   next safepoint after the loop. A typed `ipairs` region
-//!   (`vm/numeric_loop.rs`) makes the same step and polls at the same back
-//!   edge;
+//! - a generic `for` step completed by the `next` or `ipairs` fast path
+//!   skips callback entry. Only a continuing iteration polls at the back
+//!   edge. On a raw nil with any metatable, even an empty one,
+//!   `State::ipairs_step` declines and the iterator callback polls before
+//!   charging the index advance. A typed `ipairs` region resumes at
+//!   `TFOR_CALL` for that fallback (`vm/numeric_loop.rs`).
 //! - native library work that can repeat a bounded pass without bound: each
 //!   pattern-matcher step or batch of steps (a matcher kernel that scans a
 //!   class run, a run of single atoms, skipped start positions, a balance or
@@ -62,20 +61,20 @@
 //! visits only the stored window and its edge (`TableEditor::shift_prefix`),
 //! since the meter admits the logical prefix arithmetically.
 //!
-//! Between two polls the work is bounded by the VM's fixed limits, never by
-//! the script: a run of instructions with no backward jump and no call
-//! (bounded by code length and call depth, since returns do not poll), where
-//! each instruction or library step makes at most one linear pass over a
-//! string capped by `MAX_STRING_BYTES` or over a table's storage; plus any
-//! garbage collection, which traces the whole heap; plus the body of a host
-//! callback, which the VM cannot stop and which must poll its own condition
-//! if it needs to be stoppable. It bounds work, not elapsed time;
+//! Code length and call depth bound the instruction run between polls
+//! (returns do not poll). VM limits bound the inputs to a step, which can
+//! make multiple passes during setup, processing and writeback. Examples include
+//! numeral conversion, case mapping, print assembly and raw sort. Pattern
+//! compilation can do ordered class lookups throughout a whole pattern,
+//! and one replacement can build and execute a whole template. Add any
+//! collection over the heap and loaded code, and any host callback, which
+//! must arrange its own interruption. This gives no wall-clock bound.
 //! `docs/budget.md` ("Stopping a script from the host") states the same
 //! contract. The `safepoint-loops` script check
-//! (`scripts/safepoint_loops.py`) holds every loop in the standard library,
-//! the pattern matcher, dispatch leaves, numeric regions, table operations
-//! and the `math.random` sampler to the per-step pass: each polls, or records
-//! why it is bounded or where it polls instead.
+//! (`scripts/safepoint_loops.py`) covers the standard library, pattern
+//! matcher, dispatch leaves, numeric regions, table operations and the
+//! `math.random` sampler. Each loop polls or records why it is bounded
+//! or where it polls instead.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,4 +141,57 @@ impl Interrupt {
 #[inline(always)]
 pub(crate) fn requested(flag: &AtomicBool) -> bool {
     flag.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+    use crate::vm::lua_val::ValKind;
+    use crate::{ArgCount, Program, RetCount, State};
+
+    /// Enter a real callback with the flag clear. Run the library body in
+    /// its frame after triggering, so there is no second admission poll.
+    /// The cases below use raw data and cannot call Lua or another callback.
+    fn stop_inside(state: &mut State) -> crate::Result<u8> {
+        let ValKind::RustFn(id) = state.at_index(1)?.kind() else {
+            panic!("the first argument must be a library function");
+        };
+        let body = state.rust_fns.function(id);
+        state.remove(1)?;
+        state.interrupt().trigger();
+        body(state)
+    }
+
+    #[test]
+    fn native_work_polls_without_running_lua() {
+        for args in [
+            "string.find, s, 'ab', 1, true",
+            "string.find, s, 'a+b'",
+            "string.match, s, '(a*)b'",
+            "string.gsub, s, '', 'x'",
+            "string.gsub, s, 'a', 'b'",
+            "string.gsub, s, 'a+', 'b'",
+            "table.move, {1, 2, 3}, 1, 3, 2",
+            "table.sort, {3, 1, 2}",
+            "table.sort, {'c', 'a', 'b'}",
+            "table.sort, {1, 'a'}",
+            "table.concat, {'a', 'b'}",
+        ] {
+            let mut state = State::new();
+            state
+                .push_new_rust_fn(stop_inside)
+                .expect("the wrapper fits");
+            state.set_global("run").expect("run is a valid global");
+            let source = format!("local s = 'aaaaab'\nrun({args})");
+            let program = Program::compile(source, None).expect("the wrapper call compiles");
+            state.load(&program).expect("the chunk fits");
+            let error = state
+                .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+                .expect_err("each native loop has a safepoint");
+            assert!(
+                matches!(error.kind(), ErrorKind::Interrupted),
+                "{args}: {error}"
+            );
+        }
+    }
 }

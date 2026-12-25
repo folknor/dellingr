@@ -18,46 +18,8 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## STORE-003 - Arena exhaustion panics after changing the reported allocation count
-
-Scopes: `heap`; in the performance hunt, `snapshot`.
-
-### Account from `heap`
-
-**Broken claim.** `State::object_count`, `string_count`, `heap_size` and `gc_score` report actual heap contents. `Arena::insert` in `src/vm/object/arena.rs` increments `self.len` before checking whether an append index is representable. With slots 1 through `u32::MAX - 1` occupied, the free list empty and slot zero reserved, the next insertion increments the count and then panics at the explicit null-index check. No slot or occupancy bit was added. Every later sweep subtracts only actual occupied slots, so the excess survives even a complete sweep. Each caught retry adds another phantom entry.
-
-This is a very large 64-bit host case. It requires enough memory for the arena and its supporting structures. It does not require an allocator refusal. For example, disable automatic collection and repeatedly load a tiny literal-free Program and pop its closure. This grows the closure arena without growing the visible stack or retaining billions of Programs. `State::load` checks usability and calls `push_chunk` directly. It does not enter the execution panic guard. A host catching the unwind can observe the incorrect count on an unpoisoned State. For a presized table, backing can also be charged before `publish_table` attempts the insert. The issue is bookkeeping and failure handling, not a demonstrated handle alias.
-
-Make the representational limit explicit at allocation admission, before charges, pending roots or captures are committed. Report exhaustion as an ordinary VM error, as the Rust function registry does for its representation limit. Commit length only once insertion succeeds. A test-only small index ceiling would exercise exhaustion, cleanup, collection and reuse without large allocations. A separate panic-only issue in the generic sweep is described below.
-
-### Account from `snapshot` (performance hunt)
-
-**Admission robustness gap at extreme sizes.** Decoder::read_exact checks addition and bounds, and read_vec limits its initial reservation by remaining bytes. Those are good defenses. They do not prove the expanded graph fits. Arena::insert panics at the reserved u32::MAX slot index. Serialized counts are u32 and additional setup and literal allocations share the arenas. There is no aggregate slot preflight in materialize_payload. This is an extreme representation risk, not a reproduced crash on a normal world. Check actual available typed slots including free slots and setup occupancy, use checked capacity arithmetic and fallible reservation for input-driven expansion, and return a structured error before publication. Avoid rejecting valid high-overlap string pools based only on a pessimistic sum. Keep resource exhaustion distinct from malformed syntax. Infallible allocations throughout the current implementation preclude a blanket guarantee under memory exhaustion.
-
-## STORE-004 - Zero in the builder's gc_policy does not collect at every allocation
-
-Scopes: `heap`, `host-api`.
-
-### Account from `heap`
-
-**Broken claim.** `StateBuilder::gc_policy` in `src/vm.rs` says a zero threshold triggers collection before each allocation. `GcThreshold::from_initial(0)` selects automatic mode. The first collection replaces zero with at least the live score plus one. For example, build raw with `gc_policy(0, 1_000_000, 2)`, create and pop a table, then create another. The first ordinary allocation collects and raises the threshold to at least a million. The second leaves the first table unswept. A host trying to force GC at every allocation for rooting tests misses the intended stress.
-
-The same file describes the policy as active from the first allocation. `MetaNames::intern` and `GlobalEnv::new` explicitly bypass collection while constructing the raw State. A raw build with initial zero returns with zero still due. The policy does apply during standard library installation as promised. Document the bootstrap exception and direct callers to `gc_set_threshold(0)` for a fixed threshold after construction. The automatic recomputation agrees with the formula in `docs/limits.md`.
-
-### Account from `host-api`
-
-StateBuilder::gc_policy says a zero threshold collects before each allocation. GcThreshold::from_initial(0) selects Automatic(0). The first collection raises the threshold to at least live_score + 1. For example, build raw with gc_policy(0, 1000000, 2), then push two distinct short strings. The first check collects and installs the large minimum, the second does not collect. gc_set_threshold(0) is the fixed setting that actually checks true each time. A test intended to stress every allocation can silently exercise very few collections using the builder.
-
-Also, build_raw describes the policy as active from the first allocation. MetaNames::intern and GlobalEnv::new use no_gc_allocator for all bootstrap allocations. A raw State with initial zero is returned still at threshold zero with a nonempty heap. The policy does operate during open_libs as promised. Document the bootstrap exception and distinguish automatic initial zero from fixed zero. Changing collection timing instead would be replay-visible.
-
 ## STORE-005 - Template selection affects next on never-live names
 
 Scope: `tables`.
 
 **Template selection affects next on never-live names.** For `local t = {a=nil,b=1,c=2,d=3,e=4} return next(t,'a')` the pinned nil slot gives 'b', 1. Writing the first field as `['a']=nil` disables the template and ordinary insertion of nil creates no slot, giving InvalidNextKey. Exhausting the chunk's template quota has the same effect. Templates preinstall dead keys, which mark_values and snapshot_view retain. This is a surprise outside the guarantee for previously live controls. I found no promise that never-live controls must work. Treat changing it as replay-visible.
-
-## STORE-007 - The sweep's consistency comment does not hold across an unwind
-
-Scope: `heap`.
-
-**Sweep unwind wording.** `Occupancy::sweep` clears all dead bits in a word before calling `free` for its first dead slot. With two dead slots in that word, a panic in the first callback leaves the second payload and odd version in place, absent from the bitmap and free list. `Arena::get` still resolves it while enumeration skips it. The comment's consistency statement is too broad if read as unwind recovery for the pool. I found no ordinary host callback inside the production sweep. If recovery is desired, commit one vacancy at a time or guarantee abandonment on unwind. Otherwise narrow the comment to bitmap consistency alone.

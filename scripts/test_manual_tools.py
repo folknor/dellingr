@@ -7,14 +7,54 @@ from subprocess import CompletedProcess
 import sys
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import asm_diff
+import crmath_tables
 import diff_test
 import frame_sizes
 import perf_hot_lines
 from test_example_list import scratch_dir
 from write_if_changed import write_if_changed
+
+
+class CrmathTables(unittest.TestCase):
+    def test_standalone_initializers(self):
+        source = """
+            double a[][2] = {{.5, .25}, {1e-3, -.5E+2}, {+1.e2, 2}};
+            struct Pair b[] = {{.x = 1u, .y = 2ull}};
+        """
+        with patch("builtins.open", mock_open(read_data=source)):
+            output = crmath_tables.translate(["--out=-", "a.c:a:A:f64", "a.c:b:B:struct:Pair"])
+        self.assertIn("static A: [[f64; 2]; 3] = [\n"
+                      "    [0.5, 0.25],\n    [1e-3, -0.5E+2],\n    [1.0e2, 2.0],", output)
+        self.assertIn("static B: [Pair; 1] = [\n    Pair {\n        x: 1,\n        y: 2,", output)
+
+    def registered(self, mode, files):
+        with (
+            patch.object(sys, "argv", ["crmath_tables.py", mode]),
+            patch.object(crmath_tables, "TABLES", {"a.rs": (None, ["a.c:a:A:f64"])}),
+            patch("subprocess.check_output", return_value=crmath_tables.CORE_MATH_COMMIT),
+            patch("subprocess.run"),
+            patch.object(Path, "glob", return_value=[Path(name) for name in files]),
+            patch.object(Path, "mkdir"),
+            patch("builtins.open", mock_open(read_data="double a[] = {.5};")),
+            patch.object(crmath_tables, "write_if_changed") as publish,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            crmath_tables.main()
+        return [(call.args[0].name, call.args[1]) for call in publish.call_args_list]
+
+    def test_generation_restores_missing_outputs(self):
+        outputs = dict(self.registered("--generate", []))
+        self.assertEqual(set(outputs), {"a.rs", "mod.rs"})
+        self.assertIn(b"static A: [f64; 1]", outputs["a.rs"])
+        self.assertIn(b"mod a;", outputs["mod.rs"])
+        with self.assertRaisesRegex(SystemExit, "a.rs"):
+            self.registered("--check", ["mod.rs"])
+        for mode in ("--generate", "--check"):
+            with self.assertRaisesRegex(SystemExit, "extra.rs"):
+                self.registered(mode, ["a.rs", "mod.rs", "extra.rs"])
 
 
 class ManualTools(unittest.TestCase):

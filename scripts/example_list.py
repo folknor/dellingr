@@ -13,11 +13,13 @@ examples/ without `.lua`, its directories joined by `_`
 (`examples/calls/global.lua` is `calls_global`), and becomes the test's
 name, so path components are limited to `[a-z0-9_]`, a name may not start
 with a digit, be `_` or be a Rust keyword, and two paths may not map to one
-name (`a/b.lua` and `a_b.lua`). Entries are in byte order of the path. A
-symlink anywhere under examples/, or a `.lua` entry that is not a regular
-file, fails the check: the corpus is regular files. The
-list file must be exactly the generated text, since anything a lenient
-parser skipped, Rust might still read.
+name (`a/b.lua` and `a_b.lua`). Entries are in byte order of the path.
+We reject symlinks anywhere under examples/ and require regular files for
+the `.lua` names in os.walk's file list. A directory named extra.lua can
+pass silently, and read_text normalizes CRLF and even bare CR before the
+exact text comparison. Neither an empty example directory with a file
+suffix nor a bare-CR edit warrants another check here. Rust still compiles
+the list and will reject invalid source.
 
 `scripts/test_example_list.py` holds the fixture tests.
 

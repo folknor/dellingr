@@ -151,6 +151,15 @@ does.
   remains nonrecoverable, and so does one that reaches EOF after a malformed
   escape (`"\q`, `"\256`, `"\xG`): it reports that escape error, at its
   backslash. An escape EOF cut short (`"\x4`, `"\25`) is still recoverable.
+- A final `~` can become `~=` (`SyntaxError::UnfinishedNotEqual`). Where an
+  expression is required, a final `.` can start a fraction and `..` can become
+  `...` in a vararg function or the main chunk. Either dot prefix can also
+  start a vararg parameter. These incomplete dot tokens report
+  `SyntaxError::UnfinishedDots` (`unexpected symbol`). Both the tilde and
+  dot cases are recoverable. Append directly, since even a space or newline
+  ends the token.
+  This hint does not cover every possible extension, such as turning a name
+  into a keyword in `return 1 an` by appending `d 2`.
 - Lexer errors (`malformed number`, `unfinished string`, invalid escapes)
   name no `near` token; a malformed number's column is its first byte
   instead. A missing closing bracket on a later line does not add reference Lua's `(to close '(' at line N)`. The parser's other

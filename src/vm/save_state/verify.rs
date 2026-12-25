@@ -337,6 +337,15 @@ fn validate_table_shape(
         if array_slots > entries.len() {
             return Err(owner.field_error(TableCorruption::ArraySlotsExceedEntries));
         }
+        // Without a marker, rebuild_from_snapshot must stay inline. Count
+        // dead hash controls too, since each still occupies a physical slot.
+        let is_map = matches!(
+            entries.get(array_slots),
+            Some((super::SavedVal::Nil, super::SavedVal::Bool(true)))
+        );
+        if !is_map && entries.len() - array_slots > crate::limits::tuning::TABLE_INLINE_CAPACITY {
+            return Err(owner.field_error(TableCorruption::MissingMapMarker));
+        }
         // The logical length is not backed by stored slots, so bound it
         // explicitly: past MAX_ARRAY_LEN array keys stop being exact,
         // distinct numbers and tagged slot indices could collide.
@@ -418,21 +427,13 @@ fn validate_table_shape(
                     ));
                 }
             }
-            if entry_index == array_slots
-                && matches!(
-                    (key, value),
-                    (super::SavedVal::Nil, super::SavedVal::Bool(true))
-                )
-            {
+            if entry_index == array_slots && is_map {
                 continue;
             }
             if entry_index >= array_slots
                 && matches!((key, value), (super::SavedVal::Nil, super::SavedVal::Nil))
             {
-                if !matches!(
-                    entries.get(array_slots),
-                    Some((super::SavedVal::Nil, super::SavedVal::Bool(true)))
-                ) {
+                if !is_map {
                     return Err(corrupt(
                         CorruptionReason::Table(TableCorruption::EntryStoresNil),
                         entry_index,
@@ -603,6 +604,13 @@ fn validate_env_table(
 }
 
 fn validate_pointer_ids(payload: &SavePayload) -> Result<(), SnapshotError> {
+    if payload.next_format_pointer_id == 0 {
+        return Err(corrupt(
+            CorruptionReason::ZeroFormatPointerId,
+            0,
+            SaveLocation::NextPointerId,
+        ));
+    }
     let mut ids = BTreeSet::new();
     // Duplicate detection is split by variant and kept in ordered sets rather
     // than a linear scan: the list length is attacker-controlled, so an O(n^2)
@@ -644,6 +652,13 @@ fn validate_pointer_ids(payload: &SavePayload) -> Result<(), SnapshotError> {
             index,
             SaveLocation::PointerIds,
         )?;
+        if *id == 0 {
+            return Err(corrupt(
+                CorruptionReason::ZeroFormatPointerId,
+                index,
+                SaveLocation::PointerIds,
+            ));
+        }
         // The engine hands out ids from `next_format_pointer_id` upward, so a
         // saved id at or above the counter would let the next fresh value
         // render the same identity as a live one.
@@ -672,6 +687,12 @@ pub(super) fn verify_payload(payload: SavePayload) -> Result<VerifiedSavePayload
     // gmatch iterators are checked in `validate_references`: the saved
     // record is the iterator, so its state is checkable here.
     validate_pointer_ids(&payload)?;
+    // Whether every record is reachable is deliberately not checked. Load
+    // drops what nothing reaches in its final collection, so a disconnected
+    // record in an edited save does no harm, and the check would need a second
+    // copy of the writer's rule for strings kept only for a rendered identity
+    // (`SaveBuilder::walk`): any drift between the two would refuse a
+    // player's genuine save.
     Ok(VerifiedSavePayload(payload))
 }
 

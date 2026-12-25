@@ -973,8 +973,8 @@ impl State {
     /// Borrow strings from the pool and admit each numeric conversion
     /// before checking output growth. A size refusal keeps the conversion
     /// charge. Return other types to the caller for its own diagnostic.
-    /// Neither path allocates on the Lua heap or collects, so a raw read
-    /// needs no rooting.
+    /// Reserving output can grow the host buffer. Neither path allocates
+    /// on the Lua heap or collects, so a raw read needs no rooting.
     fn append_concat_value(
         &mut self,
         val: Val,
@@ -1034,16 +1034,7 @@ impl State {
         self.check_usable()?;
         let i = self.convert_idx(idx)?;
 
-        let val = self.stack[i];
-        let metatable = if val.as_string_ptr().is_some() {
-            self.string_metatable
-        } else {
-            self.heap
-                .table_of(val)
-                .and_then(super::table::Table::get_metatable)
-        };
-
-        match metatable {
+        match self.value_metatable(self.stack[i]) {
             Some(mt) => self.push_val(Val::table(mt))?,
             None => self.push_nil()?,
         }
@@ -1618,10 +1609,21 @@ impl State {
         })
     }
 
+    /// The metatable of `val`: a table's own, the one all strings share, or
+    /// none for every other type.
+    pub(super) fn value_metatable(&self, val: Val) -> Option<super::object::TablePtr> {
+        if val.as_string_ptr().is_some() {
+            self.string_metatable
+        } else {
+            self.heap
+                .table_of(val)
+                .and_then(super::table::Table::get_metatable)
+        }
+    }
+
     /// The raw `name` field of the metatable `mt`, nil when there is none.
-    /// Choosing whose metatable (a table's own, the strings' shared one) is
-    /// the caller's. Reads the State's interned key, so it neither pushes,
-    /// allocates nor collects.
+    /// The caller chooses the metatable (`value_metatable`). Reads the
+    /// State's interned key, so it neither pushes, allocates nor collects.
     pub(super) fn metatable_field(
         &self,
         mt: Option<super::object::TablePtr>,
@@ -1635,15 +1637,7 @@ impl State {
     /// The `__tostring` field of a table's own or a string's shared metatable.
     /// Reads the State's interned key, so it neither allocates nor collects.
     fn tostring_handler(&self, val: Val) -> Val {
-        let metatable_ptr = match val.kind() {
-            ValKind::Str(_) => self.string_metatable,
-            ValKind::Obj(_) => self
-                .heap
-                .table_of(val)
-                .and_then(super::table::Table::get_metatable),
-            _ => None,
-        };
-        self.metatable_field(metatable_ptr, super::MetaName::ToString)
+        self.metatable_field(self.value_metatable(val), super::MetaName::ToString)
     }
 
     pub(crate) fn bytes_with_default_string_coercion(&mut self, idx: isize) -> Result<Vec<u8>> {

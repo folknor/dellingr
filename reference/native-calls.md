@@ -6,9 +6,8 @@ of the fixed frames on the compiled path that made the call: the dispatch
 loop, the opcode handler, the metamethod or library code between them, and
 `call_unguarded`. docs/limits.md, "Envelope", promises that every limit at
 once fits a stated thread size, and `tests/native_stack.rs` backs that
-promise by running each such path to the limit. A path the test does not
-know about is a path the promise does not cover, so the set of paths is
-kept current mechanically:
+promise by running representative paths to the limit. The guard tracks
+individual call sites and the ordered paths chosen for the tests:
 
 - `reference/native-calls.toml` is the inventory: every function that can
   reach a call back into Lua, every call site between them (an edge), and
@@ -36,20 +35,23 @@ release profiles must report the same numbers before and after.
 
 The debug-only `native-call-trace` feature records each executed marker in a
 thread-local union while an observer is active, and keeps a stack of live
-markers using guards around the call expressions. The guard is established
-before Rust evaluates the wrapped call expression, including its arguments.
+markers using guards around the call expressions. Only `record` constructs
+a guard. It belongs to the recording thread and checks reverse drop order
+by stack slot, since recursive calls can repeat a marker name. The guard
+is established before Rust evaluates the wrapped call expression, including
+its arguments.
 Arguments to a wrapper must not call back into Lua, or a re-entry during
 argument evaluation will be attributed to that edge. The lexical inventory
 check cannot prove this effect property: tracing whether arbitrary Rust
 expressions can reach Lua requires following calls and callbacks, while a
 syntax ban on calls in arguments would also reject harmless helpers. Review
 argument effects when adding a wrapper. No State field or snapshot data is
-added. A release build with the feature is rejected at compile time, as with
-the other test instrumentation features. The curated
-`native-call-coverage` check shape runs only `native_call_edge_coverage`:
-it executes every scenario with all chains and leaves. At each run's first
-scenario descent witness, before further cycles, chains or leaves run, it
-asserts the live marker stack contains the expanded inventory path in order.
+added. The feature requires debug assertions. The curated
+`native-call-coverage` check shape runs only `native_call_edge_coverage`.
+It checks guard order, then executes every scenario with all chains and
+leaves. At each run's first scenario descent witness, before further
+cycles, chains or leaves run, it checks that the live marker stack
+contains the expanded inventory path in order.
 Completed calls cannot satisfy that assertion. Separately, the whole-run
 union must contain every non-excluded edge. Its enlarged test stack
 is for observation, not evidence for the shipped envelope.
@@ -98,11 +100,25 @@ prefixes in one place; `@name` in a path expands one. A cycle can take
 several native levels: its number of edges into `call_unguarded` must
 equal the scenario's `native` field in `tests/native_stack.rs`.
 
+The scenarios cover edges across the function pointer boundary by sampling
+combinations. For example, ordinary calls, callable tables, tail calls and
+tail calls to callable tables all exercise the same sort comparator. The
+pattern replacement function runs under both ordinary and tail calls.
+Generic-for dispatch runs the `ipairs` iterator and a host callback.
+Even within a callback, scenarios can split coverage across registrations.
+For example, `table.unpack` exercises length and global `unpack` exercises
+an indexed read. A new pairing of entry and body can change the frames live
+within one level without adding any edge. Repeating or mixing listed cycles
+cannot establish the size of that pairing. Review such combinations when
+changing call dispatch or a callback with a large frame.
+
 ## What the script checks
 
 - The inventoried functions are exactly the computed caller closure, and a
-  function without callers in `src/` is a classified root whose evidence
-  holds: a callback has the `RustFunc` signature and is used as a value, a
+  function without callers in `src/` is a classified root. The script checks
+  that `evidence` is present and leaves its text to review. For named
+  callbacks it checks the `RustFunc` signature and a use as a value.
+  Registration closures (`lib:` roots) skip those two checks. A
   host-api root is a `pub fn` on `State`, a binary root is `src/main.rs`'s
   `main`. Conversely every `pub fn` on `State` in the closure is a host-api
   root, whether or not it has callers. These are the Lua-reaching entries
@@ -141,10 +157,10 @@ The script reads source text, not a compiler call graph. It finds `fn`
 items and their bodies, skips `#[cfg(test)]` items and out-of-line module
 subtrees declared under `cfg(test)` or `cfg(all(test, ...))`, and
 attributes a closure's body to the function that contains it, so a call
-inside `self.guarded(|state| ...)` or `with_metamethod_depth(|state| ...)`
+inside `self.guarded(|state| ...)` or `self.with_sort_segment(|state, base| ...)`
 belongs to the enclosing function. Higher-order helpers that only invoke
-such a closure (`guarded`, `with_metamethod_depth`, `with_rooted_values`)
-are frames on the path but not inventoried: the scenarios run them.
+such a closure (`guarded`, `with_sort_segment`, `with_rooted_values`)
+can contribute frames to the measured path without their own inventory edges.
 Test-like filenames alone never exclude a source file from scanning.
 
 A call resolves by name and receiver. That is the convention re-entering
@@ -224,11 +240,11 @@ marker, which is the quickest way to see what a change touched.
 
 ## Current native bytes per level
 
-The recurring native stack of each scenario's cycle, as printed by the
-on-demand probe `brokkr test native_bytes_per_level`, which covers dev and
-release through the sweeps configured in `brokkr.toml`. Measured on the
-tree of the commit that moved `call_from_lua`'s callee read after the
-numeric leaf attempt (8a3f500 plus that change), on bygg (x86-64 Linux)
+Run the on-demand probe `brokkr test native_bytes_per_level` for current
+figures. The table below is historical. It predates changes to dispatch
+and library frames and the addition of `tail_sort`, `tail_callable_sort`
+and `tail_gsub_pattern_function`. It records the recurring stack of the
+cycles measured at 7f8f5ae on bygg (x86-64 Linux)
 with `rustc 1.102.0-nightly (65ce8611f 2026-11-18)` and that host's global
 Cargo configuration. Release is Cargo's default release profile (the
 repository sets no overrides). Dev's default and snapshot builds agree in
@@ -320,6 +336,6 @@ separately.
 | `chain_index` | 0 | 0 | 0 |
 | `chain_newindex` | 0 | 0 | 0 |
 
-The largest recurring cycle is `callable_rust` in dev and
+Among those measurements the largest recurring cycle was `callable_rust` in dev and
 `gsub_pattern_function` (and its equal `gsub_pattern_captures`) in both
-release columns. No metamethod chain step costs native stack in any setting.
+release columns. Both chain steps measured zero in those builds.

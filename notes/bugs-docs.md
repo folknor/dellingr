@@ -18,24 +18,6 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## DOC-001 - reference/native-calls names code that does not exist
-
-Scope: `dispatch`.
-
-Severity: low. Confidence: high. `AGENTS.md` calls `reference/` "durable and
-binding: what it says must be true".
-
-- `reference/native-calls.md`, "The lexical model", uses
-  `with_metamethod_depth(|state| ...)` as one of its two examples of an
-  attributed closure and lists it among the higher-order helpers the scenarios
-  run. No function of that name exists in `src/`. Depth is now taken with
-  `State::take_metamethod_unit` and returned by the caller.
-- `reference/native-calls.toml`, function `lib:error`: the evidence says "the
-  global error, a closure in NON_BUILTIN_GLOBALS". That constant in
-  `src/lua_std/basic.rs` is a list of names, `&["error"]`. The closure is in
-  `BASE_FUNCTIONS`. The evidence field is what justifies the function being a
-  root, and the script does not check its text.
-
 ## DOC-002 - Comments and tests describe removed mechanisms
 
 Scopes: `dispatch`, `cost-and-errors`, `fast-paths`; in the performance hunt, `calls`, `loop-regions`, `codegen`, `host-boundary`.
@@ -116,18 +98,6 @@ The control runner's introductory invariant says nothing stores. Its own record 
 ### Account from `host-boundary` (performance hunt)
 
 **Comment drift.** Besides the stack FP count, the `check_usable` commentary implies general library rechecks while `host_code_active` skips the actual register read for catalog ids. `pop_activation` commentary mentions an Arc decrement on record drop, but `CallInfo` stores a code key and the owning reference is in `Frame`. Those distinctions change where an optimization should go.
-
-## DOC-004 - Heap comments are attached to the wrong item or state the wrong unit
-
-Scopes: `heap`; in the performance hunt, `memory`.
-
-### Account from `heap`
-
-**Other stale descriptions.** The object-count doc in `src/vm/object.rs` is attached to the test-only `closure_slot_count`, which includes the sentinel and vacancies. The arena overview says one summary bit per 4096 slots. It is one summary word per 4096 slots and one bit per 64. The `GcRoot::Globals` description calls the builtin mirror a root, while `GlobalEnv::mark_reachable` correctly marks the table and checks current mirror values only in debug builds. Stale mirror values must stay out of the root set. The private anchor registry comment refers to internal Cells of `Val`, now a plain tagged u64.
-
-### Account from `memory` (performance hunt)
-
-**Maintenance hazards.** The description of a vacant string handle as always detected is stronger than the wrapping generation scheme guarantees. The real safety property comes from exact rooting and weak cleanup. The open-upvalue root comment in inventory.rs gives mid-capture collection as an example, but the current reg_closure deliberately preflights before capture and forbids collection through publication. Keep rooting open cells anyway. An open entry can outlive the last reachable closure and be shared by a later capture. Also, stable resident weights do not by themselves make capacity decisions invariant under a storage rewrite. Vec capacity is directly read in both table and hash accounting. Treat capacity policy as logical VM state for this work.
 
 ## DOC-005 - docs/limits.md says never silently truncated, and one limit truncates
 

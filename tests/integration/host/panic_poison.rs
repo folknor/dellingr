@@ -53,6 +53,7 @@ fn panicking_fn(_state: &mut State) -> dellingr::Result<u8> {
 /// Calls the Lua global `inner` and swallows the panic it raises, then
 /// returns normally as though nothing happened.
 fn swallowing_fn(state: &mut State) -> dellingr::Result<u8> {
+    assert_eq!(state.current_source(), Some(b"panic.lua".as_slice()));
     state.get_global("inner")?;
     let caught = catch_unwind(AssertUnwindSafe(|| {
         state.call(ArgCount::Fixed(0), RetCount::Fixed(0))
@@ -62,6 +63,7 @@ fn swallowing_fn(state: &mut State) -> dellingr::Result<u8> {
             "inner was expected to panic".into(),
         )));
     }
+    assert_eq!(state.current_source(), None);
     Ok(0)
 }
 
@@ -71,7 +73,9 @@ fn state_with(fns: &[(&str, dellingr::RustFunc)], source: &str) -> Box<State> {
         state.push_new_rust_fn(*f).expect("room for a function");
         state.set_global(name).expect("global install");
     }
-    support::run(&mut state, source);
+    let program = dellingr::Program::compile(source, Some(b"panic.lua"))
+        .expect("the callback setup is valid Lua");
+    support::run_program(&mut state, &program);
     state
 }
 
@@ -88,6 +92,7 @@ fn assert_poisoned(result: dellingr::Result<()>) {
 /// stay safe. The script guard inventories the public receiver methods.
 fn assert_refuses_everything(state: &mut State) {
     assert!(state.is_poisoned());
+    assert_eq!(state.current_source(), None);
     assert_poisoned(state.call(ArgCount::Fixed(0), RetCount::Fixed(0)));
     assert_poisoned(
         dellingr::Program::compile("return 1", None).and_then(|program| state.load(&program)),

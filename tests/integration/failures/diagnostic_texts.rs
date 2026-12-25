@@ -26,6 +26,86 @@ fn kind_text(code: &str) -> String {
 }
 
 #[test]
+fn required_string_arguments_distinguish_omission_from_nil() {
+    for (name, index) in [
+        ("sub", 1),
+        ("upper", 1),
+        ("lower", 1),
+        ("reverse", 1),
+        ("len", 1),
+        ("format", 1),
+        ("find", 1),
+        ("find", 2),
+        ("match", 1),
+        ("match", 2),
+        ("gmatch", 1),
+        ("gmatch", 2),
+        ("gsub", 1),
+        ("gsub", 2),
+    ] {
+        let (missing, nil) = if index == 1 {
+            ("", "nil")
+        } else {
+            ("'abc'", "'abc', nil")
+        };
+        for (args, received, text) in [
+            (missing, None, "no value"),
+            (nil, Some(LuaType::Nil), "nil"),
+        ] {
+            let code = format!("string.{name}({args})");
+            let error = run_error(&code);
+            let ErrorKind::ArgError(argument) = error.kind() else {
+                panic!("expected an argument error for {code}, got {error}");
+            };
+            assert_eq!(argument.arg_number(), index, "{code}");
+            assert_eq!(argument.expected(), Some(LuaType::String), "{code}");
+            assert_eq!(argument.received(), received, "{code}");
+            assert_eq!(
+                argument.to_string(),
+                format!("bad argument #{index} to '{name}' (string expected, got {text})"),
+                "{code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn to_bytes_names_the_callback_that_rejected_the_value() {
+    fn read(state: &mut State) -> dellingr::Result<u8> {
+        state.to_bytes(1)?;
+        Ok(0)
+    }
+
+    let mut state = State::new();
+    state
+        .push_named_rust_fn("host.read", read)
+        .expect("room for the callback");
+    state.set_global("alias").expect("room for the global");
+    for code in [
+        "alias(false)",
+        "local t = {false, true, sort = table.sort} t:sort(alias)",
+    ] {
+        let error = try_run(&mut state, code).expect_err("the callback rejects a boolean");
+        let ErrorKind::ArgError(argument) = error.kind() else {
+            panic!("expected an argument error for {code}, got {error}");
+        };
+        assert_eq!(argument.func_name(), Some("host.read"), "{code}");
+        assert_eq!(
+            argument.to_string(),
+            "bad argument #1 to 'host.read' (string expected, got boolean)",
+            "{code}"
+        );
+    }
+
+    state.push_boolean(false).expect("room for the value");
+    let error = state.to_bytes(1).expect_err("a boolean is not a string");
+    let ErrorKind::ArgError(argument) = error.kind() else {
+        panic!("expected an argument error, got {error}");
+    };
+    assert_eq!(argument.func_name(), None);
+}
+
+#[test]
 fn method_call_arguments_are_numbered_from_the_first_typed_argument() {
     assert_eq!(
         kind_text("local s = 'abc'\ns:sub(1.5)"),

@@ -7,7 +7,7 @@ use crate::support;
 use crate::support::PushNewRustFn;
 
 #[test]
-fn tombstoned_keys_and_values_are_not_gc_roots() {
+fn tombstones_retain_keys_until_compaction_and_release_values_immediately() {
     // Dead slots retain their keys but never their values. Assignments keep
     // the empty case inline. Eight fractional keys force map storage and keep
     // compaction from removing the tombstones below.
@@ -32,14 +32,16 @@ fn tombstoned_keys_and_values_are_not_gc_roots() {
         // retained.
         assert_eq!(state.object_count(), baseline + 1, "preset {preset}");
 
-        // Traverse and then force compaction with collected keys still in the
-        // dead slots. Neither path may dereference or expose those keys.
+        // Traversal skips the retained key. Clearing every live entry
+        // forces the next fresh hash insertion to compact the dead slots.
         support::run(
             &mut state,
             format!(
                 "local count = 0; for k in pairs(t) do count = count + 1; t[k] = nil end; if count ~= {preset} then error('dead key escaped') end; t[0.5] = true",
             ),
         );
+        state.gc_collect();
+        assert_eq!(state.object_count(), baseline, "preset {preset}");
     }
 }
 

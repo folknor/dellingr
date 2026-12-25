@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use dellingr::error::{Error, ErrorKind};
-use dellingr::{ArgCount, Interrupt, RetCount, State};
+use dellingr::{ArgCount, Charge, CostModel, Costing, Interrupt, RetCount, State};
 
 use crate::support;
 use crate::support::PushNewRustFn;
@@ -100,6 +100,29 @@ fn every_loop_shape_stops_at_its_next_back_edge() {
     ] {
         let mut state = interrupted(source);
         assert_eq!(support::global_number(&mut state, "n"), 3.0, "{source}");
+    }
+}
+
+/// After the raw hit at 1, stop requests interruption. A plain miss at 2
+/// pays the final advance and falls through. Even an empty metatable sends
+/// that miss to the callback, whose entry poll precedes the advance.
+#[test]
+fn ipairs_exhaustion_polls_only_on_callback_fallback() {
+    for (table, fallback) in [("{1}", false), ("setmetatable({1}, {})", true)] {
+        let model = CostModel::zero().with(Charge::Add, 1);
+        let mut state = State::builder().costing(Costing::Metered(model)).build();
+        install(&mut state);
+        let source = format!("for i in ipairs({table}) do stop() end finished = true");
+        let result = support::try_run(&mut state, &source);
+        if fallback {
+            assert_interrupted(result, &source);
+            assert_eq!(state.cost_used(), 1);
+        } else {
+            result.expect("raw exhaustion has no safepoint");
+            assert_eq!(state.cost_used(), 2);
+        }
+        assert!(state.interrupt().is_triggered());
+        assert_eq!(global_is_nil(&mut state, "finished"), fallback, "{source}");
     }
 }
 
@@ -386,10 +409,9 @@ fn plain_gsub_polls_before_skipping_after_a_replacement() {
     assert_eq!(charged("abba"), first_match);
 }
 
-/// A comparator that triggers stops the sort at its next comparison. (The
-/// refusal comes from that comparator's admission; the heap sort's own polls
-/// are what stop a default-comparator sort, which
-/// `native_work_polls_without_running_lua` covers.)
+/// A comparator that triggers prevents any further comparison. Either a
+/// heap poll or callback admission can stop it. The unit test in
+/// `vm/interrupt.rs` isolates heap polls without a comparator callback.
 #[test]
 fn a_comparator_stops_the_sort_at_the_next_comparison() {
     let source = "compares = 0
@@ -402,28 +424,6 @@ fn a_comparator_stops_the_sort_at_the_next_comparison() {
         end)";
     let mut state = interrupted(source);
     assert_eq!(support::global_number(&mut state, "compares"), 5.0);
-}
-
-/// Native work that no Lua runs inside polls too: with the request already
-/// set when the library function starts, it fails without producing a
-/// result.
-#[test]
-fn native_work_polls_without_running_lua() {
-    for call in [
-        "string.find(s, 'ab', 1, true)",
-        "string.find(s, 'a+b')",
-        "string.match(s, '(a*)b')",
-        "string.gsub(s, '', 'x')",
-        "string.gsub(s, 'a', 'b')",
-        "string.gsub(s, 'a+', 'b')",
-        "table.move({1, 2, 3}, 1, 3, 2)",
-        "table.sort({3, 1, 2})",
-        "table.concat({'a', 'b'})",
-    ] {
-        let source = format!("local s = 'aaaaab'\nstop()\nresult = {call}");
-        let mut state = interrupted(&source);
-        assert!(global_is_nil(&mut state, "result"), "{call}");
-    }
 }
 
 #[test]

@@ -92,9 +92,3 @@ Use the same initialization twice. Execute `t = {}  first = tostring(t)`, get gl
 This does not require serialization of the original anchor. Both anchors were separately acquired as documented. The issue is the unconditional replay claim combined with preserving both objects and assigning them distinct ids. The existing `replaying_setup_keeps_its_anchored_identities` exercises an anchor-only table, disjoint from the saved graph. Also test a setup anchor to a container whose child is the rendered global.
 
 For hosts that need aliases into the saved graph, separate registration from a post-restore binding phase so the host can acquire the actual restored t. Document the disjointness condition on pre-restore identities if this merge remains. Inferring aliasing by id alone would merge unrelated objects under changed setup. Delaying rekeying until first use would avoid perturbing the counter for unused setup objects but would still fail to recover aliasing.
-
-## SNAP-010 - The released fixture gate conflicts with the migration rule for new library keys
-
-Scope: `snapshot`.
-
-The released fixture test in tests/integration/snapshot/save_golden.rs says registration changes leave archived saves alone. Adding a new library key to an otherwise compatible build contributes it to the loaded table, so the archived payload cannot resave identically. This is a tension between the migration rule and the release gate, even when decoding succeeds. Separate a frozen-environment codec check from an explicit environment migration comparison. This is a gate design observation, not evidence that the current fixture fails.

@@ -1051,14 +1051,16 @@ fn open_libs_is_all_or_nothing_against_the_cap() {
         "empty() starts with no globals"
     );
 
-    // Three free slots allow early global installs but not the four values
-    // needed for `_G`'s protection field. Without the up-front reservation,
-    // a per-push check would fail after globals were already installed.
-    state
-        .set_top((MAX_STACK_SIZE - 3) as isize)
-        .expect("filling to just below the cap");
-
-    assert!(state.open_libs().is_err(), "no headroom for library setup");
+    // One free slot fits _G but not its metatable.
+    state.set_top((MAX_STACK_SIZE - 2) as isize).unwrap();
+    state.push_boolean(true).unwrap();
+    let err = state.open_libs().unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        crate::error::ErrorKind::StackOverflow { size, .. } if *size == MAX_STACK_SIZE + 1
+    ));
+    assert_eq!(state.get_top(), MAX_STACK_SIZE - 1);
+    assert_eq!(state.stack.last(), Some(&Val::boolean(true)));
     assert!(
         state.global_env.is_empty(&state.heap),
         "a rejected open_libs must not install any globals"
@@ -1066,11 +1068,14 @@ fn open_libs_is_all_or_nothing_against_the_cap() {
 }
 
 #[test]
-fn open_libs_succeeds_with_exactly_four_slots_of_headroom() {
+fn open_libs_succeeds_with_exactly_two_slots_of_headroom() {
     let mut state = State::raw();
-    state.set_top((MAX_STACK_SIZE - 4) as isize).unwrap();
-    state.open_libs().expect("four slots cover the full setup");
-    assert_eq!(state.get_top(), MAX_STACK_SIZE - 4);
+    state.set_top((MAX_STACK_SIZE - 3) as isize).unwrap();
+    state.push_boolean(true).unwrap();
+    state.open_libs().expect("two slots cover the full setup");
+    assert_eq!(state.get_top(), MAX_STACK_SIZE - 2);
+    assert_eq!(state.stack.last(), Some(&Val::boolean(true)));
+    state.pop(1).unwrap(); // Make room for the lookup key too.
     state.get_global("_G").unwrap();
     state.get_metatable_of(-1).unwrap();
     state.push_string("__metatable").unwrap();

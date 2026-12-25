@@ -172,10 +172,9 @@ impl State {
                 };
                 let value = table.get(&self.stack[idx + 2]);
                 self.enter_leaf(None)?;
-                // The callback cuts its arguments to two and pushes the key.
-                self.check_stack_slot_at(idx + 2)?;
-                self.stack.truncate(idx);
-                self.push_unchecked(value);
+                // The callback replaces its key in place, with no push.
+                self.stack[idx] = value;
+                self.stack.truncate(idx + 1);
                 Ok(Some(1))
             }
             Leaf::RawSet => self.leaf_rawset(idx, n),
@@ -649,6 +648,34 @@ mod tests {
                     "{case} with budget {budget}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rawget_reuses_its_window_at_the_cap() {
+        use crate::limits::MAX_STACK_SIZE;
+
+        let _hits = crate::vm::caches::HitMode::required();
+        let mut state = State::new();
+        let base = MAX_STACK_SIZE - 3;
+        for leaf in [false, true] {
+            state.set_top(isize::try_from(base).unwrap()).unwrap();
+            state.get_global("rawget").unwrap();
+            state.get_global("_G").unwrap();
+            state.push_string("_G").unwrap();
+            assert_eq!(state.get_top(), MAX_STACK_SIZE);
+            #[cfg(feature = "fault-injection")]
+            state.arm_fault_injection(Some(1));
+            if leaf {
+                assert_eq!(state.call_leaf(base, 2).unwrap(), Some(1));
+            } else {
+                state.call(ArgCount::Fixed(2), RetCount::All).unwrap();
+            }
+            #[cfg(feature = "fault-injection")]
+            assert!(state.finish_fault_injection().iter().all(|e| !e.eligible));
+            assert_eq!(state.get_top(), base + 1);
+            state.get_global("_G").unwrap();
+            assert!(state.raw_equal(-1, -2));
         }
     }
 

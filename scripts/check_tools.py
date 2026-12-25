@@ -13,9 +13,10 @@ manual commands - `scripts/diff_test.sh`, the comparators of
 - python3 3.11 or newer: the script checks, including
   `scripts/crmath_tables.py --check-pins` (3.11 for `tomllib`).
 - lua5.2 and lua5.4: the example corpus tests compare every unmarked example
-  with both. Their output decides that verdict, so the release and the
-  compatibility flags they were built with are pinned: a host whose reference
-  prints differently fails here rather than as a corpus mismatch.
+  with both. We check the release and eight global or library member types.
+  Builds with different number widths or formatting can share that fingerprint.
+  The corpus already compares actual output, so we leave number rendering
+  to it instead of duplicating a sample here.
 - git: `fixtures/lint-policy/check_policy.py` lists the tree with
   `git ls-files`.
 """
@@ -26,6 +27,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Very old interpreters may fail to parse this script before the diagnostic.
+# Supporting their syntax solely to print the version requirement adds little.
 MINIMUM_PYTHON = (3, 11)
 PROBE_TIMEOUT_SECONDS = 10
 

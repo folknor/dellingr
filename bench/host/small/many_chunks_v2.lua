@@ -3,9 +3,9 @@
 -- compiles `chunk_source` `chunks` times as distinct Programs and runs each
 -- (each roots a closure and fills its field caches once), settles, then runs
 -- `count` explicit full collections with automatic collection off: the
--- per-collection work that scales with retained runtimes (the per-runtime
--- literal roots and cache sweep, plus the runtime-cache prune on every
--- 65,536th collection).
+-- per-collection work that scales with retained runtimes (including the
+-- runtime-cache prune when CACHE_PRUNE_INTERVAL elapses). The heap stays
+-- unchanged here, so this measures no mutator barrier work.
 
 count = 200
 chunks = 1000

@@ -348,21 +348,37 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   and the iterations of `table.concat`, `table.move`, the metamethod paths of `table.insert`,
   `table.remove` and `table.sort`, the empty-pattern `string.gsub`, and each
   rejected draw of an integer `math.random` (an interrupted draw leaves the
-  random stream where it was). A generic `for` polls on its back edge, when
-  an iteration continues: the `next` and `ipairs` steps enter no callback,
-  so the step that ends such a loop does not poll. `vm/interrupt.rs` lists
-  them.
-- **Latency.** Nothing a script can repeat without bound avoids a safepoint,
-  so the work between two polls is bounded by the VM's fixed limits, never by
-  the script. It is a run of instructions with no backward jump and no call
-  (bounded by code length and call depth, since returns do not poll), where
-  each instruction or library step makes at most one linear pass over a
-  string or a table's storage; plus any garbage collection, which traces the
-  whole heap and visits the runtime of every loaded function, and now and
-  then walks every inline-cache slot of that code (sized by what the host
-  loaded, which no script can grow); plus the body of a host callback, which the VM cannot stop. A
-  host callback that must be stoppable polls its own condition. This is a
-  bound on work, not on elapsed time.
+  random stream where it was).
+- **Generic loops.** A continuing iteration polls on its back edge. A
+  `next` or `ipairs` step completed by the fast path enters no callback,
+  so exhaustion on that path falls through without polling. For example,
+  after the last element of a plain table, `ipairs` pays the final `Add`
+  and the code after the loop can run with a request pending. If the
+  table has any metatable (even `{}`), a raw miss sends the `ipairs`
+  step to the iterator callback to handle possible `__index`. Its entry
+  poll can stop the script before that `Add`.
+- **Latency.** No unbounded execution in the VM can avoid a safepoint.
+  Code length and call depth bound a stretch without a backward jump or
+  call, including returns. Within it, VM limits bound the inputs to each
+  instruction or library step. A step can make several passes over those
+  inputs. Number conversion can scan, validate and convert the same digits,
+  case conversion can scan and then copy a string, and `print` can copy
+  each argument into a temporary and then into the message. Default raw
+  sort copies and classifies the range before heap work and writes back
+  after it.
+
+  Pattern compilation can run in full between polls, even while creating
+  a `gmatch` iterator. It can scan a bracket class twice, expand up to 256
+  byte values per range and search an ordered tree of distinct classes per
+  atom. A single `gsub` replacement can compile and then execute the entire
+  template, including copying captures up to the result size limit.
+
+  Allow also for garbage collection, which traces the heap, visits the
+  runtime of every loaded function and occasionally walks every inline-cache
+  slot of that code (sized by what the host loaded). A host callback that
+  must be stoppable polls its own condition. The VM cannot stop it. These
+  bounds describe work and give no elapsed-time guarantee. See
+  `src/vm/interrupt.rs` for the safepoint list.
 - **Errors.** `Interrupted` unwinds like any runtime error. An interrupted
   call admission is a refusal: the error is reported at the caller's call
   instruction and the callee never runs. Lua admission checks
