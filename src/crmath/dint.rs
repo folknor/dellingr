@@ -5,8 +5,8 @@
 //! 2^128 instead, so the same value has an exponent one higher.
 //!
 //! Upstream carries several copies of the arithmetic on this type whose
-//! rounding behaviour differs; each port uses the copy its source used, so
-//! the operations live in per-source modules ([`v1`] for `log`/`log10`,
+//! rounding behaviour differs. We correct alignment in the logarithm sum. The
+//! operations live in per-source modules ([`v1`] for `log`/`log10`,
 //! [`v2`] for `pow`). Tangent shares only [`v2::add_dint`], which depends
 //! on exponent differences, and uses its own products and conversions in
 //! `trig_dint`. Unsigned arithmetic wraps exactly as C unsigned arithmetic does.
@@ -58,7 +58,7 @@ fn fast_extract(x: f64, bias: i64) -> (i64, u64) {
 
 /// The arithmetic of `log/dint.h` and `log10/dint.h`.
 pub(crate) mod v1 {
-    use super::{Dint, cmp_i64, cmp_u64, fast_extract};
+    use super::{Dint, fast_extract};
 
     pub(crate) const M_ONE: Dint = Dint {
         hi: 0x8000000000000000,
@@ -100,95 +100,86 @@ pub(crate) mod v1 {
         (((rh as u128) << 64) | rl as u128, carry)
     }
 
-    /// `subu_128`: wrapping difference.
-    #[inline(always)]
-    fn subu_128(a: u128, b: u128) -> u128 {
-        let c = b.wrapping_neg();
-        let al = a as u64;
-        let ah = (a >> 64) as u64;
-        let cl = c as u64;
-        let ch = (c >> 64) as u64;
-        let rl = al.wrapping_add(cl);
-        let rh = ah.wrapping_add(ch).wrapping_add(u64::from(rl < al));
-        ((rh as u128) << 64) | rl as u128
-    }
-
-    #[inline(always)]
-    fn cmp_dint(a: &Dint, b: &Dint) -> i32 {
-        let c = cmp_i64(a.ex, b.ex);
-        if c != 0 {
-            return c;
-        }
-        let c = cmp_u64(a.hi, b.hi);
-        if c != 0 {
-            return c;
-        }
-        cmp_u64(a.lo, b.lo)
-    }
-
+    /// Sum of normalised logarithm intermediates (or zeros), rounded once
+    /// to nearest even. Error <= 1/2 ulp of the exact sum, including after
+    /// cancellation. Upstream increments the smaller significand before
+    /// shifting it, which can wrap all ones to zero even at a gap of one.
     pub(crate) fn add_dint(a: &Dint, b: &Dint) -> Dint {
-        if a.hi | a.lo == 0 {
+        let sum = rounded_sum(a, b);
+        debug_assert!(sum.r() == 0 || sum.hi >> 63 == 1);
+        #[cfg(test)]
+        tests::check_sum(a, b, &sum);
+        sum
+    }
+
+    fn rounded_sum(a: &Dint, b: &Dint) -> Dint {
+        const TOP: u128 = 1 << 127;
+        if a.r() == 0 {
             return *b;
         }
-        if b.hi | b.lo == 0 {
+        if b.r() == 0 {
             return *a;
         }
-        match cmp_dint(a, b) {
-            0 => {
-                if a.sgn ^ b.sgn != 0 {
+        let (a, b) = if (a.ex, a.r()) < (b.ex, b.r()) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let mut result = *a;
+        let gap = a.ex - b.ex;
+        let subtract = a.sgn != b.sgn;
+        // Below a power of two the spacing halves. At gap 129 only
+        // subtraction there can cross a midpoint (the tie keeps a).
+        if gap > 128 {
+            if gap == 129 && subtract && a.r() == TOP && b.r() > TOP {
+                result.ex -= 1;
+                result.set_r(u128::MAX);
+            }
+            return result;
+        }
+
+        // In units of a's last bit, keep the entire fractional part of b.
+        let (whole, mut fraction) = match gap {
+            0 => (b.r(), 0),
+            128 => (0, b.r()),
+            _ => (b.r() >> gap, b.r() << (128 - gap)),
+        };
+        let mut high;
+        if subtract {
+            high = a.r() - whole - u128::from(fraction != 0);
+            fraction = fraction.wrapping_neg();
+            if high == 0 {
+                if fraction == 0 {
                     return ZERO;
                 }
-                let mut r = *a;
-                r.ex += 1;
-                return r;
+                // Only gap one can leave a nonzero sum below one unit.
+                result.ex -= 128;
+                result.set_r(fraction);
+                return result;
             }
-            -1 => return add_dint(b, a),
-            _ => {}
-        }
-        // From now on, |A| > |B|.
-        let aa = a.r();
-        let mut bb = b.r();
-        let mut m_ex = a.ex;
-        if a.ex > b.ex {
-            let sh = (a.ex - b.ex) as i32;
-            // Round to nearest.
-            if sh <= 128 {
-                bb = bb.wrapping_add(1 & (bb >> (sh - 1)));
+            let shift = high.leading_zeros();
+            if shift != 0 {
+                high = (high << shift) | (fraction >> (128 - shift));
+                fraction <<= shift;
+                result.ex -= i64::from(shift);
             }
-            bb = if sh < 128 { bb >> sh } else { 0 };
-        }
-        let sgn = a.sgn;
-        let mut c = if a.sgn ^ b.sgn != 0 {
-            subu_128(aa, bb)
         } else {
-            let (mut c, carry) = addu_128(aa, bb);
+            let (sum, carry) = a.r().overflowing_add(whole);
+            high = sum;
             if carry {
-                c = c.wrapping_add(c & 0x1);
-                c = (1u128 << 127) | (c >> 1);
-                m_ex += 1;
+                // Preserve the discarded low bit as sticky for ties.
+                fraction = (high << 127) | (fraction >> 1) | (fraction & 1);
+                high = TOP | (high >> 1);
+                result.ex += 1;
             }
-            c
-        };
-        let ch = (c >> 64) as u64;
-        let cl = c as u64;
-        let ex: u64 = if ch != 0 {
-            u64::from(ch.leading_zeros())
-        } else {
-            64u64.wrapping_add(if cl != 0 {
-                u64::from(cl.leading_zeros())
-            } else {
-                a.ex as u64
-            })
-        };
-        c = if ex < 128 { c << ex } else { 0 };
-        let mut r = Dint {
-            hi: 0,
-            lo: 0,
-            ex: m_ex.wrapping_sub(ex as i64),
-            sgn,
-        };
-        r.set_r(c);
-        r
+        }
+        if fraction > TOP || (fraction == TOP && high & 1 != 0) {
+            let (rounded, carry) = high.overflowing_add(1);
+            high = if carry { TOP } else { rounded };
+            result.ex += i64::from(carry);
+        }
+        result.set_r(high);
+        result
     }
 
     /// Multiply with 126 bits of accuracy.
@@ -280,6 +271,88 @@ pub(crate) mod v1 {
         r += if a.sgn == 0 { rd } else { -rd };
         let e = f64::from_bits(((a.ex.wrapping_add(1023) as u64) & 0x7ff) << 52);
         r * e
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Dint, ZERO, add_dint};
+        use libbeef::{BigFloat, BigFormat, ExpBits, Precision, Rounding};
+
+        const EXACT: BigFormat = BigFormat {
+            precision: Precision::Infinite,
+            rounding: Rounding::NearestEven,
+            exp_bits: ExpBits::Max,
+            subnormal: false,
+            radix_point_precision: false,
+        };
+
+        // Express all three values as signed integers in a common unit.
+        fn integer(x: &Dint, base: i64) -> BigFloat {
+            let n = BigFloat::from_u64(x.hi)
+                .mul_exp2(64)
+                .add(&BigFloat::from_u64(x.lo), EXACT)
+                .mul_exp2(x.ex - base);
+            if x.sgn == 0 { n } else { n.neg() }
+        }
+
+        // Also check the actual Horner and reconstruction sums reached by
+        // both logarithms in the golden and oracle tests, on either backend.
+        pub(super) fn check_sum(a: &Dint, b: &Dint, sum: &Dint) {
+            for x in [a, b, sum] {
+                assert!(x.r() == 0 || x.hi >> 63 == 1, "unnormalised {x:?}");
+            }
+            let base = a.ex.min(b.ex).min(sum.ex);
+            let exact = integer(a, base).add(&integer(b, base), EXACT);
+            let nearest = exact.round(BigFormat {
+                precision: Precision::Bits(128),
+                ..EXACT
+            });
+            assert_eq!(integer(sum, base), nearest, "{a:?} + {b:?} gave {sum:?}");
+        }
+
+        fn value(bits: u128, ex: i64, sgn: u64) -> Dint {
+            Dint {
+                hi: (bits >> 64) as u64,
+                lo: bits as u64,
+                ex,
+                sgn,
+            }
+        }
+
+        const TOP: u128 = 1 << 127;
+
+        #[test]
+        fn alignment_and_cancellation() {
+            let one = value(TOP, 0, 0);
+            let almost_minus_one = value(u128::MAX, -1, 1);
+            assert_eq!(add_dint(&one, &almost_minus_one), value(TOP, -128, 0));
+            assert_eq!(add_dint(&one, &value(TOP, 0, 1)), ZERO);
+            assert_eq!(
+                add_dint(&one, &value(TOP + 5, -3, 0)),
+                value(TOP + (TOP >> 3) + 1, 0, 0)
+            );
+            assert_eq!(
+                add_dint(&one, &value(TOP + 1, -129, 1)),
+                value(u128::MAX, -1, 0)
+            );
+        }
+
+        #[test]
+        fn sums_across_alignment_gaps() {
+            // Even and odd ties, carries through either limb and across
+            // binades, and both orders of subtraction.
+            for gap in (0..=130).chain([1074]) {
+                for x in [TOP, TOP + 1, TOP + u128::from(u64::MAX), u128::MAX] {
+                    let a = value(x, 0, 0);
+                    for y in [TOP, TOP + 1, TOP + 5, u128::MAX - 1, u128::MAX] {
+                        for sign in [0, 1] {
+                            let b = value(y, -gap, sign);
+                            assert_eq!(add_dint(&a, &b), add_dint(&b, &a));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

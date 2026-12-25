@@ -135,55 +135,6 @@ Ordinary objects in src/vm/save_state.rs and environment tables through restore_
 
 Reserve the temporary array with try_reserve_exact and map failure to TableError::GrowthFailed before filling it. This retains the existing build-then-replace boundary and the requested capacity. Exercise the actual restore site with a targeted reservation failure for both an object and an environment table. This finding is limited to array backing, since the project already distinguishes hash and unrelated decoder allocations.
 
-## SNAP-007 - Raw load setup can install the standard library with an unprotected global table
-
-Scopes: `host-api`, `snapshot`.
-
-### Account from `host-api`
-
-**Contract.** State::load_state in src/vm/save_state.rs says the save alone decides whether the standard library is installed, with no override. docs/compatibility.md says getmetatable(_G) returns false and scripts cannot change that metatable. open_base explains why the protection matters for consistency between ordinary global loads and table indexing.
-
-**Reproducer with snapshot enabled.**
-
-```rust
-let save = dellingr::State::raw().save_state().unwrap();
-let mut loaded = dellingr::State::load_state(
-    &save.bytes,
-    Box::new(dellingr::DefaultCallbacks),
-    |s| s.open_libs(),
-).unwrap();
-```
-
-Run the following chunk on loaded.
-
-```lua
-local before = getmetatable(_G)
-setmetatable(_G, {__index = {x = 42}})
-return before, _G.x, x
-```
-
-The resulting environment has getmetatable, setmetatable and _G. The original metatable is nil, the store succeeds, and the reads give 42 and nil. No host raw metatable operation or edited save is needed.
-
-**Why.** load_state selects builder.raw(), calls begin_load_setup and hands setup an unrestricted &mut State. open_libs_unchecked checks only in_restricted_env. Setup can bind the catalog, create all five environment objects and install the globals. GlobalEnv::restore keeps setup-only library tables. restore_environment_table appends setup-only string bindings, including _G and the functions, but unconditionally takes the saved metatable, here None. This detaches the protection table that open_base just installed. The shared string metatable remains active. The next save uses !global_env.env_tables().is_empty() and now advertises a standard environment.
-
-There is also a function identity consequence. A raw State can register a host function under the stable id "print", install it under another global name and save it. If setup opens libraries instead of registering that host function, the saved id now resolves to the catalog print. The caller has supplied a different setup, but the stated absence of an override is exactly what would have ruled out this accidental catalog substitution.
-
-**Repair.** Carry the required environment kind through setup and reject opening the catalog in raw load setup before binding any ids or installing anything. Keep normal State::raw().open_libs() outside setup. Check the kind again before materialization. Test an empty raw save, a raw save with a host-owned catalog spelling and standard saves with repeated open_libs. This changes which loads succeed and prevents a replay-visible change of bindings and future snapshot contents. Merely reattaching the protection table would still violate the raw-load contract.
-
-### Account from `snapshot`
-
-**Medium, public contract.** The rustdoc of `State::load_state` explicitly says a raw save loads into a raw State with no override. Save an empty `State::raw()`. In setup call `state.open_libs()` and propagate its result. This succeeds. The load returns a State with the libraries, and resaving changes `has_standard_environment` to true. There is a further surprise. The raw save has no global metatable, so the saved metatable wins over the protection installed by `open_base`. The setup-only string key _G is kept and points at that now unprotected table. `setmetatable(_G, {})` can succeed where standard initialization protects it.
-
-`begin_load_setup` changes the phase, but `open_libs_unchecked` only checks restricted environments. `build_env_forward` uses the post-setup registry and `GlobalEnv::restore` retains environment tables with no saved record. Decide whether the save controls just the initial builder or the returned environment. To enforce the stated rule, reject the raw-to-standard transition during setup before binding the catalog. If the transition is intentional, specify the hybrid result, including metatable ownership, and test it.
-
-## SNAP-008 - Structured corruption locations identify innocent records
-
-Scope: `snapshot`.
-
-**Low, diagnostics.** `SnapshotError::CorruptArena` documents the index as belonging to the named collection. `TableLoadLocation::EnvironmentTable` explicitly covers metatables. In src/vm/save_state/verify.rs, `validate_table_shape` passes `SaveLocation::Objects` to `validate_metatable` even for globals and library tables. A boolean metatable on globals with an empty object arena reports object arena index 0. On environment table 1 it reports object arena index 1. The test `corrupt_metatable_names_its_owner_instead_of_zero` only exercises an ordinary table. Preserve the correct owner for globals and environment tables. Distinguish an invalid referenced object from an invalid owner field.
-
-The same function passes the owner index with the entries location for `ArrayLengthExceedsLimit`. Object 7 with zero entries then reports entry 7 of object 7. In `validate_nested_graph`, a cycle in chunks 1 and 2 with independent chunk 0 always reports `InvalidBytecode { chunk: 0, ... }`. Use an actual cycle member or a graph-level diagnostic. A typed owner plus field or element location would avoid mixing arena ids, counts and entry indices.
-
 ## SNAP-010 - The released fixture gate conflicts with the migration rule for new library keys
 
 Scope: `snapshot`.

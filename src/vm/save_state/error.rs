@@ -283,6 +283,11 @@ impl fmt::Display for SnapshotField {
 pub enum LoadError<E = Infallible> {
     /// The host's load-time setup closure failed.
     Setup(E),
+    /// Setup left a different standard-library installation state from
+    /// the one required by the save. No saved values were materialized. This
+    /// is a consistency check: [`State::open_libs`](crate::State::open_libs)
+    /// already refuses the change, so a host's setup cannot cause it.
+    EnvironmentMismatch,
     /// The load-time setup closure returned success on a State a panic had
     /// unwound through (it caught the panic), so the snapshot is not loaded
     /// into it.
@@ -309,7 +314,10 @@ impl<E> LoadError<E> {
     pub fn snapshot(&self) -> Option<&SnapshotError> {
         match self {
             Self::Snapshot(error) => Some(error),
-            Self::Setup(_) | Self::StatePoisoned | Self::UnsupportedFloatEnvironment(_) => None,
+            Self::Setup(_)
+            | Self::EnvironmentMismatch
+            | Self::StatePoisoned
+            | Self::UnsupportedFloatEnvironment(_) => None,
         }
     }
 }
@@ -318,6 +326,9 @@ impl<E: fmt::Display> fmt::Display for LoadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Setup(error) => write!(f, "load setup failed: {error}"),
+            LoadError::EnvironmentMismatch => {
+                f.write_str("load setup changed whether the standard library is installed")
+            }
             LoadError::StatePoisoned => write!(f, "load setup left the state poisoned by a panic"),
             LoadError::UnsupportedFloatEnvironment(environment) => {
                 write!(f, "unsupported floating-point environment ({environment})")
@@ -332,6 +343,7 @@ impl<E: fmt::Debug + fmt::Display + 'static> std::error::Error for LoadError<E> 
         match self {
             LoadError::Snapshot(error) => Some(error),
             LoadError::Setup(_)
+            | LoadError::EnvironmentMismatch
             | LoadError::StatePoisoned
             | LoadError::UnsupportedFloatEnvironment(_) => None,
         }
@@ -393,7 +405,9 @@ pub enum SnapshotError {
     CorruptArena {
         /// Saved arena or collection invariant that failed.
         reason: CorruptionReason,
-        /// Index within the collection identified by `location`.
+        /// Index within the collection identified by `location`. For a
+        /// scalar field of `Globals` or `EnvironmentTable`, the location
+        /// already selects one table and this index is zero.
         index: usize,
         /// Arena or nested collection containing the invalid entry.
         location: TableLoadLocation,
@@ -831,6 +845,8 @@ pub enum TableLoadLocation {
     Objects,
     /// Saved bytecode arena.
     Bytecode,
+    /// Saved list of instantiated chunk ids, in order.
+    ChunkRuntimes,
     /// Closed upvalue arena.
     Upvalues,
     /// The saved global table and its pins.
@@ -844,7 +860,7 @@ pub enum TableLoadLocation {
     },
     /// The saved environment tables, in order.
     EnvironmentTables,
-    /// Entries, metatable or pins of the environment table at this index.
+    /// Fields, entries or pins of the environment table at this index.
     EnvironmentTable(usize),
     /// A table in the saved object arena.
     Object(usize),
@@ -866,6 +882,7 @@ impl fmt::Display for TableLoadLocation {
             Self::Strings => f.write_str("string arena"),
             Self::Objects => f.write_str("object arena"),
             Self::Bytecode => f.write_str("bytecode arena"),
+            Self::ChunkRuntimes => f.write_str("chunk runtimes"),
             Self::Upvalues => f.write_str("upvalue arena"),
             Self::Globals => f.write_str("globals"),
             Self::PointerIds => f.write_str("format pointer ids"),

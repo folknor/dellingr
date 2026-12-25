@@ -21,24 +21,11 @@ carries each hunter's account.
 The tooling hunter also ran the Python checkers on synthetic source strings and
 the two Lua bench drivers with in-memory substitutes; entries say where.
 
-## TOOL-001 - The benchmark driver accepts a false result as a verdict
+## TOOL-028 - The records_v2 scenario's counts are not calibrated
 
-Scopes: `tooling`; in the performance hunt, `host-boundary`.
+Scope: `tooling`.
 
-### Account from `tooling`
-
-`brokkr.d/bench.lua` promises to return the workload's success line and fail if there is none. Its final pattern requires only a colon and a space on the last line. I supplied `tables/sort: 39: false` on stdout and `warm_avg_cost=123` on stderr for the wall sort registration. The driver returned the false line normally. Even `warning: incomplete` qualifies. Iteration agreement will accept a stable failure. This matters for actual registered examples including sort, sort_proxy, queue and deep_stack. They print a computed boolean and can exit zero with false. The corpus explicitly rejects this result, but a benchmark can run an older commit independently of that gate.
-
-Require the expected workload label and a final true field, reject explicit false lines, and preserve the intermediate result in the verdict. Add failing fixtures for false, an unrelated colon line and a wrong workload. Keep the special label for the shared large_source file. The negative fixture today omits the colon entirely.
-
-Two related limitations have different contracts.
-
-* `versus.lua` expressly judges exit status alone. It will also time a false result or a process that prints nothing and exits zero. That is consistent with its header, but the README ratios then give no evidence both implementations finished the intended work. Check the workload's success flag independently of implementation-specific number rendering. The external runs also inherit any Lua startup configuration the launcher passes along. The corpus deliberately supplies `-E` to both reference Luas.
-* The seconds-scale footers print constant true and discard all results. The harness requests zero returns from cold and warm calls too. A wrong numeric result in the measured kernel will generally leave a perfectly stable verdict. This is a limitation of the current success criterion. A result from an existing call, verified outside the timed loop, would give the verdict meaning beyond completion.
-
-### Account from `host-boundary` (performance hunt)
-
-**Measurement blind spot.** The record script sums the callback results but the outer loop discards the sums and prints a constant success line. The invoke fixtures do verify the sum. Give a new record scenario a checked aggregate, field writeback checksum and post-error prefix checks. The existing harness and functions are enough to demonstrate the path, not the game-wide share of time.
+`bench/host/records_v2.lua` and its `small/` partner were written without a measurement. Set each `count` from a run, seconds scale for the first and milliseconds scale for the second, before the first stored result: changing a count afterwards re-pins the file and cuts its history. The registration in `brokkr.d/bench.toml` mirrors the count and its hash.
 
 ## TOOL-005 - The same pinned host_records file selects different host operations across commits
 
@@ -56,25 +43,11 @@ The harness module and phase comment call COLD the first invocation. The same St
 
 `warm_avg_cost` uses unsigned integer division, while cost_per_us uses the full total. A stateful function alternating two costs one unit apart can average 0.5 units above what is recorded. The metric test itself supplies 123 over 20 and expects 6. This is a lossy fingerprint, especially when the driver requires only that key. Label it as floor or use total and iteration count as the exact fingerprint. The total is already emitted.
 
-## TOOL-007 - The bench drivers trust malformed or mismatched records
-
-Scope: `tooling`.
-
-Both Lua readers accept any matching key, keep the last duplicate and treat failed number conversions as text. `warm_avg_cost=unknown` passes the presence check. In host.lua, `measured_us=unknown\ncount=42\n` paired with `host/compile: 42: true` returned the compile verdict normally when I supplied the state_new file. The scenario KV can be absent or disagree, and neither script checks the target against the bound file. The count comparison protects only agreement between two reported fields. This undercuts the stated protection against mismatched harnesses and incomplete reports. Require typed, unique mandatory fields and tie the verdict and reported identity to the selected registration. Spell out precisely which older schemas remain admissible. The existing exception for an unbound missing meter is intentional.
-
-The producer also writes the target path verbatim into a line protocol. A legal Unix path containing LF splits the target and can supply additional keys. A non-UTF-8 path panics earlier in `env::args()`, despite the stated usage and run failure statuses and the use of OS bytes for the chunk name. Reject unrepresentable arguments explicitly or use an escaped path representation. This is a harness issue, separate from the ordinary CLI's OS-string parsing.
-
 ## TOOL-008 - The marker FIFO writer can overwrite an ordinary file and claim success
 
 Scope: `tooling`.
 
 `write_fifo` opens any existing writable path with O_NONBLOCK and writes from offset zero. An ordinary file accidentally configured as BROKKR_MARKER_FIFO loses its prefix, may retain a stale tail, and gives a successful run with no sidecar reader. A sink that discards all bytes also succeeds. The claimed failure for an unusable configured FIFO needs a check of the opened handle's file type before the first write. For a real FIFO, timestamps are taken before writes that can wait for room. Stalls on START can appear inside a sidecar interval even though the inner timer excludes them. The clock origin is entry to Rust main, so loader and process startup time before main is absent when aligning with external process samples.
-
-## TOOL-009 - Malformed scenario declarations can disappear
-
-Scope: `tooling`.
-
-`scenario_kind` promises errors for malformed and repeated directives. It trims the end before matching a prefix ending in a space. A line containing only `-- Harness scenario:` or the same line with trailing spaces is ignored. Put it next to a valid directive and the pair is accepted. Put it in a file with a normal _bench and the workload path runs. The corpus helper `scenario_kind_of` repeats the mistake. Recognize the reserved marker first and then validate its complete payload. The scenario registration test also accepts count 100000001, which the harness refuses, and checks setup alone, so a missing step or source can pass its runnable check. Share the parser and fixture preflight with the harness.
 
 ## TOOL-010 - Snapshot bench input depends on the path of the checkout
 
@@ -242,22 +215,6 @@ Scope: `tooling`.
 Scope: `tooling`.
 
 `tests/integration/support/mod.rs::dellingr_bin` explicitly addresses another build overwriting Cargo's uplifted binary. OnceLock caches the first probe result and returns the same pathname thereafter. If the pathname is replaced after that probe, subsequent spawns run the replacement without checking it. The dev symbol test opens the path again, and the separate release symbol target never probes at all. Even an immediate separate probe leaves a gap before execution. A concurrent feature build can silently turn a lane into a mix of two CLIs. Prefer a build-specific immutable artifact supplied to the suite, or pin an opened executable identity for probing, execution and symbol reading. A matching snapshot bit by itself cannot identify a different revision or profile.
-
-## TOOL-022 - Process capture loses ownership on partial startup and can accept late exits
-
-Scope: `tooling`.
-
-`tests/integration/support/process.rs::capture` promises reaping on every path. After spawning the process it uses infallible thread::spawn twice. If thread creation fails under resource pressure, spawn panics. Dropping Child does not kill or wait, and any already started reader is detached. A free loop without output can remain alive. Separately, stop returns immediately on most kill errors without attempting a wait or checking for a raced exit. Use a child owner installed immediately after spawn, fallible reader creation and explicit cleanup on partial construction. Keep unrecoverable OS failures visible.
-
-After both readers finish, wait accepts a successful try_wait before checking the deadline. A child can close both pipes, remain live at the deadline and exit during the last one-millisecond sleep. The next poll reports Exited. Scheduler delay can widen the interval. The last reader event can also be processed after the deadline. This violates the example runner's strict deadline description. Bound sleeps by remaining time and decide whether the contract is observed completion by the deadline or a best-effort watchdog. There is no VM execution-limit implication.
-
-The ordinary CLI helpers run and run_stdin do not use capture's deadline or output cap. In the closed-pipe test the parent closes its read end only after spawning and writing. Help or the short stderr diagnostic may finish before that close, so success can be observed without any failed write. The large print case checks only status zero. A callback ignoring EPIPE and finishing normally also passes. Use a pipe without readers from launch, and put a deliberate Lua error after sufficient output so continued execution has a distinct status. The test for a one-unit summary also uses substring containment, accepting 10 or 100.
-
-## TOOL-023 - Zero parallel workers means zero checks
-
-Scope: `tooling`.
-
-`parallel_map` accepts a usize maximum. With nonempty items and maximum zero it constructs no workers and returns an empty vector. `parallel_failures` then reports no failures without calling the supplied check. Existing benchmark smoke tests use eight. Make the maximum nonzero by type or reject zero and assert result cardinality.
 
 ## TOOL-024 - CLI invocation, input-cap, console and handshake details
 

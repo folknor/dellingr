@@ -23,35 +23,6 @@ worked the numeric witnesses with integer and rational arithmetic. It has no
 example of a wrong final Lua result: the kernel entries concern intermediate
 helpers.
 
-## MATH-002 - The final pow converter does not round subnormals to nearest even
-
-Scope: `math`.
-
-**Definite helper error, no demonstrated Lua input.** `src/crmath/qint.rs` specifies nearest-even for both `subnormalize_qint` and `qint_tod`. For a shift of s bits the round bit is bit s-1 and sticky must cover the low s-1 bits and all lower limbs. The mask `!0u64 >> s` selects the low 64-s bits. It can count the round bit itself or miss real sticky bits.
-
-Two positive normalized Qint inputs with hl, lh and ll all zero suffice. Results are raw binary64 bits.
-
-| ex | hh | s | Expected | Actual |
-| --- | --- | --- | --- | --- |
-| -1023 | 8000000000000800 | 12 | 0008000000000000 | 0008000000000001 |
-| -1073 | b000000000000000 | 62 | 0000000000000003 | 0000000000000002 |
-
-The first has an even retained integer and an exact half. The mask includes bit 11 and forces an increment. The second is 2.75 smallest-subnormal units. Bit 60 is sticky but the mask keeps only bits 0 and 1, so it treats 2.75 as a tie at 2.5. The sign mirrors both failures.
-
-This converter is used in phase 3 of `src/crmath/pow.rs`, including the fallback described as rounding the high-precision approximation. Phase 2, exact-power detection and the distribution of phase-3 tails restrict what actually reaches it. The examples establish the conversion error without establishing that any binary64 base and exponent produce these limbs. Do not infer a changed replay from them.
-
-Use the low s-1 bits of hh plus the lower limbs. Prefer a single final conversion to the target grid with explicit guard, sticky and parity, as the phase-2 subnormal converter already does. Test all shifts, both signs, exact ties, just above and below ties, carry into the smallest normal and the half-minimum case. The branches for ex below -1074 late in `qint_tod` are dead after the early return. The analogous branches late in pow's `dint_tod` are dead after its subnormal return.
-
-## MATH-004 - Logarithm limb alignment can drop an entire nonzero operand
-
-Scope: `math`.
-
-**Internal defect.** In `src/crmath/dint.rs`, v1 `add_dint` labels its alignment step "Round to nearest". For shift s it adds the single bit at s-1 to the unshifted significand and then shifts. A one at unit position is not the rounding increment at position s. For example, with s = 3 and discarded bits 101, adding one changes them to 110 and truncation still rounds down. At s = 128 the aligned operand becomes zero unconditionally.
-
-More seriously, let the first operand be positive 1 (ex 0, significand `1 << 127`) and the second negative with ex -1 and both limbs all ones. The exact sum is `2^-128`. At shift one the rounding addition wraps the entire second significand to zero, and the routine returns 1. The first case shows incorrect rounding even without overflow. The second shows why just adding a different constant before the shift is insufficient. Preserve the carry and cancellation information, or implement alignment and renormalization in a wider exact intermediate before rounding.
-
-This is the v1 arithmetic used by the accurate ln and log10 paths. I have no input showing those polynomials generate the all-ones operand. The public rounding claim needs the relevant error bound on the actual intermediate domain. Test that bound against exact integer arithmetic independently of the final log goldens.
-
 ## MATH-006 - crmath_tables.py mishandles some initializers, missing outputs and interrupted writes
 
 Scope: `math`.
@@ -81,12 +52,6 @@ Scope: `math`.
 Scope: `math`.
 
 **Coverage wording.** The broad statement in `docs/determinism.md` about every sweep and golden running optimized and unoptimized overstates the configured gate. `brokkr.toml` enables the long math sweeps for linting and selects only `golden_matches_oracle` in the release oracle test shape. The forced and production golden tests do have dev and release coverage. The detailed distinction in `reference/deterministic-math.md` is useful. The symbol check also only sees names retained in the CLI, as that reference already explains.
-
-## MATH-010 - The math test input generators are described inaccurately
-
-Scope: `math`.
-
-**Test input descriptions.** `src/crmath/tests/rng.rs::in_range` maps a 53-bit uniform fraction affinely. It cannot sample uniformly among binary64 bit patterns in the interval. On [-1,1) its nonzero magnitudes are at least 2^-52. Even the half-open bound is not general. For lo = 1 and hi = the next double, u greater than 1/2 rounds the output to hi. The separate finite-bit sampler helps coverage. Describe the two distributions accurately.
 
 ## MATH-011 - No direct exact-arithmetic tests cover the limb operations that decide rounding
 

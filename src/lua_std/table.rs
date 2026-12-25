@@ -302,30 +302,25 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             // A raw hit, or a miss with no `__index`, appends straight from
             // the table; only a miss that needs the handler goes through the
             // stack, its result rooted there while its bytes are appended.
-            let mut read = state.concat_append_raw(1, idx, &mut result)?;
-            if matches!(read, ConcatRead::NeedsIndex) {
-                state.push_number(idx as f64)?;
-                crate::native_call!(
-                    "lib:table.concat->get_table_unguarded",
-                    state.get_table_unguarded(1)
-                )?;
-                read = state.concat_append_top(&mut result)?;
-                state.pop(1)?;
-            }
-            // Reference wording (5.4.7, and the installed 5.2 agrees): the
-            // element's type and its index, not the generic concatenation
-            // TypeError, which loses the index.
-            match read {
-                ConcatRead::Invalid(value_type) => {
-                    return Err(state.library_error(LibraryError::InvalidConcatValue {
-                        value_type,
-                        index: idx,
-                    }));
+            let appended = match state.concat_append_raw(1, idx, &mut result)? {
+                ConcatRead::Appended => Ok(()),
+                ConcatRead::Invalid(typ) => Err(typ),
+                ConcatRead::NeedsIndex => {
+                    state.push_number(idx as f64)?;
+                    crate::native_call!(
+                        "lib:table.concat->get_table_unguarded",
+                        state.get_table_unguarded(1)
+                    )?;
+                    let appended = state.concat_append_top(&mut result)?;
+                    state.pop(1)?;
+                    appended
                 }
-                ConcatRead::Appended { number: true } => {
-                    state.charge(Charge::NumberToText, 1)?;
-                }
-                ConcatRead::Appended { number: false } | ConcatRead::NeedsIndex => {}
+            };
+            if let Err(value_type) = appended {
+                return Err(state.library_error(LibraryError::InvalidConcatValue {
+                    value_type,
+                    index: idx,
+                }));
             }
         }
 

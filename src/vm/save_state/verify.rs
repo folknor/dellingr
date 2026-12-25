@@ -5,8 +5,8 @@ use crate::compiler::verify::{self, BytecodeView};
 use super::super::table::{MAX_ARRAY_LEN, array_index, is_append_key};
 use super::{
     CorruptionReason, DuplicateEntry, InvalidBytecodeReason, KeyForm, SaveLocation, SavePayload,
-    SavedBytecode, SavedObject, SavedReference, SnapshotError, TableCorruption, UniqueKeys,
-    corrupt_arena as corrupt,
+    SavedBytecode, SavedObject, SavedReference, SnapshotError, TableCorruption, TableOwner,
+    UniqueKeys, corrupt_arena as corrupt,
 };
 
 /// A payload whose bytecode and closure references have been structurally checked.
@@ -158,7 +158,30 @@ fn validate_nested_graph(bytecode: &[SavedBytecode]) -> Result<(), SnapshotError
         }
     }
     if visited != bytecode.len() {
-        return Err(invalid(0, None, InvalidBytecodeReason::NestedGraphCycle));
+        // The remainder includes descendants of cycles. Every remaining
+        // node has a remaining parent. Reuse the depth buffer to remember
+        // one such parent per node, then walk back far enough to be on a
+        // cycle even if we started at the end of a long tail.
+        let mut predecessor = depths;
+        let mut member = indegree
+            .iter()
+            .position(|&degree| degree != 0)
+            .expect("each unvisited chunk still has an incoming edge");
+        for (parent, chunk) in bytecode.iter().enumerate() {
+            if indegree[parent] != 0 {
+                for &child in &chunk.nested {
+                    predecessor[child as usize] = parent;
+                }
+            }
+        }
+        for _ in visited..bytecode.len() {
+            member = predecessor[member];
+        }
+        return Err(invalid(
+            member,
+            None,
+            InvalidBytecodeReason::NestedGraphCycle,
+        ));
     }
     Ok(())
 }
@@ -215,7 +238,7 @@ fn validate_chunk_runtimes(payload: &SavePayload) -> Result<(), SnapshotError> {
             return Err(corrupt(
                 CorruptionReason::ChunkRuntimesNotAscending,
                 index,
-                SaveLocation::Bytecode,
+                SaveLocation::ChunkRuntimes,
             ));
         }
         previous = Some(*id);
@@ -281,25 +304,27 @@ fn validate_value(value: &super::SavedVal, payload: &SavePayload) -> Result<(), 
 fn validate_metatable(
     value: &super::SavedVal,
     payload: &SavePayload,
-    reason: CorruptionReason,
-    owner_index: usize,
-    location: SaveLocation,
+    owner: TableOwner,
 ) -> Result<(), SnapshotError> {
+    validate_value(value, payload)?;
     match value {
         super::SavedVal::Obj(id) => match payload.objects.get(*id as usize) {
             Some(SavedObject::Table { .. }) => Ok(()),
-            _ => Err(corrupt(reason, *id as usize, SaveLocation::Objects)),
+            _ => Err(corrupt(
+                CorruptionReason::Table(TableCorruption::MetatableNotTable),
+                *id as usize,
+                SaveLocation::Objects,
+            )),
         },
         super::SavedVal::EnvObj(_) => Ok(()),
-        _ => Err(corrupt(reason, owner_index, location)),
+        _ => Err(owner.field_error(TableCorruption::MetatableNotTable)),
     }
 }
 
 fn validate_table_shape(
     payload: &SavePayload,
     object: &SavedObject,
-    object_index: usize,
-    location: &SaveLocation,
+    owner: TableOwner,
 ) -> Result<(), SnapshotError> {
     if let SavedObject::Table {
         array_len,
@@ -310,11 +335,7 @@ fn validate_table_shape(
     {
         let array_slots = *array_slots as usize;
         if array_slots > entries.len() {
-            return Err(corrupt(
-                CorruptionReason::Table(TableCorruption::ArraySlotsExceedEntries),
-                array_slots,
-                location.clone(),
-            ));
+            return Err(owner.field_error(TableCorruption::ArraySlotsExceedEntries));
         }
         // The logical length is not backed by stored slots, so bound it
         // explicitly: past MAX_ARRAY_LEN array keys stop being exact,
@@ -324,11 +345,7 @@ fn validate_table_shape(
             _ => None,
         };
         let Some(array_len) = array_len else {
-            return Err(corrupt(
-                CorruptionReason::Table(TableCorruption::ArrayLengthExceedsLimit),
-                object_index,
-                location.clone(),
-            ));
+            return Err(owner.field_error(TableCorruption::ArrayLengthExceedsLimit));
         };
         // Do not bound logical length by the live span plus fixed slack:
         // constructors append nil structurally, so valid live tables can
@@ -349,18 +366,19 @@ fn validate_table_shape(
             return Err(corrupt(
                 CorruptionReason::Table(TableCorruption::ArraySlotWrongKey),
                 0,
-                location.clone(),
+                owner.elements(),
             ));
         };
-        if array_slots > 0
-            && (matches!(entries[0].1, super::SavedVal::Nil)
-                || matches!(entries[array_slots - 1].1, super::SavedVal::Nil))
-        {
-            return Err(corrupt(
-                CorruptionReason::Table(TableCorruption::ArraySpanEndpointsNotLive),
-                0,
-                location.clone(),
-            ));
+        if array_slots > 0 {
+            for endpoint in [0, array_slots - 1] {
+                if matches!(entries[endpoint].1, super::SavedVal::Nil) {
+                    return Err(corrupt(
+                        CorruptionReason::Table(TableCorruption::ArraySpanEndpointsNotLive),
+                        endpoint,
+                        owner.elements(),
+                    ));
+                }
+            }
         }
         let mut keys = UniqueKeys::new();
         for (entry_index, (key, value)) in entries.iter().enumerate() {
@@ -373,7 +391,7 @@ fn validate_table_shape(
                     return Err(corrupt(
                         CorruptionReason::Table(TableCorruption::ArraySlotWrongKey),
                         entry_index,
-                        location.clone(),
+                        owner.elements(),
                     ));
                 }
             } else {
@@ -385,7 +403,7 @@ fn validate_table_shape(
                     return Err(corrupt(
                         CorruptionReason::Table(TableCorruption::HashEntryBelongsInArray),
                         entry_index,
-                        location.clone(),
+                        owner.elements(),
                     ));
                 }
                 // A live hash entry at the array's append key would have
@@ -396,7 +414,7 @@ fn validate_table_shape(
                     return Err(corrupt(
                         CorruptionReason::Table(TableCorruption::HashEntryBelongsInArray),
                         entry_index,
-                        location.clone(),
+                        owner.elements(),
                     ));
                 }
             }
@@ -418,7 +436,7 @@ fn validate_table_shape(
                     return Err(corrupt(
                         CorruptionReason::Table(TableCorruption::EntryStoresNil),
                         entry_index,
-                        location.clone(),
+                        owner.elements(),
                     ));
                 }
                 continue;
@@ -428,7 +446,7 @@ fn validate_table_shape(
             if entry_index < array_slots {
                 continue;
             }
-            let key = key.table_key(&payload.strings, entry_index, location.clone())?;
+            let key = key.table_key(&payload.strings, entry_index, owner.elements())?;
             if !keys.insert(key) {
                 return Err(corrupt(
                     CorruptionReason::Duplicate {
@@ -436,21 +454,12 @@ fn validate_table_shape(
                         form: KeyForm::Saved,
                     },
                     entry_index,
-                    location.clone(),
+                    owner.elements(),
                 ));
             }
         }
         if let Some(value) = metatable {
-            validate_value(value, payload)?;
-            validate_metatable(
-                value,
-                payload,
-                CorruptionReason::Table(TableCorruption::MetatableNotTable),
-                object_index,
-                // The metatable belongs to the arena object, not its entries;
-                // environment hash slots never carry one.
-                SaveLocation::Objects,
-            )?;
+            validate_metatable(value, payload, owner)?;
         }
     }
     Ok(())
@@ -517,21 +526,13 @@ fn validate_references(payload: &SavePayload) -> Result<(), SnapshotError> {
     }
     for (object_index, object) in payload.objects.iter().enumerate() {
         validate_gmatch(payload, object, object_index)?;
-        validate_table_shape(
-            payload,
-            object,
-            object_index,
-            &SaveLocation::TableEntries {
-                object: object_index,
-            },
-        )?;
+        validate_table_shape(payload, object, TableOwner::Object(object_index))?;
     }
     validate_env_table(
         payload,
         &payload.globals,
         &payload.global_pins,
-        0,
-        &SaveLocation::Globals,
+        TableOwner::Globals,
     )?;
     let mut tokens = BTreeSet::new();
     for (index, record) in payload.env_tables.iter().enumerate() {
@@ -549,8 +550,7 @@ fn validate_references(payload: &SavePayload) -> Result<(), SnapshotError> {
             payload,
             &record.table,
             &record.pins,
-            index,
-            &SaveLocation::EnvironmentTable(index),
+            TableOwner::Environment(index),
         )?;
     }
     Ok(())
@@ -562,17 +562,12 @@ fn validate_env_table(
     payload: &SavePayload,
     table: &SavedObject,
     pins: &[super::SavedVal],
-    index: usize,
-    location: &SaveLocation,
+    owner: TableOwner,
 ) -> Result<(), SnapshotError> {
     if !matches!(table, SavedObject::Table { .. }) {
-        return Err(corrupt(
-            CorruptionReason::Table(TableCorruption::MaterializedWrongType),
-            index,
-            location.clone(),
-        ));
+        return Err(owner.field_error(TableCorruption::MaterializedWrongType));
     }
-    validate_table_shape(payload, table, index, location)?;
+    validate_table_shape(payload, table, owner)?;
     // The global table never changes objects, so before sealing its slots
     // suffice. Library roles can already have pins from retired tables.
     // Distinct string ids imply distinct contents after arena validation.
@@ -582,14 +577,14 @@ fn validate_env_table(
             return Err(corrupt(
                 CorruptionReason::InvalidPin,
                 pin_index,
-                location.clone(),
+                owner.elements(),
             ));
         };
-        if !payload.globals_sealed && matches!(location, SaveLocation::Globals) {
+        if !payload.globals_sealed && matches!(owner, TableOwner::Globals) {
             return Err(corrupt(
                 CorruptionReason::InvalidPin,
                 pin_index,
-                location.clone(),
+                owner.elements(),
             ));
         }
         validate_value(pin, payload)?;
@@ -601,7 +596,7 @@ fn validate_env_table(
                 form: KeyForm::Saved,
             },
             pin_index,
-            location.clone(),
+            owner.elements(),
         )?;
     }
     Ok(())
@@ -929,6 +924,95 @@ mod tests {
     }
 
     #[test]
+    fn table_fields_and_entries_name_their_own_collection() {
+        use super::super::SavedVal;
+        let mut save = string_payload();
+        save.objects = vec![SavedObject::empty_table(); 8];
+        for (array_len, array_slots, reason) in [
+            (u64::MAX, 0, TableCorruption::ArrayLengthExceedsLimit),
+            (2, 2, TableCorruption::ArraySlotsExceedEntries),
+        ] {
+            save.objects[7] = SavedObject::Table {
+                array_len,
+                array_slots,
+                entries: Vec::new(),
+                metatable: None,
+            };
+            assert_eq!(
+                validate_references(&save),
+                Err(SnapshotError::CorruptArena {
+                    reason: CorruptionReason::Table(reason),
+                    location: SaveLocation::Objects,
+                    index: 7,
+                })
+            );
+        }
+        save.objects[7] = SavedObject::Table {
+            array_len: 2,
+            array_slots: 2,
+            entries: vec![
+                (SavedVal::Num(1.0f64.to_bits()), SavedVal::Bool(true)),
+                (SavedVal::Num(2.0f64.to_bits()), SavedVal::Nil),
+            ],
+            metatable: None,
+        };
+        assert_eq!(
+            validate_references(&save),
+            Err(SnapshotError::CorruptArena {
+                reason: CorruptionReason::Table(TableCorruption::ArraySpanEndpointsNotLive),
+                location: SaveLocation::TableEntries { object: 7 },
+                index: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn environment_metatable_errors_distinguish_owner_from_reference() {
+        use super::super::SavedVal;
+        let table = |value| SavedObject::Table {
+            array_len: 0,
+            array_slots: 0,
+            entries: Vec::new(),
+            metatable: Some(value),
+        };
+        let mut save = payload(
+            vec![
+                env_record("math", Vec::new(), Vec::new()),
+                env_record("string", Vec::new(), Vec::new()),
+            ],
+            false,
+        );
+        save.globals = table(SavedVal::Bool(false));
+        assert_eq!(
+            validate_references(&save),
+            Err(SnapshotError::CorruptArena {
+                reason: CorruptionReason::Table(TableCorruption::MetatableNotTable),
+                location: SaveLocation::Globals,
+                index: 0,
+            })
+        );
+        save.globals = SavedObject::empty_table();
+        save.env_tables[1].table = table(SavedVal::Bool(false));
+        assert_eq!(
+            validate_references(&save),
+            Err(SnapshotError::CorruptArena {
+                reason: CorruptionReason::Table(TableCorruption::MetatableNotTable),
+                location: SaveLocation::EnvironmentTable(1),
+                index: 0,
+            })
+        );
+        save.env_tables[1].table = table(SavedVal::Obj(9));
+        assert_eq!(
+            validate_references(&save),
+            Err(SnapshotError::CorruptArena {
+                reason: CorruptionReason::IdOutOfRange(SavedReference::Object),
+                location: SaveLocation::Objects,
+                index: 9,
+            })
+        );
+    }
+
+    #[test]
     fn saved_metatables_must_be_tables() {
         // Object 0 is a table whose metatable is object `mt`; object 1 is a
         // table, object 2 a closure.
@@ -961,15 +1045,19 @@ mod tests {
             )))
             .is_ok()
         );
-        for bad in [
-            super::super::SavedVal::Obj(2),
-            super::super::SavedVal::Bool(true),
-            super::super::SavedVal::Str(0),
+        for (bad, index) in [
+            (super::super::SavedVal::Obj(2), 2),
+            (super::super::SavedVal::Bool(true), 0),
+            (super::super::SavedVal::Str(0), 0),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 validate_references(&with_metatable(bad)),
-                Err(SnapshotError::CorruptArena { .. })
-            ));
+                Err(SnapshotError::CorruptArena {
+                    reason: CorruptionReason::Table(TableCorruption::MetatableNotTable),
+                    location: SaveLocation::Objects,
+                    index,
+                })
+            );
         }
 
         let mut record = env_record("math", Vec::new(), Vec::new());

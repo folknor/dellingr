@@ -46,6 +46,14 @@ error|length_handler_error|5|local t = setmetatable({}, { __len = function(t) lo
 # Math argument errors precede admission. Only the argument's add costs a unit.
 failure|math_invalid_interval|0|return math.random(0)
 failure|math_invalid_base|1|return math.log(1 + 1, false)
+# Argument validation precedes writes, numeric renderings and search units.
+# A supplied nil key reaches the write itself.
+failure|rawset_missing_value|0|return rawset(_G, nil)
+failure|rawset_nil_key|1|return rawset(_G, nil, 1)
+failure|find_invalid_start|0|return string.find('a', 'a', 1.5)
+failure|match_invalid_start|0|return string.match(1, 2, 1.5)
+failure|gmatch_invalid_start|0|return string.gmatch('a', 'a', 1.5)
+failure|gsub_invalid_limit|0|return string.gsub(1, 2, 3, 1.5)
 
 # Table library sources: an append is an add and a write, a remove its final
 # clear, a pack its table, its n write and one element per value; unpack is

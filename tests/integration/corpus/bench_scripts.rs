@@ -472,6 +472,7 @@ fn registered_workload_file_digests_match_brokkr_pins() {
                 )
             });
             let actual = format!("{:032x}", xxh3_128(&bytes));
+            assert_eq!(scenario_kind(&bytes), Ok(None), "{file} must be a workload");
             if actual != expected {
                 drifted.push(format!(
                     "[data.workloads.{scale}.{workload_name}] {file}: expected {expected}, actual {actual}"
@@ -764,14 +765,17 @@ fn registered_workload_pairs_keep_kernel_cost_fingerprints_aligned() {
     }
 }
 
-const SCENARIO_DIRECTIVE: &str = "-- Harness scenario: ";
+#[path = "../../../bench/scenario.rs"]
+mod scenario;
+
+use scenario::{Prepared, ScenarioKind, preflight, scenario_kind};
 
 /// One Rust-driven scenario registration at both scales.
 #[derive(Debug)]
 struct ScenarioPair {
     family: &'static str,
     name: String,
-    files: [(String, String); 2],
+    files: [(String, String, i64); 2],
 }
 
 /// Every scenario registered in brokkr.d/bench.toml: `data.scenarios` (built
@@ -804,6 +808,9 @@ fn scenario_pairs() -> Vec<ScenarioPair> {
                     (
                         workload_string(registration, "file", scale, name),
                         workload_string(registration, "xxhash", scale, name),
+                        registration["count"]
+                            .as_integer()
+                            .expect("each registration mirrors its fixture count"),
                     )
                 },
             );
@@ -817,20 +824,75 @@ fn scenario_pairs() -> Vec<ScenarioPair> {
     pairs
 }
 
-fn scenario_kind_of(source: &str) -> Option<&str> {
-    let mut kinds = source
-        .lines()
-        .filter_map(|line| line.trim_end().strip_prefix(SCENARIO_DIRECTIVE));
-    let kind = kinds.next();
-    assert!(kinds.next().is_none(), "a scenario file declares one kind");
-    kind
+#[test]
+fn scenario_preflight_rejects_invalid_driver_inputs() {
+    for (kind, source) in [
+        (ScenarioKind::StateNew, "count = 100000001"),
+        (ScenarioKind::StateNew, "count = 1 verify = false"),
+        (ScenarioKind::Compile, "count = 1"),
+        (ScenarioKind::InvokeStack, "count = 1 step = 42"),
+        (ScenarioKind::InvokeTyped, "count = 1"),
+        (ScenarioKind::ManyChunks, "count = 1 chunks = 1"),
+        (
+            ScenarioKind::ManyChunks,
+            "count = 1 chunks = 100000001 chunk_source = ''",
+        ),
+        (ScenarioKind::Records, "count = 1 function step() end"),
+    ] {
+        assert!(
+            preflight(
+                kind,
+                &mut State::new(),
+                source.as_bytes(),
+                Path::new("fixture.lua"),
+            )
+            .is_err(),
+            "{kind:?} accepted {source}"
+        );
+    }
+}
+
+fn check_prepared(kind: ScenarioKind, state: &mut State, fixture: &Prepared) {
+    match fixture {
+        Prepared::StateNew => assert_eq!(kind, ScenarioKind::StateNew),
+        Prepared::Compile(source) => {
+            Program::compile(source, Some(b"scenario source"))
+                .expect("the generated source compiles");
+        }
+        Prepared::ManyChunks(chunks) => assert!(*chunks > 0),
+        Prepared::Invoke {
+            step,
+            height,
+            kind: actual,
+        } => {
+            assert_eq!(*actual, kind);
+            let (value,): (f64,) = state.invoke(step, (0.0, 0.5)).expect("first step succeeds");
+            assert!(value.is_finite());
+            assert_eq!(state.get_top(), *height);
+        }
+        #[cfg(not(feature = "snapshot"))]
+        Prepared::SnapshotFixture => assert!(kind.needs_snapshot()),
+        #[cfg(feature = "snapshot")]
+        Prepared::Snapshot {
+            bytes,
+            verify,
+            save,
+        } => {
+            assert!(!bytes.is_empty());
+            assert!(
+                *verify,
+                "registered snapshot fixtures check their round trip"
+            );
+            assert_eq!(*save, kind == ScenarioKind::SnapshotSave);
+        }
+    }
 }
 
 /// The scenario contract the harness and brokkr.d/host.lua rely on: pins
 /// match, each file sits where its scale puts it and is named for its key
 /// (the success line names the file stem), each declares one kind the
 /// harness knows, matching its key and its feature family, and the setup
-/// runs and sets a positive integer `count`. The two invoke forms run the
+/// passes driver preparation. The two invoke forms run the
 /// same Lua apart from their header, so their cells do the same work.
 #[test]
 fn registered_scenarios_are_pinned_named_and_runnable() {
@@ -844,7 +906,9 @@ fn registered_scenarios_are_pinned_named_and_runnable() {
     let mut bodies = std::collections::BTreeMap::new();
     let mut drifted = Vec::new();
     for pair in &pairs {
-        for ((file, expected), dir) in pair.files.iter().zip(["bench/host/", "bench/host/small/"]) {
+        for ((file, expected, scale), dir) in
+            pair.files.iter().zip(["bench/host/", "bench/host/small/"])
+        {
             assert_eq!(
                 file,
                 &format!("{dir}{}.lua", pair.name),
@@ -862,37 +926,21 @@ fn registered_scenarios_are_pinned_named_and_runnable() {
                 ));
             }
             let source = String::from_utf8(bytes).expect("scenario files are UTF-8");
-            let kind = scenario_kind_of(&source)
-                .unwrap_or_else(|| panic!("{file} declares no `{SCENARIO_DIRECTIVE}` kind"));
+            let kind = scenario_kind(source.as_bytes())
+                .unwrap_or_else(|error| panic!("{file}: {error}"))
+                .unwrap_or_else(|| panic!("{file} declares no scenario"));
+            assert_eq!(kind.name(), pair.name, "{file}: name the file for its kind");
             assert_eq!(
-                kind, pair.name,
-                "{file}: one scenario per kind, named for it"
-            );
-            assert!(
-                HOTPATH_SOURCE.contains(&format!("(\"{kind}\", ScenarioKind::")),
-                "{file}: the harness has no scenario kind {kind}"
-            );
-            assert_eq!(
-                kind.starts_with("snapshot_"),
+                kind.needs_snapshot(),
                 pair.family == "snapshot_scenarios",
                 "{file}: snapshot kinds and only they register under data.snapshot_scenarios"
             );
 
-            let program = Program::compile(&source, Some(file.as_bytes()))
-                .unwrap_or_else(|error| panic!("{file} does not parse: {error}"));
             let mut state = State::new();
-            state.load(&program).expect("scenario loads");
-            state
-                .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-                .unwrap_or_else(|error| panic!("{file} setup failed: {error}"));
-            state.get_global("count").expect("reads count");
-            let count = state
-                .to_number(-1)
-                .unwrap_or_else(|_| panic!("{file} sets no numeric count"));
-            assert!(
-                count >= 1.0 && count.fract() == 0.0,
-                "{file}: count must be a positive integer"
-            );
+            let (count, fixture) = preflight(kind, &mut state, source.as_bytes(), Path::new(file))
+                .unwrap_or_else(|error| panic!("{file} preparation failed: {error}"));
+            assert_eq!(i64::from(count), *scale, "{file}: registered count differs");
+            check_prepared(kind, &mut state, &fixture);
 
             let body = source
                 .lines()

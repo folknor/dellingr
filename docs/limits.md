@@ -237,17 +237,24 @@ capacity.
 - Reclaimed only by writes to the table, never by a collection: a live
   table's storage. The array part stores a window from its first live key
   to its last. An append drops a dead prefix once it makes up half the
-  window, so a FIFO (`q[tail] = v; q[head] = nil`) keeps storage
-  proportional to its backlog, after catching up within a bounded number of
+  window. This includes a positional `table.insert` that shifts the last
+  live key past the logical end of the array. A FIFO
+  (`q[tail] = v; q[head] = nil`) keeps storage proportional to its
+  backlog, after catching up within a bounded number of
   pushes when it starts from a large dead prefix. A window whose live slots
   have all been cleared, in any order, is released at the next append or
   array write outside it. The window cannot skip
   holes: one old key that stays alive keeps every slot from it to the
   newest key stored, and nil writes alone never release anything. The hash
-  part compacts its tombstones once they reach its live count. Until then a
-  tombstone keeps its key alive, so a cleared key's string or object
-  survives collections. A collection does not compact a live table, so one
-  rooted table can retain large storage while counting as one heap object.
+  part of an ordinary map compacts its tombstones on insertion once they
+  reach its live count. A tombstone keeps its key alive, so a cleared key's
+  string or object survives collections. A collection does not compact a live
+  table, so one rooted table can retain large storage while counting as one
+  heap object.
+
+  Re-adding a deleted key at the back of `pairs` order uses the new key's
+  sign for zero, even if the tombstone survives until that write. A live
+  overwrite or a revival in the same slot keeps the original sign.
 - A table's logical array length (the keys `#` and placement treat as array
   keys) never shrinks. It is capped at `min(2^53, 2^(pointer bits - 1)) - 2`
   keys; growing past it returns `table growth failed`, and a save beyond it

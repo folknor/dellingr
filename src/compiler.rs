@@ -194,26 +194,17 @@ fn internal_error(fault: error::CompilerFault) -> error::Error {
 /// want bytecode alone.
 #[cfg(test)]
 pub(crate) fn compile(source: impl AsRef<[u8]>, name: Option<&[u8]>) -> Result<Bytecode> {
-    compile_with_globals(source, name).map(|(bc, _)| bc)
+    compile_with_globals(source.as_ref(), name).map(|(bc, _)| bc)
 }
 
 /// The one compile path: Lua source bytes plus an optional, byte-exact chunk
 /// name, to finalized bytecode and the source's global occurrences in
 /// lexical order (`crate::Program::globals`). The name is bounded before
 /// anything else is examined, so an oversized name wins over a malformed or
-/// oversized source.
+/// oversized source. `Program::compile`, the caller, seals the location of
+/// every error against the VM filling it from a Lua caller.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn compile_with_globals(
-    source: impl AsRef<[u8]>,
-    name: Option<&[u8]>,
-) -> Result<(Bytecode, Vec<crate::globals::GlobalAccess>)> {
-    // Every compile error's location belongs to the rejected source, so it is
-    // sealed against the VM filling it from a Lua caller when a callback
-    // returns it.
-    compile_unsealed(source.as_ref(), name).map_err(error::Error::seal_location)
-}
-
-fn compile_unsealed(
     source: &[u8],
     name: Option<&[u8]>,
 ) -> Result<(Bytecode, Vec<crate::globals::GlobalAccess>)> {

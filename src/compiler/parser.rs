@@ -28,6 +28,33 @@ mod stmt;
 mod table;
 mod upvalue;
 
+/// Keep parsing through the original diagnostic point, but retain only the
+/// prefix that could fit. Assignment tail widths still need the full count.
+/// Even a method's implicit self requires a colon in the source, so
+/// MAX_SOURCE_BYTES bounds the count.
+struct ParsedList<T, const LIMIT: usize> {
+    items: Vec<T>,
+    count: usize,
+}
+
+impl<T, const LIMIT: usize> ParsedList<T, LIMIT> {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        if self.count < LIMIT {
+            self.items.push(item);
+        }
+        self.count += 1;
+    }
+}
+
+type Names<'a> = ParsedList<&'a str, MAX_LOCALS>;
+
 /// Tracks the current state, to make parsing easier.
 #[derive(Debug)]
 struct Parser<'a> {
@@ -444,11 +471,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a nested function body and generates its code.
-    fn parse_chunk(&mut self, params: &[&'a str], is_vararg: bool) -> Result<Bytecode> {
-        let num_params = self.bounded_u8(params.len(), MAX_LOCALS, SyntaxError::TooManyLocals)?;
+    fn parse_chunk(&mut self, params: &Names<'a>, is_vararg: bool) -> Result<Bytecode> {
+        let num_params = self.bounded_u8(params.count, MAX_LOCALS, SyntaxError::TooManyLocals)?;
         self.enter_function(num_params, is_vararg);
 
-        for &param in params {
+        for &param in &params.items {
             self.declare(param)?;
         }
 

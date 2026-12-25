@@ -271,17 +271,28 @@ fn map_ascii_case(
     Ok(1)
 }
 
-/// A pattern function's subject or pattern: type-gated by
-/// `check_string_or_number` (strings and numbers only, narrower than
-/// `bytes_with_default_string_coercion` on purpose), then a string read in place in its slot and a
-/// number rendered once. Reading in place needs no shared ownership of heap
-/// string bytes: each read borrows the State only for its own span (the slot
-/// roots the string for the whole call, `gsub` replacement calls included),
-/// and the matcher and plain search charge the live balance split off the
-/// State while the bytes are borrowed.
-fn string_or_number_arg(state: &mut State, idx: isize, function_name: &str) -> Result<StringArg> {
-    check_string_or_number(state, idx, function_name)?;
-    rendered_string_arg(state, idx)
+/// Check arguments in order before rendering either number. Otherwise
+/// an earlier conversion could mask a later argument error at a spent budget.
+fn check_pattern_args(state: &mut State, name: &str) -> Result<()> {
+    check_string_or_number(state, 1, name)?;
+    check_string_or_number(state, 2, name)
+}
+
+/// The three searches share the same optional start. Keep the subject
+/// rooted in its slot for a string and render a number only once.
+fn search_args(
+    state: &mut State,
+    name: &str,
+    charge: Charge,
+) -> Result<(StringArg, StringArg, usize, usize)> {
+    check_pattern_args(state, name)?;
+    let start = opt_integer(state, 3, name)?;
+    let subject = rendered_string_arg(state, 1)?;
+    let pattern = rendered_string_arg(state, 2)?;
+    let len = string_arg_len(state, &subject)?;
+    let init = start.map_or(0, |init| lua_start_index(len, init));
+    charge_call(state, charge)?;
+    Ok((subject, pattern, len, init))
 }
 
 /// `State::string_arg` for an argument already type-gated, charging the
@@ -478,15 +489,12 @@ fn gsub_stop_error(state: &State, stop: GsubStop) -> Error {
 /// `%%`; an unfinished capture is still found per application, when a `%N`
 /// reads it.
 ///
-/// The application's own events are admitted on the scan's balance as they
-/// happen: a position capture's `NumberToText` once its digits are written
-/// (as a replacement function returning it pays after its result is
-/// appended), then one `Join` per boundary between the template's pieces
-/// (each maximal literal run, `%%` inside it, and each `%N`), once the
-/// application is built, as `string.format` counts its template, followed
-/// directly by the replacement's own join as an output piece. Nothing runs
-/// between those joins, so they are one `Fuel::charge_run`, which admits
-/// exactly what the joins one by one would.
+/// A position capture pays `NumberToText` before checking whether its
+/// digits fit, just like a numeric replacement result. Once the application
+/// is built it pays one `Join` per boundary between its pieces (each maximal
+/// literal run, `%%` inside it, and each `%N`), followed by the replacement's
+/// own join as an output piece. Nothing runs between those joins, so one
+/// `Fuel::charge_run` admits exactly what the joins one by one would.
 struct Template<'r> {
     repl: &'r [u8],
     /// Captures a match reports, the whole match included.
@@ -675,9 +683,25 @@ fn append_template_capture(
     fuel: &mut Fuel,
     weights: GsubWeights,
 ) -> std::result::Result<(), GsubStop> {
-    append_replacement_capture(out, subject, selected)?;
-    if matches!(selected, LuaCapture::Position(_)) {
-        admit(fuel, weights.render)?;
+    match selected {
+        LuaCapture::Bytes { start, end } => append_bytes(out, &subject[start..end])?,
+        LuaCapture::Position(offset) => {
+            admit(fuel, weights.render)?;
+            let mut digits = [0u8; 20];
+            let mut at = digits.len();
+            let mut value = offset + 1;
+            // bounded: one step per decimal digit of a usize, at most 20.
+            loop {
+                at -= 1;
+                digits[at] = b'0' + saturating_cast::<u8, usize>(value % 10);
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            append_bytes(out, &digits[at..])?;
+        }
+        LuaCapture::Unfinished => return Err(GsubStop::Unfinished),
     }
     Ok(())
 }
@@ -765,35 +789,6 @@ fn append_literal_run(
         i = stop + 2;
     }
     Ok(end)
-}
-
-/// Append one capture a string replacement names: a subject range, or a
-/// position as its decimal integer.
-fn append_replacement_capture(
-    out: &mut Vec<u8>,
-    subject: &[u8],
-    capture: LuaCapture,
-) -> std::result::Result<(), GsubStop> {
-    match capture {
-        LuaCapture::Bytes { start, end } => append_bytes(out, &subject[start..end])?,
-        LuaCapture::Position(offset) => {
-            let mut digits = [0u8; 20];
-            let mut at = digits.len();
-            let mut value = offset + 1;
-            // bounded: one step per decimal digit of a usize, at most 20.
-            loop {
-                at -= 1;
-                digits[at] = b'0' + saturating_cast::<u8, usize>(value % 10);
-                value /= 10;
-                if value == 0 {
-                    break;
-                }
-            }
-            append_bytes(out, &digits[at..])?;
-        }
-        LuaCapture::Unfinished => return Err(GsubStop::Unfinished),
-    }
-    Ok(())
 }
 
 /// What a string-replacement scan built: the output up to `copied` (the
@@ -1126,14 +1121,8 @@ fn append_function_replacement(
 /// is still rooted there, then pop `pop` slots. A value that is neither a
 /// string nor a number raises before the size cap is checked.
 fn append_gsub_result(state: &mut State, out: &mut Vec<u8>, pop: isize) -> Result<()> {
-    match state.append_gsub_result_top(out)? {
-        Ok(true) => state.charge(Charge::NumberToText, 1)?,
-        Ok(false) => {}
-        Err(value_type) => {
-            return Err(
-                state.library_error(LibraryError::InvalidGsubReplacementValue { value_type })
-            );
-        }
+    if let Err(value_type) = state.concat_append_top(out)? {
+        return Err(state.library_error(LibraryError::InvalidGsubReplacementValue { value_type }));
     }
     state.pop(pop)
 }
@@ -1214,16 +1203,9 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     }),
     // string.find(s, pattern [, init [, plain]])
     ("string.find", |state| {
-        let subject = string_or_number_arg(state, 1, "find")?;
-        let pattern = string_or_number_arg(state, 2, "find")?;
-        let subject_len = string_arg_len(state, &subject)?;
+        let (subject, pattern, subject_len, init) = search_args(state, "find", Charge::StringFind)?;
         let pattern_len = string_arg_len(state, &pattern)?;
-        charge_call(state, Charge::StringFind)?;
-        let num_args = state.get_top();
-
-        let init =
-            opt_integer(state, 3, "find")?.map_or(0, |init| lua_start_index(subject_len, init));
-        let plain = num_args >= 4 && state.to_boolean(4);
+        let plain = state.get_top() >= 4 && state.to_boolean(4);
 
         let pattern_is_plain =
             plain || crate::patterns::is_plain_for_find(state.string_arg_bytes(&pattern)?);
@@ -1362,11 +1344,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     }),
     // string.match(s, pattern [, init])
     ("string.match", |state| {
-        let s = string_or_number_arg(state, 1, "match")?;
-        let pattern = string_or_number_arg(state, 2, "match")?;
-        let s_len = string_arg_len(state, &s)?;
-        charge_call(state, Charge::StringMatch)?;
-        let init = opt_integer(state, 3, "match")?.map_or(0, |init| lua_start_index(s_len, init));
+        let (s, pattern, s_len, init) = search_args(state, "match", Charge::StringMatch)?;
 
         if init > s_len {
             state.set_top(0)?;
@@ -1385,16 +1363,10 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     }),
     // string.gmatch(s, pattern [, init])
     ("string.gmatch", |state| {
-        let s = string_or_number_arg(state, 1, "gmatch")?;
-        let pattern = string_or_number_arg(state, 2, "gmatch")?;
-        let s_len = string_arg_len(state, &s)?;
+        let (s, pattern, s_len, init) = search_args(state, "gmatch", Charge::StringGmatch)?;
         let pattern_len = string_arg_len(state, &pattern)?;
-        charge_call(state, Charge::StringGmatch)?;
-        // Lua 5.4's optional `init`; past the end it parks the iterator at
-        // `len + 1`, where the first call returns nothing.
-        let init = opt_integer(state, 3, "gmatch")?
-            .map_or(0, |init| lua_start_index(s_len, init))
-            .min(s_len + 1);
+        // Past the end, park the iterator where the first call returns nothing.
+        let init = init.min(s_len + 1);
 
         // An empty pattern matches at every position without examining a
         // byte, so its iterator keeps only the subject's length and runs no
@@ -1435,9 +1407,7 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     }),
     // string.gsub(s, pattern, repl [, n])
     ("string.gsub", |state| {
-        let s = string_or_number_arg(state, 1, "gsub")?;
-        let pattern = string_or_number_arg(state, 2, "gsub")?;
-        let pattern_len = string_arg_len(state, &pattern)?;
+        check_pattern_args(state, "gsub")?;
         let repl_type = state.typ(3);
 
         if !matches!(
@@ -1454,6 +1424,9 @@ pub(super) const STRING_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         // A negative count replaces nothing; one past `usize::MAX` behaves
         // exactly like `usize::MAX`.
         let max_replacements = opt_integer(state, 4, "gsub")?.map(saturating_cast::<usize, i64>);
+        let s = rendered_string_arg(state, 1)?;
+        let pattern = rendered_string_arg(state, 2)?;
+        let pattern_len = string_arg_len(state, &pattern)?;
         charge_call(state, Charge::StringGsub)?;
         if max_replacements == Some(0) {
             // The subject is the result: a string is returned as the value

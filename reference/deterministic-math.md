@@ -103,11 +103,22 @@ rendering").
   `__builtin_fma` becomes a call to `fma`, which each kernel instance binds
   to its backend.
 - Departures from the literal port:
-  - Tangent's wide conversion translates the exponent from the binary
-    point before the leading bit and rounds directly to binary64, including
-    signed underflow and overflow. Its fast reducer normalises both limbs
+  - Both wide phases of `pow` and tangent use `round_wide` to round once
+    to binary64, including signed underflow and overflow. The guard bit
+    lies in the high limb even at half the smallest subnormal. All bits
+    strictly below it, including every lower limb, contribute to sticky.
+    Tangent subtracts one from its exponent because its binary point
+    precedes the leading bit. Its fast reducer normalises both limbs
     together so the second term always starts after 53 bits, even when
     the high limb is zero.
+  - The accurate paths of `log` and `log10` add with `v1::add_dint`, which
+    keeps the fractional part of the smaller operand through the addition
+    and any cancellation, then rounds the normalised sum once to 128
+    significant bits, nearest even. The error is at most half an ulp of the
+    exact sum. Upstream increments the smaller significand before aligning
+    it, which misrounds and can wrap an all-ones operand to zero. In unit
+    test builds every such addition is checked against exact integer
+    arithmetic.
   - Bit-identical simplification: pow's exactness predicate (upstream
     `is_exact`) is narrowed to the one case its only reader, `exact_pow`,
     consults (positive non-integer y, x not a power of two) and evaluated
@@ -165,6 +176,10 @@ rendering").
 - `crmath::tests::fma`: `soft_fma` against the hardware instruction and
   against exact big-float arithmetic, including the tie and overflow shapes
   that broke compiler-builtins.
+- `crmath::tests::rng` supplies two distributions. `finite` rejects
+  nonfinite bit patterns from uniform 64-bit draws. `in_range` scales and
+  offsets a uniform 53-bit fraction in [0, 1). Rounding can include the
+  upper endpoint, and the grid can skip many representable values.
 - `crmath::tests::golden`: `tests/fixtures/crmath_golden.txt` pins special
   values, random inputs and a sample of CORE-MATH's worst cases for every
   kernel. Each line is checked under every FMA path the host can run. The

@@ -67,6 +67,8 @@
 # Markers before 2ddf06b are stamped from the first emit, not process start: durations between
 # them hold, their positions against brokkr's process samples do not.
 
+bench_lib = "lib"
+
 [bench.wall]
 script_file = "bench.lua"
 target = "dellingr-bench"
@@ -795,66 +797,91 @@ xxhash = "63c1b2d8c9867088843a7ed9918a91f2"
 # scale under bench/host/ (seconds scale) and bench/host/small/ (ms scale,
 # the only one the profilable tables bind). The file's
 # `-- Harness scenario: <kind>` line picks the harness driver, its `count`
-# global the scale; both are in the pin. A kind's name is part of the
-# measurement's identity: a change to what a driver does is a new kind (and
-# file) name, never an edit under the old one, since an older binary that
+# global the scale; both are in the pin. The registration mirrors the count
+# for the driver to check against the report. The corpus checks that mirror.
+# A kind's name is part of the measurement's identity. Changing what a driver
+# does requires a new kind and file name, since an older binary that
 # knows the old name would run the old work. A binary older than the
 # scenario harness fails these files instead of mis-measuring them. The v2
 # names also exclude binaries with different SETUP and WARM boundaries,
-# even for the five host kinds whose loop operations stayed the same.
+# even for the host kinds whose loop operations stayed the same.
+
+[data.scenarios.bench.records_v2]
+file = "bench/host/records_v2.lua"
+count = 12800000
+xxhash = "8c600a0c4960ebac5345110e1553cda9"
 
 [data.scenarios.bench.state_new_v2]
 file = "bench/host/state_new_v2.lua"
+count = 800000
 xxhash = "a73a9bbffaa9abbb646e5d49694d4c31"
 
 [data.scenarios.bench.compile_v2]
 file = "bench/host/compile_v2.lua"
+count = 700
 xxhash = "2b5ba612c2a968102ebd90fbaf2c87d9"
 
 [data.scenarios.bench.many_chunks_v2]
 file = "bench/host/many_chunks_v2.lua"
+count = 70000
 xxhash = "a27ed31d2ada6d828783c2f7944af216"
 
 [data.scenarios.bench.invoke_typed_v2]
 file = "bench/host/invoke_typed_v2.lua"
+count = 60000000
 xxhash = "eefd7655247ed9c75335875cfcbec2df"
 
 [data.scenarios.bench.invoke_stack_v2]
 file = "bench/host/invoke_stack_v2.lua"
+count = 60000000
 xxhash = "8af644a1530684555301665556a03f6a"
+
+[data.scenarios.hotpath.records_v2]
+file = "bench/host/small/records_v2.lua"
+count = 64000
+xxhash = "ae408151e1e2afe2a4f961ce1cb52da5"
 
 [data.scenarios.hotpath.state_new_v2]
 file = "bench/host/small/state_new_v2.lua"
+count = 5000
 xxhash = "67845f914901506a883a7d402e04abe4"
 
 [data.scenarios.hotpath.compile_v2]
 file = "bench/host/small/compile_v2.lua"
+count = 10
 xxhash = "b52e4d7e6e698456d51ebf4eb044f597"
 
 [data.scenarios.hotpath.many_chunks_v2]
 file = "bench/host/small/many_chunks_v2.lua"
+count = 200
 xxhash = "b898035c5e1d0547a7afe3425fab21ad"
 
 [data.scenarios.hotpath.invoke_typed_v2]
 file = "bench/host/small/invoke_typed_v2.lua"
+count = 200000
 xxhash = "87a7f9e430a5634a113c59a6de9c3dca"
 
 [data.scenarios.hotpath.invoke_stack_v2]
 file = "bench/host/small/invoke_stack_v2.lua"
+count = 200000
 xxhash = "33bb853681730a686fb0e87242d2811e"
 
 [data.snapshot_scenarios.bench.snapshot_save_v2]
 file = "bench/host/snapshot_save_v2.lua"
+count = 2000
 xxhash = "f5b201a7fb08a57f024ae8c533a62ff1"
 
 [data.snapshot_scenarios.bench.snapshot_load_v2]
 file = "bench/host/snapshot_load_v2.lua"
+count = 1500
 xxhash = "ac827ff2629d89468bc36d938dff2f41"
 
 [data.snapshot_scenarios.hotpath.snapshot_save_v2]
 file = "bench/host/small/snapshot_save_v2.lua"
+count = 20
 xxhash = "e2a7ad0561f7a23ef0b6cc4b8a9a7a3a"
 
 [data.snapshot_scenarios.hotpath.snapshot_load_v2]
 file = "bench/host/small/snapshot_load_v2.lua"
+count = 20
 xxhash = "51d1d252c8e769f489201a7b53711629"

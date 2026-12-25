@@ -955,9 +955,12 @@ impl State {
     /// non-failing first pass and before any type or size error. When their
     /// weighted sum fits the balance (`State::cost_fits`) it is debited at
     /// once, which no event of the sequence could have been refused;
-    /// otherwise the events are admitted one unit at a time, so a run that
-    /// reaches the budget stops at the event a split chain or an explicit
-    /// `tostring` would. The host's `State::concat` charges nothing.
+    /// otherwise the events are admitted one unit at a time. A rewrite that
+    /// makes the same events in the same order, such as an explicit
+    /// `tostring` of the first operand, stops at the same event. One that
+    /// reorders them does not: computing a suffix first admits its join
+    /// before a conversion to its left. The host's `State::concat` charges
+    /// nothing.
     ///
     /// Outlined: inlined into `OP_CONCAT`'s arm, its rendering and buffer
     /// temporaries grow `Frame::run`, a frame live across every native
@@ -1385,9 +1388,7 @@ impl State {
 
     /// Unwind every frame of one dispatch-loop invocation after an error,
     /// innermost first, giving each the cleanup a returning frame gets: the
-    /// error located and reported
-    /// (`report_frame_error` keeps whatever location, fault and traceback the
-    /// error already carries, and reports it to the host once), its upvalues
+    /// error reported once before any frame is removed, each frame's upvalues
     /// closed before its slots go, and its `__call` chain charges released
     /// before the caller sees the error.
     #[cold]
@@ -1395,11 +1396,11 @@ impl State {
     fn unwind_invocation(
         &mut self,
         frames: &mut Vec<Frame>,
-        mut error: Error,
+        error: Error,
         old_stack_bottom: usize,
     ) -> Error {
+        let error = self.report_error(error, frames.last());
         while let Some(frame) = frames.last() {
-            error = self.report_frame_error(error, frame);
             let frame_bottom = frame.stack_bottom;
             self.close_upvalues(frame_bottom);
             self.stack.truncate(frame_bottom);
@@ -1475,15 +1476,6 @@ impl State {
         self.collect_kept_returns(frame, first, count, count)
     }
 
-    /// Locate and report an error leaving the Lua frame it surfaced in.
-    #[cold]
-    #[inline(never)]
-    fn report_frame_error(&mut self, error: Error, frame: &Frame) -> Error {
-        let mut error = self.locate_error(error, frame.bytecode(), frame.cursor());
-        self.host_error(&mut error);
-        error
-    }
-
     /// Report an execution error at the point it is returned to Rust code
     /// that may handle it rather than propagate it: a call made from Rust
     /// (`fail_call`), a host table read or a `tostring` rendering. Errors a
@@ -1498,43 +1490,31 @@ impl State {
     /// activation (a host-initiated call) there is nothing to locate.
     #[cold]
     #[inline(never)]
-    pub(super) fn report_escaping(&mut self, mut error: Error) -> Error {
-        if error.is_reported() {
-            return error;
-        }
-        if let Some(info) = self.in_flight.call_stack.last() {
-            let bytecode = Self::record_code(&self.bytecode_caches, info);
-            error = self.locate_error(error, bytecode, info.ip);
-        }
-        self.host_error(&mut error);
-        error
+    pub(super) fn report_escaping(&mut self, error: Error) -> Error {
+        self.report_error(error, None)
     }
 
-    /// Fill in what an error lacks from the innermost activation, whose code
-    /// is `bytecode` at `cursor`: the innermost fault, then, for an error
-    /// with no traceback yet, the traceback and the source line. An error
-    /// that already carries a line keeps it, and one whose location the
-    /// compiler sealed keeps its line, column and source name as they are,
-    /// absent ones included, so `Display` names the rejected source rather
-    /// than the caller (`Error::seal_location`); one that carries a
-    /// traceback (a nested frame's, or a host-supplied one) keeps both.
-    /// Allocates metadata only here, outside the dispatch loop.
-    fn locate_error(&self, mut error: Error, bytecode: &Arc<Bytecode>, cursor: usize) -> Error {
-        // Preserve the innermost fault even when a callback already attached
-        // a traceback.
-        error = Self::locate_fault(error, bytecode, cursor);
-        if error.stack_trace().is_empty() {
-            let trace = self.build_stack_trace(bytecode, cursor);
-            if error.has_sealed_location() {
-                // A compile error returned through a callback keeps the
-                // rejected source's location, absence included; only the
-                // traceback is the caller's.
-            } else if error.line_num() == 0 {
-                let column = error.column();
-                error = error.with_location(Self::line_before(bytecode, cursor), column);
-            }
-            error = error.with_stack_trace(trace);
+    /// First report fixes the entire context, even if there is no activation.
+    /// A callback can save that error and return it through unrelated Lua code.
+    /// Use the executing frame's live cursor on unwind, or the suspended
+    /// caller's recorded call site at a Rust boundary.
+    #[cold]
+    #[inline(never)]
+    fn report_error(&mut self, mut error: Error, frame: Option<&Frame>) -> Error {
+        if !error.mark_reported() {
+            return error;
         }
+        let site = match frame {
+            Some(frame) => Some((frame.bytecode(), frame.cursor())),
+            None => Self::host_context_frame(&self.bytecode_caches, &self.in_flight.call_stack),
+        };
+        if let Some((bytecode, cursor)) = site {
+            error = Self::locate_fault(error, bytecode, cursor);
+            if error.stack_trace().is_empty() {
+                error = error.with_vm_trace(self.build_stack_trace(bytecode, cursor));
+            }
+        }
+        self.callbacks.on_error(&error);
         error
     }
 

@@ -170,6 +170,34 @@ fn too_large(collection: SaveCollection, count: usize) -> SaveError {
 // Corruption reports share the location vocabulary of table restoration.
 type SaveLocation = TableLoadLocation;
 
+/// A table's scalar fields belong to the table itself. Only its entries
+/// and pins take a position within a nested collection.
+#[derive(Clone, Copy)]
+enum TableOwner {
+    Object(usize),
+    Globals,
+    Environment(usize),
+}
+
+impl TableOwner {
+    fn elements(self) -> SaveLocation {
+        match self {
+            Self::Object(object) => SaveLocation::TableEntries { object },
+            Self::Globals => SaveLocation::Globals,
+            Self::Environment(index) => SaveLocation::EnvironmentTable(index),
+        }
+    }
+
+    fn field_error(self, reason: TableCorruption) -> SnapshotError {
+        let (index, location) = match self {
+            Self::Object(index) => (index, SaveLocation::Objects),
+            // Each of these locations identifies a single table.
+            Self::Globals | Self::Environment(_) => (0, self.elements()),
+        };
+        corrupt_arena(CorruptionReason::Table(reason), index, location)
+    }
+}
+
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     let mut end = 0usize;
     for character in text.chars() {
@@ -1001,7 +1029,7 @@ impl<'a> SaveBuilder<'a> {
         chunk_runtimes.sort_unstable();
 
         Ok(SavePayload {
-            has_standard_environment: !self.state.global_env.env_tables().is_empty(),
+            has_standard_environment: self.state.global_env.has_standard_environment(),
             rng_state: self.state.rng.state(),
             cost: self.state.cost.clone(),
             strings: self.strings,
@@ -1626,7 +1654,9 @@ impl State {
     /// not by the caller: a save taken from a standard-library State loads into
     /// one, and a raw save ([`State::raw`]) loads into a raw State. There is
     /// deliberately no override, so a load can never disagree with the
-    /// environment tokens recorded in the save.
+    /// environment tokens recorded in the save. During raw setup,
+    /// [`State::open_libs`] fails with `ErrorKind::OpenLibsInRawLoadSetup`
+    /// before registering any functions. It is available again after load.
     pub fn load_state<E>(
         bytes: &[u8],
         callbacks: Box<dyn HostCallbacks>,
@@ -1659,7 +1689,9 @@ impl State {
         };
         // Anchors created by setup are deliberately retained and participate
         // in the final collection.
-        state.global_env.begin_load_setup();
+        state
+            .global_env
+            .begin_load_setup(payload.has_standard_environment());
         // `setup` cannot move the State out of its borrow (the type is
         // unsized), and a restricted closure inside it pops its own
         // suspension, so this is still the State prepared above.
@@ -1669,6 +1701,9 @@ impl State {
         }
         if let Some(environment) = crate::fp_env::fault() {
             return Err(LoadError::UnsupportedFloatEnvironment(environment));
+        }
+        if state.global_env.has_standard_environment() != payload.has_standard_environment() {
+            return Err(LoadError::EnvironmentMismatch);
         }
         materialize_payload(&mut state, payload)?;
         Ok(state)
@@ -1847,55 +1882,12 @@ fn materialize_payload(
                 entries,
                 metatable,
             } => {
-                let mut runtime_keys = UniqueKeys::new();
-                let hash_start = *array_slots as usize;
-                let entries = entries
-                    .iter()
-                    .enumerate()
-                    .map(|(entry_index, (key, value))| {
-                        let key = decode_val(key, &ctx)?;
-                        // As in the verifier, uniqueness covers the hash part
-                        // only: array slots carry implied keys, which an older
-                        // dead hash control may repeat, and the map-storage
-                        // marker and vacant slots have a nil key.
-                        if entry_index >= hash_start && !key.is_nil() {
-                            insert_runtime_key(
-                                &mut runtime_keys,
-                                key,
-                                entry_index,
-                                CorruptionReason::Duplicate {
-                                    entry: DuplicateEntry::TableKey,
-                                    form: KeyForm::Materialized,
-                                },
-                                SaveLocation::TableEntries { object: idx },
-                            )?;
-                        }
-                        Ok((key, decode_val(value, &ctx)?))
-                    })
-                    .collect::<Result<Vec<_>, SnapshotError>>()?;
-                // A metatable must be a table; the verifier checks saved `Obj`
-                // ids, and this also covers `EnvObj` tokens, whose runtime
-                // object is only known here.
-                let metatable = match metatable {
-                    None => None,
-                    Some(mt) => match decode_val(mt, &ctx)?.as_table_ptr() {
-                        Some(mt_ptr) => Some(mt_ptr),
-                        _ => {
-                            return Err(corrupt_arena(
-                                CorruptionReason::Table(TableCorruption::MetatableNotTable),
-                                idx,
-                                SaveLocation::Objects,
-                            ));
-                        }
-                    },
-                };
-                let ptr = objects[idx].as_table_ptr().ok_or_else(|| {
-                    corrupt_arena(
-                        CorruptionReason::Table(TableCorruption::MaterializedWrongType),
-                        idx,
-                        SaveLocation::Objects,
-                    )
-                })?;
+                let owner = TableOwner::Object(idx);
+                let entries = decode_table_entries(entries, *array_slots as usize, owner, &ctx)?;
+                let metatable = decode_metatable(metatable.as_ref(), owner, &ctx)?;
+                let ptr = objects[idx]
+                    .as_table_ptr()
+                    .ok_or_else(|| owner.field_error(TableCorruption::MaterializedWrongType))?;
                 let mut table = state.heap.edit_table(ptr);
                 // The verifier bounds `array_len` by MAX_ARRAY_LEN, so it fits.
                 let array_len: usize = crate::saturate::saturating_cast(*array_len);
@@ -2000,7 +1992,7 @@ fn restore_environment(
     let globals = decode_env_table(
         &payload.globals,
         &payload.global_pins,
-        SaveLocation::Globals,
+        TableOwner::Globals,
         ctx,
     )?;
     let mut env = Vec::with_capacity(payload.env_tables.len());
@@ -2015,7 +2007,7 @@ fn restore_environment(
             decode_env_table(
                 &record.table,
                 &record.pins,
-                SaveLocation::EnvironmentTable(index),
+                TableOwner::Environment(index),
                 ctx,
             )?,
         ));
@@ -2050,30 +2042,16 @@ fn restore_environment(
         })
 }
 
-/// Decode one saved environment table: its entries, with resolved hash keys
-/// checked for uniqueness (the verifier can only check them in saved form),
-/// its metatable and its pins.
-fn decode_env_table(
-    table: &SavedObject,
-    pins: &[SavedVal],
-    location: SaveLocation,
+/// Resolving references can make distinct saved keys equal. As in the
+/// verifier, only hash keys participate. An implied array key may also
+/// have a dead hash slot, and the marker and vacant slots use nil keys.
+fn decode_table_entries(
+    entries: &[(SavedVal, SavedVal)],
+    hash_start: usize,
+    owner: TableOwner,
     ctx: &DecodeCtx<'_>,
-) -> Result<SavedEnvTable, SnapshotError> {
-    let SavedObject::Table {
-        array_len,
-        array_slots,
-        entries,
-        metatable,
-    } = table
-    else {
-        return Err(corrupt_arena(
-            CorruptionReason::Table(TableCorruption::MaterializedWrongType),
-            0,
-            location,
-        ));
-    };
+) -> Result<Vec<(Val, Val)>, SnapshotError> {
     let mut runtime_keys = UniqueKeys::new();
-    let hash_start = *array_slots as usize;
     let mut decoded = Vec::with_capacity(entries.len());
     for (entry_index, (key, value)) in entries.iter().enumerate() {
         let key = decode_val(key, ctx)?;
@@ -2086,30 +2064,61 @@ fn decode_env_table(
                     entry: DuplicateEntry::TableKey,
                     form: KeyForm::Materialized,
                 },
-                location.clone(),
+                owner.elements(),
             )?;
         }
         decoded.push((key, decode_val(value, ctx)?));
     }
-    let metatable = match metatable {
-        None => None,
-        Some(mt) => match decode_val(mt, ctx)?.as_table_ptr() {
-            Some(mt_ptr) => Some(mt_ptr),
-            _ => {
-                return Err(corrupt_arena(
-                    CorruptionReason::Table(TableCorruption::MetatableNotTable),
-                    0,
-                    location,
-                ));
-            }
-        },
+    Ok(decoded)
+}
+
+/// The verifier checks saved object ids. Environment tokens acquire
+/// their runtime type only when resolved against the rebuilt environment.
+fn decode_metatable(
+    saved: Option<&SavedVal>,
+    owner: TableOwner,
+    ctx: &DecodeCtx<'_>,
+) -> Result<Option<TablePtr>, SnapshotError> {
+    saved
+        .map(|value| {
+            decode_val(value, ctx)?
+                .as_table_ptr()
+                .ok_or_else(|| owner.field_error(TableCorruption::MetatableNotTable))
+        })
+        .transpose()
+}
+
+/// Decode one saved environment table: its entries, with resolved hash keys
+/// checked for uniqueness (the verifier can only check them in saved form),
+/// its metatable and its pins.
+fn decode_env_table(
+    table: &SavedObject,
+    pins: &[SavedVal],
+    owner: TableOwner,
+    ctx: &DecodeCtx<'_>,
+) -> Result<SavedEnvTable, SnapshotError> {
+    let SavedObject::Table {
+        array_len,
+        array_slots,
+        entries,
+        metatable,
+    } = table
+    else {
+        return Err(owner.field_error(TableCorruption::MaterializedWrongType));
     };
+    let hash_start = *array_slots as usize;
+    let decoded = decode_table_entries(entries, hash_start, owner, ctx)?;
+    let metatable = decode_metatable(metatable.as_ref(), owner, ctx)?;
     let mut saved_pins = Vec::with_capacity(pins.len());
     for (index, pin) in pins.iter().enumerate() {
         match decode_val(pin, ctx)?.kind() {
             ValKind::Str(ptr) => saved_pins.push(ptr),
             _ => {
-                return Err(corrupt_arena(CorruptionReason::InvalidPin, index, location));
+                return Err(corrupt_arena(
+                    CorruptionReason::InvalidPin,
+                    index,
+                    owner.elements(),
+                ));
             }
         }
     }
@@ -3691,8 +3700,15 @@ mod tests {
             ),
         ] {
             match load(runtimes) {
-                Err(LoadError::Snapshot(SnapshotError::CorruptArena { reason, .. })) => {
+                Err(LoadError::Snapshot(SnapshotError::CorruptArena {
+                    reason,
+                    location,
+                    index,
+                })) => {
                     assert_eq!(reason, expected);
+                    if reason == CorruptionReason::ChunkRuntimesNotAscending {
+                        assert_eq!((location, index), (SaveLocation::ChunkRuntimes, 1));
+                    }
                 }
                 Err(other) => panic!("expected {expected:?}, got {other:?}"),
                 Ok(_) => panic!("expected {expected:?}, but the save loaded"),
@@ -4337,6 +4353,20 @@ mod tests {
         assert!(matches!(
             rejected_bytecode(vec![cycle], Vec::new()),
             SnapshotError::InvalidBytecode { .. }
+        ));
+
+        // Chunk 0 is independent. Chunk 1 is downstream of the cycle
+        // and still has an incoming edge when the ready queue empties.
+        let mut graph = vec![valid_saved_bytecode(); 4];
+        graph[2].nested.extend([1, 3]);
+        graph[3].nested.push(2);
+        assert!(matches!(
+            rejected_bytecode(graph, Vec::new()),
+            SnapshotError::InvalidBytecode {
+                chunk: 2 | 3,
+                instruction: None,
+                reason: InvalidBytecodeReason::NestedGraphCycle,
+            }
         ));
 
         let mut chunks = vec![valid_saved_bytecode(); 201];

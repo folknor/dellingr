@@ -413,10 +413,11 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
     // Sets table[index] = value without invoking __newindex metamethod.
     // Returns the table.
     ("rawset", |state| {
-        state.charge(Charge::TableWrite, 1)?;
         check_type_named(state, 1, LuaType::Table, "rawset")?;
         check_any_named(state, 2, "rawset")?;
         check_any_named(state, 3, "rawset")?;
+        // A supplied nil or NaN key fails the attempted store, as in t[k] = v.
+        state.charge(Charge::TableWrite, 1)?;
         state.set_top(3)?;
         // Stack: [table, key, value] - exactly what set_table_raw expects.
         state.set_table_raw(1)?;

@@ -459,6 +459,22 @@ fn table_move_stops_at_the_first_element_that_starts_with_no_budget() {
     assert_eq!(after_move(10), (false, vec![1.0, 1.0, 2.0, 3.0, 4.0], 12));
 }
 
+#[test]
+fn splitting_a_concat_can_reorder_the_weighted_prefix() {
+    let model = only(Charge::NumberToText, 5).with(Charge::Join, 1);
+    for (source, prefix) in [
+        ("return 7 .. 'a' .. 'b'", 5),
+        ("return tostring(7) .. 'a' .. 'b'", 5),
+        ("local suffix = 'a' .. 'b' return 7 .. suffix", 1),
+    ] {
+        assert_eq!(cost_under(&model, source), 7, "{source}");
+        let mut state = metered(model.clone());
+        state.set_cost_budget(1).unwrap();
+        assert!(is_budget_exceeded(&support::try_run(&mut state, source)));
+        assert_eq!(state.cost_used(), prefix, "{source}");
+    }
+}
+
 /// `string.format` charges one `Join` per boundary between its template's
 /// pieces (each maximal literal run, `%%` escapes inside it, and each
 /// directive), one unit at a time once the output is built. Every budget

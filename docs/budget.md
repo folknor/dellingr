@@ -119,17 +119,25 @@ does not price this and does not try to.
 - `set_cost_budget` also zeroes `cost_used`. Calling it from a Rust callback
   mid-run is supported: the reset sees every charge made before it, and the
   Lua caller continues against the new budget.
-- A site that makes several events admits them one unit at a time, in its
-  order, so a budget crossed partway stops at the event its separate
-  spellings would: a `..` charges its conversions then its joins before it
-  runs (all at once when their sum is strictly below what the budget has
-  left, so none of them could be refused); `string.format` and `table.concat` charge each
-  conversion as its piece renders and their joins once the result is built;
-  `gsub` admits its steps as it searches, a template's position rendering as
-  it is written and the template's joins once the application is built, and
-  each output piece's join once that piece is built, before the next search;
-  a library write is admitted before it is made, and a shift a budget stops
-  partway leaves the writes it paid for, as the hand-written loop would.
+- A site that makes several events admits them one unit at a time in its
+  own order. A `..` charges its conversions then its joins before it runs
+  (all at once when their sum is strictly below the remaining budget).
+  Rewrites preserving event order stop at the same event. Reordering the
+  same events preserves the completed total but can change the prefix a
+  budget admits. With `NumberToText` weighted 5 and `Join` weighted 1,
+  `return 7 .. "a" .. "b"` and `local suffix = "a" .. "b"; return 7 .. suffix`
+  both cost 7. At budget 1 the first spends 5 on the conversion and refuses
+  the first join. The second spends 1 on the suffix and refuses the conversion.
+- `string.format` and `table.concat` charge each conversion as its piece
+  renders and their joins once the result is built. `gsub` admits its steps
+  as it searches, a template's joins once the application is built and each
+  output piece's join once that piece is built, before the next search.
+  In all three functions a number conversion, including a replacement result
+  or a template's position capture, is charged before checking whether the
+  rendered piece fits. A size error keeps that charge. A spent budget
+  refuses the conversion first.
+- A library write is admitted before it is made. A shift stopped partway
+  by the budget leaves the writes it paid for, as the hand-written loop would.
 - Loading a snapshot restores the saved counters. Call `set_cost_budget`
   afterwards.
 - Stack-cap enforcement charges nothing.
@@ -388,7 +396,9 @@ Base library:
   a `__tostring` result); free for anything else.
 - `tonumber`: one `TextToNumber` for a string argument; free for a number.
 - `print`: one `NumberToText` per number it renders; the output is free.
-- `rawset`: one `TableWrite`.
+- `rawset`: one `TableWrite` after checking the table and the presence of
+  key and value. A supplied nil or NaN key fails the attempted write and
+  still pays, as in `t[k] = v`.
 - The `ipairs` iterator: one `Add` per step, the one that finds nil
   included, however it is called.
 - `error`: free, except a `__tostring` handler returning a number for it.
@@ -407,7 +417,10 @@ before it advances the stream. Numeric domain results such as a NaN from
 expressions costs the usual events in all cases.
 
 String library (the rule and its reasoning are under "String costs" above).
-A number argument pays one `NumberToText` when it is rendered:
+A number argument pays one `NumberToText` when it is rendered. `find`,
+`match`, `gmatch` and `gsub` check argument types and optional integers
+before rendering arguments or charging the call. Pattern syntax errors
+arise during pattern processing, after admission.
 
 - `sub`: one `Substring`.
 - `upper`, `lower`, `reverse`: their own unit per byte of the string (of a
@@ -424,8 +437,8 @@ A number argument pays one `NumberToText` when it is rendered:
   the end, a `gsub` limit of zero) costs its unit. Captures and reading the
   replacement are free; a `gsub` replacement that is a number, or a function
   or table result that is one, pays its rendering, and a template's `%N`
-  naming a position capture pays one `NumberToText` per application, as it
-  is written. `gsub` output pays its `Join`s ("The event schedule"): a
+  naming a position capture pays one `NumberToText` each time it renders.
+  `gsub` output pays its `Join`s ("The event schedule"): a
   nonempty unreplaced run and each replacement (an empty one, or the whole
   match a `nil`/`false` result keeps) is a piece, and a call with no
   replacement returns its subject and pays none.

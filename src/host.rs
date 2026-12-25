@@ -55,9 +55,12 @@ pub trait HostCallbacks: Send {
     /// fired for it. Reporting follows the `Error` value: propagating the same
     /// error further, or returning it again later, does not report it again,
     /// while a different `Error` a callback builds from it is a new error.
-    /// Where a Lua activation encloses the failure, the error carries the
-    /// location, traceback and source name it is returned with; an error
-    /// from a host-initiated call of a Rust function has no Lua context.
+    /// Where a Lua activation encloses the failure, the error already carries
+    /// the traceback and location it is returned with. A position a callback
+    /// supplied itself, or that of a source it failed to compile, is not
+    /// completed from the calling chunk, so its source name can be absent.
+    /// An error from a host-initiated call of a Rust function has no Lua
+    /// context, and gains none if it is returned through Lua later.
     ///
     /// Execution errors are those raised in Lua bytecode, by Rust functions
     /// (invoked from Lua or directly by the host), by limits and budgets, and
@@ -102,8 +105,8 @@ pub trait HostCallbacks: Send {
     /// not change these names.
     ///
     /// # Arguments
-    /// * `error` - The error that occurred (with source name and stack trace
-    ///   where a Lua activation encloses it)
+    /// * `error` - The error that occurred (with a stack trace where a Lua
+    ///   activation encloses it)
     fn on_error(&mut self, error: &Error) {
         // Default: no-op (host handles via Result)
         let _ = error;

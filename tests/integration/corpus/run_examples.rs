@@ -527,11 +527,11 @@ fn cut_failure(display: &str, program: &str, cut: &Cut, run: &process::Captured)
         ),
         Cut::Unfinished => {
             format!(
-                "{display}: {program} was still running at the {deadline}s example deadline{output}"
+                "{display}: {program} exit was not observed by the {deadline}s example deadline{output}"
             )
         }
         Cut::CaptureUnfinished(status) => format!(
-            "{display}: {program} exited ({status}), but its output had not been read to the end \
+            "{display}: {program} exited ({status}), but output capture was not confirmed complete \
              by the {deadline}s example deadline{output}"
         ),
     }
@@ -737,8 +737,8 @@ fn parallel_lane_selectors() -> Vec<String> {
 /// sibling of the same build that runs only those selectors, in brokkr's
 /// shared-process parallel lane, so the pair together runs the whole crate; a
 /// build may also have a standalone lane without such a parent (the release
-/// corpus), which runs the corpus selector alone, but never two lanes; and no
-/// other sweep names or selects the lane's tests.
+/// corpus), which runs the corpus selector alone, but never two lanes.
+/// Only the dedicated numeric instrumentation sweep repeats numeric tests.
 /// The selectors come from the modules' own paths, so renaming a module
 /// fails here rather than moving its tests into the serial lane or out of
 /// both. brokkr refuses a filter that selects no test, which covers either
@@ -795,6 +795,7 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
 
     let mut parents = Vec::new();
     let mut siblings = Vec::new();
+    let mut instrumented = 0;
     for check in checks {
         let check = check
             .as_table()
@@ -813,6 +814,17 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
                 Some(tests) => tests.contains(&"integration"),
                 None => check.get("lib_tests").and_then(toml::Value::as_bool) != Some(true),
             };
+
+        // The instrumented differential repeats only the numeric sweeps.
+        // It has no serial parent and must never select the corpus.
+        if name == "numeric-paths" {
+            instrumented += 1;
+            assert!(runs_integration && skip.is_empty());
+            assert_eq!(only.as_deref(), Some([numeric.as_str()].as_slice()));
+            assert_eq!(check_list(check, "features"), Some(vec!["cost-fold-cap"]));
+            assert!(check.get("parallel").is_some_and(toml::Value::is_table));
+            continue;
+        }
 
         if let Some(only) = only.as_deref()
             && only.contains(&selector.as_str())
@@ -892,6 +904,7 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
 
     // The pairs that must exist, so deleting a whole pair (or the release
     // corpus lane) fails here rather than passing a check of what is left.
+    assert_eq!(instrumented, 1, "numeric-paths differential lane");
     let mut parent_names: Vec<&str> = parents.iter().map(|(name, _)| *name).collect();
     parent_names.sort_unstable();
     assert_eq!(

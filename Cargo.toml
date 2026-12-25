@@ -19,6 +19,7 @@ include = [
     "/README.md",
     "/clippy.toml",
     "/src/",
+    "/bench/scenario.rs",
     "/docs/",
     "/reference/",
 ]
@@ -36,9 +37,11 @@ fault-injection = []
 # Every inline-cache read misses unless a unit test turns hits on, for the
 # inline-cache differential and forced-miss library run
 # (`inline-cache-differential`).
-disable-inline-caches = []
+# Reuse the opcode charge log and numeric path controls in the reference arm.
+disable-inline-caches = ["cost-fold-cap"]
 # A test-only cap on the balance that folded charge sequences see, and a
 # charge-site log, for the folding differential (`cost-fold-cap-differential`).
+# Also selects and traces numeric execution paths (`numeric-paths`).
 cost-fold-cap = []
 # Records native-call inventory edges (`native-call-coverage`).
 native-call-trace = []

@@ -307,6 +307,19 @@ fn reset_clears_in_flight_and_host_held_state() {
 }
 
 #[test]
+fn load_rechecks_environment_before_materialization() {
+    let save = State::raw().save_state().expect("empty raw state saves");
+    let result = State::load_state(&save.bytes, Box::new(crate::DefaultCallbacks), |state| {
+        // Simulate a future internal installation path bypassing the
+        // public open_libs guard. Host setup cannot do this directly.
+        crate::lua_std::open_libs(state)?;
+        state.capture_env_tables();
+        Ok::<(), crate::error::Error>(())
+    });
+    assert!(matches!(result, Err(LoadError::EnvironmentMismatch)));
+}
+
+#[test]
 fn canonical_environment_tokens_survive_load_without_renaming() {
     let state = State::new();
     let names: BTreeSet<&str> = environment_tokens(&state).into_values().collect();

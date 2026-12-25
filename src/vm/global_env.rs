@@ -60,9 +60,16 @@ enum Phase {
     /// `load_state` setup: initializing, and a `seal` is deferred to the
     /// saved phase so a shared setup helper that seals cannot change it.
     #[cfg(feature = "snapshot")]
-    LoadSetup,
+    LoadSetup { standard: bool },
     /// Tombstones compact as in any table.
     Sealed,
+}
+
+#[cfg(feature = "snapshot")]
+impl super::State {
+    pub(crate) fn in_raw_load_setup(&self) -> bool {
+        matches!(self.global_env.phase, Phase::LoadSetup { standard: false })
+    }
 }
 
 pub(super) struct GlobalEnv {
@@ -73,12 +80,13 @@ pub(super) struct GlobalEnv {
     /// One lookup cache per builtin, shared by its reads and writes.
     builtin_caches: [GlobalLookupCacheSlot; Builtin::COUNT],
     /// Each builtin's value as last read, with the global table's mutation
-    /// epoch (`GcHeap::watched_epoch`) at that read. While the epoch is
-    /// unchanged no builtin's slot has changed, so the value is current
-    /// without reaching the table at all. Every mutable access to the table
-    /// moves the epoch, except a cached store to a slot whose key is not a
-    /// builtin name (`write_cached`), which cannot change one; the next read
-    /// after a move refreshes the entry.
+    /// epoch (`GcHeap::watched_epoch`) at that read. An unchanged epoch means
+    /// no builtin's value has changed, so the entry is current without
+    /// reaching the table at all. It says nothing about slots: `write` and
+    /// `write_cached` store non-builtin keys without moving the epoch, even
+    /// when an insertion compacts the table and moves builtin slots (the
+    /// table version retires those). After the epoch moves, the next read
+    /// must refresh the entry, whether or not its builtin changed.
     builtin_mirror: [Cell<(u64, Val)>; Builtin::COUNT],
     phase: Phase,
     /// Every string key that had a slot when the environment was sealed (or
@@ -340,8 +348,13 @@ impl GlobalEnv {
     }
 
     #[cfg(feature = "snapshot")]
-    pub(super) fn begin_load_setup(&mut self) {
-        self.phase = Phase::LoadSetup;
+    pub(super) fn has_standard_environment(&self) -> bool {
+        !self.env_tables.is_empty()
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub(super) fn begin_load_setup(&mut self, standard: bool) {
+        self.phase = Phase::LoadSetup { standard };
     }
 
     /// The interned key for builtin `slot`.

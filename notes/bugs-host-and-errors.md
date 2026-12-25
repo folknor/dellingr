@@ -28,85 +28,6 @@ Compile a named chunk calling a panicking Rust function, catch the unwind around
 
 Return None when poisoned, consistent with the explicit poisoned fallbacks of typ, raw_equal and to_boolean. Test the named nested case and the direct unwind case. No frame cleanup is required. get_top also exposes abandoned argument counts after poison, which the panic tests acknowledge. Its documentation could specify whether this observation has any useful meaning.
 
-## HOST-004 - The floating-point refusal from Program::compile is not sealed
-
-Scopes: `host-api`, `frontend`, `cost-and-errors`.
-
-### Account from `host-api`
-
-**Contract.** The error-reporting reference assigns every compilation error its rejected source's location, including absent parts. Only the enclosing traceback is added when the error propagates through a callback.
-
-src/compiler.rs applies seal_location in compile_with_globals. Program::compile in src/lib.rs first checks fp_env::unsupported and returns State::float_environment_error directly. That helper builds an unsealed Error::without_location. If a Rust callback temporarily changes the environment, attempts to compile, restores the environment and returns that error to a named Lua caller, locate_error fills the caller's line and host_error attaches the caller's source name. A different locationless compile refusal, such as an oversized chunk name, keeps both absent.
-
-Seal all errors at the public compile boundary, keeping the environment check after source.as_ref(). Extend the isolated environment tests with the named outer chunk and compare both on_error and the returned error with the oversized-name case in host_error_reporting.rs. If environment refusals are intentionally attributed to the caller, the reference's universal claim needs that exception. Separately, the reference says the VM adds a VM fault to compilation errors. Error::with_vm_fault actually only stores one for InternalError. A normal SyntaxError gets the traceback alone.
-
-### Account from `frontend`
-
-**Claim.** `reference/error-reporting.md` and `Error::seal_location` say every error leaving compilation keeps its own location, including absent parts, through a callback. A locationless refusal can acquire the caller's traceback and VM fault while retaining no diagnostic prefix.
-
-**Trace.** In `src/lib.rs`, `Program::compile` checks the floating-point environment after borrowing the source. The unsupported case returns `State::float_environment_error()` directly. That helper builds `Error::without_location`. Only the later call into `compiler::compile_with_globals` passes through `map_err(Error::seal_location)`. The VM keeps a callback's own error, then `locate_error` fills its line, the source attachment path can fill its name, and `Error::fmt` selects the caller frame.
-
-**Reproducer.** Extend `compile_error_through_callback_keeps_rejected_source_location` in `tests/integration/host/host_error_reporting.rs`. In a callback invoked on line 3 of outer.lua, use the scoped environment fixture from the host float tests to obtain a failed child compile under an unsupported setting, restore the environment and return that error. The diagnostic gains `outer.lua:3:`. The direct compile had no source, line or column. Expect the same absent fields and prefix as the direct refusal, with outer.lua still in the traceback. An alternative is to retain the failed compile error and return it in a subsequent callback under normal settings.
-
-Move sealing to the public compile boundary around all error returns. Keep the check after the caller's conversion and before parsing. Sealing the shared State helper globally would incorrectly change unrelated VM errors.
-
-### Account from `cost-and-errors`
-
-Severity: low. Confidence: high on the code, low on anyone meeting it.
-
-Claims broken: `reference/error-reporting.md`, "An error leaving compilation
-has its location sealed ... a locationless refusal such as an oversized source
-name has no prefix", and the doc of `Error::seal_location`, "Applied once, to
-every error leaving compilation".
-
-The seal is applied in `compiler::compile_with_globals`. `Program::compile`
-(`src/lib.rs`) returns `State::float_environment_error()` before calling it, so
-`UnsupportedFloatEnvironment` from compilation is not sealed. A Rust callback
-that compiles in a changed environment and returns the error through Lua gets
-the calling frame's line and source name on it, unlike `SourceNameSizeExceeded`
-from the same call. Seal in `Program::compile`, or make the check inside
-`compile_with_globals`.
-
-## HOST-006 - A host error's own line is published next to the Lua chunk's name
-
-Scope: `cost-and-errors`.
-
-Severity: low to medium. Confidence: high on the behaviour.
-
-Claims broken: `Error::source_name` ("Chunk name attached to this error ... if
-it came from named source") and `Error::line_num` ("line number where the error
-surfaced"). `Error`'s `Display` also states the rule outright: "Take the source
-and the line from the SAME record", because a host `RustFunc` may return an
-`Error` carrying its own line, "which says nothing about the Lua chunk whose
-name is about to be printed next to it".
-
-`Display` keeps that rule. The accessors do not. `Error::new(kind, line,
-column)` is public and there is no public way to attach a source name. When a
-callback returns such an error:
-
-- `State::locate_error` (`src/vm/eval.rs`) sees `line_num() != 0` and keeps the
-  host's line and column;
-- `State::host_error` (`src/vm.rs`) then calls `attach_source_name_if_absent`,
-  which fills in the calling Lua chunk's name, since only a compile error is
-  sealed.
-
-Example: a config-parsing callback returns `Error::new(HostError(..), 500, 7)`
-and is called from line 3 of `a.lua`. The error, and the one `on_error` sees,
-has `source_name() == Some(b"a.lua")`, `line_num() == 500` and `column() == 7`,
-while `to_string()` starts `a.lua:3:`. A host that builds its own diagnostic
-from the accessors (the obvious use of three accessors that sit side by side)
-reports `a.lua:500:7`, a place that does not exist.
-
-A related leak in `Display`: for an unnamed chunk the `same_site` test compares
-only line numbers, so a host error whose foreign line happens to equal the Lua
-frame's line prints the host's column beside the Lua line.
-
-Fix: treat location as one unit. Either an error arriving with its own line
-keeps an absent name (seal it as a compile error is sealed), or the VM replaces
-line, column and name together. A single `Location { source, line, column }`
-in place of three independently filled fields would make the splice
-unrepresentable, and would also absorb `sealed_location`.
-
 ## HOST-007 - A missing string-library argument is reported as a supplied nil
 
 Scope: `cost-and-errors`.
@@ -174,12 +95,6 @@ Scopes: `strings`; in the performance hunt, `startup`.
 Scope: `host-api`.
 
 **Restriction is shallow.** GlobalEnv::restrict copies values and the outer table's metatable. It discards writes to the temporary global table, but mutations to a whitelisted table persist. A host-installed __index fallback on the global table remains visible through _G.x even when x is absent from the whitelist. An __newindex redirect can persist writes in another table. For instance, install a fallback table containing x via the host metatable API, whitelist only _G, and compare x with _G.x. The first is nil and the second resolves the fallback. docs/compatibility.md describes raw global access, and the string metatable exception is explicit. Document this global metatable behavior alongside it so hosts know exactly what the whitelist filters. I found no basis for promising a deep sandbox or rollback of referenced objects.
-
-## HOST-013 - A reused Error can acquire a partial new location
-
-Scope: `host-api`.
-
-**A reused Error can acquire a partial new location.** The test returning_the_same_error_value_preserves_reporting_state returns the error twice from direct host calls and checks the notification count. Change the second call to a named Lua chunk invoking return_saved_error. report_frame_error calls locate_error even on a reported error, so an originally locationless error gets the second call's line and traceback. host_error skips source attachment because mark_reported is false. The first notification has no location, the return has a line and named trace but no source_name. report_escaping already bypasses all enrichment on a reported error. Decide whether the first report freezes the context or a later throw adds a separate context. Test this mixed route. Once-only notification itself works.
 
 ## HOST-014 - A native trace guard can corrupt another thread's marker stack
 

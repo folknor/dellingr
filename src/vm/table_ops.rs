@@ -39,10 +39,8 @@ pub(crate) enum TostringRendering {
 
 /// What one `table.concat` element read did; see `State::concat_append_raw`.
 pub(crate) enum ConcatRead {
-    /// The element was a string or number (`number`: rendered, a
-    /// `NumberToText` for the caller to charge) and its bytes are in the
-    /// output.
-    Appended { number: bool },
+    /// The bytes are in the output and any number rendering was charged.
+    Appended,
     /// The element has this type, which `table.concat` rejects.
     Invalid(super::LuaType),
     /// The raw value is nil and the metatable has `__index`: read through
@@ -873,7 +871,7 @@ impl State {
     /// element through `get_table_unguarded` and appends it with
     /// [`State::concat_append_top`].
     pub(crate) fn concat_append_raw(
-        &self,
+        &mut self,
         idx: isize,
         key: i64,
         out: &mut Vec<u8>,
@@ -882,34 +880,19 @@ impl State {
             return Ok(ConcatRead::NeedsIndex);
         };
         Ok(match self.append_concat_value(val, out)? {
-            Ok(number) => ConcatRead::Appended { number },
+            Ok(()) => ConcatRead::Appended,
             Err(typ) => ConcatRead::Invalid(typ),
         })
     }
 
-    /// Appends the value on top of the stack (a handler's result, rooted
-    /// there while its bytes are copied) as [`State::concat_append_raw`]
-    /// would. The stack is unchanged.
-    pub(crate) fn concat_append_top(&self, out: &mut Vec<u8>) -> Result<ConcatRead> {
-        let val = self.at_index(-1)?;
-        Ok(match self.append_concat_value(val, out)? {
-            Ok(number) => ConcatRead::Appended { number },
-            Err(typ) => ConcatRead::Invalid(typ),
-        })
-    }
-
-    /// Appends a `gsub` replacement result, rooted on top of the stack, to
-    /// `out` without an owned copy: a string from the pool, a number in its
-    /// default spelling (`Ok(true)`, a rendering the caller charges). Any
-    /// other type comes back as `Err(type)`, before the
-    /// size cap is checked. Out of line so the number rendering's scratch is
-    /// not part of the replacement frames, which stay live across the
-    /// replacement call's native re-entry. The stack is unchanged.
+    /// Append a table.concat handler or gsub replacement result while it
+    /// is rooted on the stack. Leave it there for the caller to pop.
+    /// Keep the rendering scratch out of frames live across native re-entry.
     #[inline(never)]
-    pub(crate) fn append_gsub_result_top(
-        &self,
+    pub(crate) fn concat_append_top(
+        &mut self,
         out: &mut Vec<u8>,
-    ) -> Result<std::result::Result<bool, super::LuaType>> {
+    ) -> Result<std::result::Result<(), super::LuaType>> {
         let val = self.at_index(-1)?;
         self.append_concat_value(val, out)
     }
@@ -929,22 +912,21 @@ impl State {
         }
     }
 
-    /// Appends `table.concat`'s rendering of `val` to `out`: a string's bytes
-    /// straight from the pool, a number through `number_to_text`, with no
-    /// owned copy in between; `Ok(true)` reports a number rendered, which the
-    /// caller charges. Any other type comes back as `Err(type)` for
-    /// the caller's invalid-value error; the output-size limit is checked
-    /// before anything is appended. Neither allocates on the heap nor
-    /// collects, so a raw-read element needs no rooting.
+    /// Borrow strings from the pool and admit each numeric conversion
+    /// before checking output growth. A size refusal keeps the conversion
+    /// charge. Return other types to the caller for its own diagnostic.
+    /// Neither path allocates on the Lua heap or collects, so a raw read
+    /// needs no rooting.
     fn append_concat_value(
-        &self,
+        &mut self,
         val: Val,
         out: &mut Vec<u8>,
-    ) -> Result<std::result::Result<bool, super::LuaType>> {
+    ) -> Result<std::result::Result<(), super::LuaType>> {
         let text;
         let bytes: &[u8] = match val.kind() {
             ValKind::Str(s) => self.heap.get_string(s),
             ValKind::Num(n) => {
+                self.charge(Charge::NumberToText, 1)?;
                 text = crate::number_text::number_to_text(n);
                 text.as_bytes()
             }
@@ -953,7 +935,7 @@ impl State {
         let next = crate::limits::checked_string_growth(out.len(), bytes.len())?;
         out.reserve(next - out.len());
         out.extend_from_slice(bytes);
-        Ok(Ok(val.as_num().is_some()))
+        Ok(Ok(()))
     }
 
     /// Push the `__len` call window `[handler, val, val]` after one

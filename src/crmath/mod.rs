@@ -470,6 +470,32 @@ pub(crate) fn soft_fma(a: f64, b: f64, c: f64) -> f64 {
     f64::from_bits(sign | encoded as u64)
 }
 
+/// Round a normalised wide significand (or zero) to binary64, nearest even.
+/// `ex` is the exponent of the leading bit of `hi`. Only the presence of
+/// nonzero bits below this limb matters, even at full binary64 precision.
+fn round_wide(hi: u64, tail_nonzero: bool, ex: i64, sgn: u64) -> f64 {
+    let sign = sgn << 63;
+    if hi == 0 || ex < -1075 {
+        return from_bits(sign);
+    }
+    if ex > 1023 {
+        return from_bits(sign | f64::INFINITY.to_bits());
+    }
+
+    // The guard bit moves from bit 10 to bit 63 at half a minimum
+    // subnormal. Only bits strictly below it contribute to sticky.
+    let guard = 10 + (-1022 - ex).max(0);
+    let head = hi >> guard;
+    let sticky = hi & ((1u64 << guard) - 1) != 0 || tail_nonzero;
+    let kept = head >> 1;
+    let up = head & 1 != 0 && (sticky || kept & 1 != 0);
+
+    // For normals the leading bit supplies one exponent unit. Addition
+    // carries into the smallest normal and from maximum finite to infinity.
+    let base = ((ex + 1022).max(0) as u64) << 52;
+    from_bits(sign | (base + kept + u64::from(up)))
+}
+
 /// Round to the nearest integer, ties to even, for finite `x`.
 ///
 /// Values of magnitude 2^52 and above are already integers. Below that,

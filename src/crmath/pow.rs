@@ -130,74 +130,10 @@ macro_rules! kernel {
             if a.sgn != 0 { r.wrapping_neg() } else { r }
         }
 
-        /// Round `a` to binary64 when it lies in the subnormal range.
-        $(#[$feature])*
-        fn dint_tod_subnormal(a: &Dint) -> f64 {
-            let ex = (-(1011 + a.ex)) as u64; // ex >= 12
-            if ex >= 64 {
-                // All bits disappear: |a| < 2^-1074.
-                let rb = a.hi >> 63; // only used when ex = 64
-                let sb = (a.hi << 1) | a.lo;
-                let ret = if ex > 64 || rb == 0 || sb == 0 {
-                    0.0
-                } else {
-                    h!("0x1p-1074")
-                };
-                return if a.sgn != 0 { -ret } else { ret };
-            }
-            let mut hi = a.hi >> ex;
-            let rb = (a.hi >> (ex - 1)) & 0x1; // round bit
-            let sb = u64::from((a.hi << (65 - ex)) != 0 || a.lo != 0); // sticky bit
-            hi += if sb != 0 { rb } else { hi & rb };
-            // hi <= 2^52 holds the low bits of the result; a carry into 2^52 is the
-            // smallest normal number, which is what the encoding gives.
-            from_bits(hi | (a.sgn << 63))
-        }
-
         /// Round to binary64, nearest even.
         $(#[$feature])*
         fn dint_tod(a: &Dint) -> f64 {
-            if a.ex < -1022 {
-                return dint_tod_subnormal(a);
-            }
-            let mut r = from_bits((a.hi >> 11) | (0x3ffu64 << 52));
-            let mut rd = 0.0;
-            if (a.hi >> 10) & 0x1 != 0 {
-                rd += h!("0x1p-53");
-            }
-            if a.hi & 0x3ff != 0 || a.lo != 0 {
-                rd += h!("0x1p-54");
-            }
-            if a.sgn != 0 {
-                rd = -rd;
-            }
-            r = from_bits(bits(r) | (a.sgn << 63));
-            r += rd;
-            let e;
-            if a.ex > -1023 {
-                if a.ex > 1023 {
-                    if a.ex == 1024 {
-                        r *= 2.0;
-                        e = h!("0x1p+1023");
-                    } else {
-                        r = if a.sgn != 0 { -f64::MAX } else { f64::MAX };
-                        e = f64::MAX;
-                    }
-                } else {
-                    e = from_bits(((a.ex.wrapping_add(1023) as u64) & 0x7ff) << 52);
-                }
-            } else if a.ex < -1074 {
-                if a.ex == -1075 {
-                    r *= 0.5;
-                    e = h!("0x1p-1074");
-                } else {
-                    r = h!("0x1p-1074");
-                    e = h!("0x1p-1074");
-                }
-            } else {
-                e = from_bits(1u64 << (a.ex + 1074));
-            }
-            r * e
+            crate::crmath::round_wide(a.hi, a.lo != 0, a.ex, a.sgn)
         }
 
         /************************ approximations of exp(z) ***************************/
@@ -959,6 +895,49 @@ macro_rules! kernel {
                 assert!(near_rounding_boundary(0, 0, 60, 60));
                 assert!(!near_rounding_boundary(0, 0, 61, 60));
                 assert!(!near_rounding_boundary(0, u64::MAX, u64::MAX, 60));
+            }
+
+            #[test]
+            fn wide_rounding_boundaries() {
+                for sgn in [0, 1] {
+                    let check = |ex, hh, hl, lh, ll, magnitude| {
+                        let expected = magnitude | (sgn << 63);
+                        let q = Qint { hh, hl, lh, ll, ex, sgn };
+                        assert_eq!(qint_tod(&q).to_bits(), expected, "{q:?}");
+                        let d = Dint { hi: hh, lo: hl | lh | ll, ex, sgn };
+                        assert_eq!(dint_tod(&d).to_bits(), expected, "{d:?}");
+                    };
+
+                    // First and last midpoint in each binade on the 2^-1074
+                    // grid, including the smallest normal binade. At the last
+                    // midpoint an odd retained integer carries into the next.
+                    let top = 1u64 << 63;
+                    for shift in 11..=63 {
+                        let ex = -1011 - shift;
+                        let half = 1u64 << (shift - 1);
+                        let first = top >> shift;
+                        let max = u64::MAX;
+                        let last_mid = max - (half - 1);
+                        for (mid, lower) in [(top + half, first), (last_mid, 2 * first - 1)] {
+                            check(ex, mid - 1, max, max, max, lower);
+                            check(ex, mid, 0, 0, 0, lower + (lower & 1));
+                            check(ex, mid, 0, 0, 1, lower + 1);
+                            check(ex, mid, 0, 1, 0, lower + 1);
+                            check(ex, mid, 1, 0, 0, lower + 1);
+                            check(ex, mid + 1, 0, 0, 0, lower + 1);
+                        }
+                    }
+                    check(-1073, 0xb000000000000000, 0, 0, 0, 3);
+                    check(-1076, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0);
+                    check(-1075, top, 0, 0, 0, 0);
+                    check(-1075, top, 0, 0, 1, 1);
+                    check(-1075, top + 1, 0, 0, 0, 1);
+                    let inf = f64::INFINITY.to_bits();
+                    check(0, top + 0x400, 0, 0, 0, 1.0f64.to_bits());
+                    check(1023, u64::MAX - 0x400, u64::MAX, u64::MAX, u64::MAX, inf - 1);
+                    check(1023, u64::MAX - 0x3ff, 0, 0, 0, inf);
+                    check(1024, top, 0, 0, 0, inf);
+                }
             }
 
             #[test]

@@ -1,7 +1,7 @@
 //! `State::open_libs` is all-or-nothing against the snapshot function registry.
 
 use dellingr::error::ErrorKind;
-use dellingr::{LuaType, State};
+use dellingr::{DefaultCallbacks, LoadError, LuaType, SnapshotError, State};
 
 use crate::support;
 
@@ -111,5 +111,74 @@ fn reopening_libraries_accepts_existing_stdlib_registrations() {
     support::run(
         &mut state,
         "if old_print ~= print or old_next ~= next then error('reopen changed identity') end",
+    );
+}
+
+#[test]
+fn raw_load_refuses_libraries_only_during_setup() {
+    let save = State::raw().save_state().unwrap();
+    let result = State::load_state(&save.bytes, Box::new(DefaultCallbacks), State::open_libs);
+    assert!(matches!(
+        result,
+        Err(LoadError::Setup(error)) if matches!(error.kind(), ErrorKind::OpenLibsInRawLoadSetup)
+    ));
+
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        let heap = state.heap_size();
+        state.seal_globals();
+        let error = state.open_libs().expect_err("the save requires raw setup");
+        assert!(matches!(error.kind(), ErrorKind::OpenLibsInRawLoadSetup));
+        assert_eq!(state.heap_size(), heap);
+        assert_eq!(state.get_top(), 0);
+        assert_eq!(state.registered_rust_fn("print"), None);
+        support::no_setup(state)
+    })
+    .unwrap();
+    assert_eq!(loaded.save_state().unwrap().bytes, save.bytes);
+    assert_eq!(global_type(&mut loaded, "_G"), LuaType::Nil);
+    loaded.open_libs().unwrap();
+    support::run(
+        &mut loaded,
+        "if getmetatable(_G) ~= false then error('unprotected globals') end",
+    );
+}
+
+#[test]
+fn raw_load_cannot_resolve_host_print_to_the_catalog() {
+    let mut original = State::raw();
+    original
+        .set_global_named_rust_fn("alias", "print", host_print)
+        .unwrap();
+    let save = original.save_state().unwrap();
+    let result = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        state.open_libs().expect_err("the save requires raw setup");
+        support::no_setup(state)
+    });
+    assert!(matches!(
+        result,
+        Err(LoadError::Snapshot(SnapshotError::UnknownFunction(id))) if id == "print"
+    ));
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        state.open_libs().expect_err("the save requires raw setup");
+        state
+            .register_rust_fn("print", "alias", host_print)
+            .map(drop)
+    })
+    .unwrap();
+    assert_eq!(global_type(&mut loaded, "alias"), LuaType::Function);
+    assert_eq!(global_type(&mut loaded, "print"), LuaType::Nil);
+}
+
+#[test]
+fn standard_load_allows_repeated_library_setup() {
+    let save = State::new().save_state().unwrap();
+    let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+        state.open_libs()?;
+        state.open_libs()
+    })
+    .unwrap();
+    support::run(
+        &mut loaded,
+        "if getmetatable(_G) ~= false or _G.print ~= print then error('bad globals') end",
     );
 }

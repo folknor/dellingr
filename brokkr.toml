@@ -221,8 +221,9 @@ curated = true
 # `HitMode::required()` (the cache-hit tests do), so every other library test
 # also passes on the miss path, plus the corpus differential, which runs each
 # example with hits on and off and compares, for the chunk and a continuation
-# call of its `_bench`, prints, cost, errors, returned values and the saved
-# bytes after each. `snapshot` is required for those saves (the differential's
+# call of its `_bench`, host events, charge sites and totals, errors, returns
+# and saves. The miss arm also disables numeric regions and leaves via the
+# shared `cost-fold-cap` controls. `snapshot` is required for saves (the
 # save floors fail without it) and also runs the snapshot library tests on the
 # miss path. A cache test that asserts a hit without the guard fails here. The
 # feature is debug-only (compile_error) and appears in no other shape.
@@ -242,8 +243,7 @@ curated = true
 # at a time) and uncapped over a sweep of budgets and cost models, plus a
 # program whose Rust callback resets the budget mid-run, and compares prints,
 # cost, errors and the accepted charge sites. The feature is debug-only
-# (compile_error) and appears in no other shape; this shape runs only the
-# differentials from the integration crate.
+# (compile_error). The numeric-paths lane shares its test instrumentation.
 [[check]]
 name = "cost-fold-cap-differential"
 profile = "dev"
@@ -255,6 +255,20 @@ only = [
     "cost::cost_fold_cap::corpus_cost_fold_cap_differential",
     "cost::cost_fold_cap::mid_run_budget_reset_fold_cap_differential",
 ]
+curated = true
+
+# Run the numeric sweeps on identical bytecode, observing actual path
+# selection. No fold cap is installed. As in the ordinary corpus lanes,
+# each test owns its State and the controls are thread-local.
+[[check]]
+name = "numeric-paths"
+profile = "dev"
+profile_required = true
+features = ["cost-fold-cap"]
+tests = ["integration"]
+lib_tests = false
+only = ["runtime::numeric_loop_execution::"]
+parallel = { budget = "cores" }
 curated = true
 
 # Observe inventory edges in a dedicated debug build. Instrumented frames do
@@ -344,7 +358,7 @@ debug = false
 [test]
 default_package = "dellingr"
 # Without a per-sweep profile, this selects the dev profile by default for
-# focused tests; explicit profile flags take precedence. The four debug-only
+# focused tests; explicit profile flags take precedence. The debug-only
 # sweeps (their features are compile_error without debug assertions) pin
 # `profile = "dev"` with `profile_required`, so `brokkr test --release` skips
 # them instead of failing to build them.

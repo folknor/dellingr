@@ -1,7 +1,7 @@
 //! Host error callback behavior at host initiated call boundaries.
 
 use dellingr::error::{Error, ErrorKind, ErrorValue, LibraryError};
-use dellingr::{ArgCount, RetCount, State};
+use dellingr::{ArgCount, HostCallbacks, RetCount, State};
 
 use crate::support::PushNewRustFn;
 use crate::support::{self, Recorder, stack};
@@ -212,11 +212,14 @@ fn host_supplied_trace_does_not_suppress_notification() {
             .expect("callback fits");
         if through_lua {
             state.set_global("fail").unwrap();
-            support::load(&mut state, "fail()");
+            let program = dellingr::Program::compile("fail()", Some(b"outer.lua")).unwrap();
+            state.load(&program).unwrap();
         }
         let error = state
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect_err("callback fails");
+        assert_eq!(error.source_name(), None);
+        assert_eq!(error.line_num(), 0);
         assert_eq!(
             error.stack_trace()[0].source.as_deref(),
             Some(b"host-source".as_slice())
@@ -319,17 +322,28 @@ fn return_saved_error(state: &mut State) -> dellingr::Result<u8> {
 fn returning_the_same_error_value_preserves_reporting_state() {
     let (mut state, recorder) = Recorder::state();
     state.push_new_rust_fn(fail_fn).expect("callback fits");
-    let error = state
+    let mut error = state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
         .expect_err("first call fails");
-    state.set_user_data(Some(error));
-    state
-        .push_new_rust_fn(return_saved_error)
-        .expect("callback fits");
-    let _error = state
-        .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-        .expect_err("second call returns the same error");
-    assert_eq!(recorder.error_count(), 1);
+    let first = error.to_string();
+    for through_lua in [false, true] {
+        state.set_user_data(Some(error));
+        state.push_new_rust_fn(return_saved_error).unwrap();
+        if through_lua {
+            state.set_global("rethrow").unwrap();
+            let program = dellingr::Program::compile("\n\nrethrow()", Some(b"outer.lua")).unwrap();
+            state.load(&program).unwrap();
+        }
+        error = state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+            .expect_err("the callback returns the same error");
+        assert_eq!(error.source_name(), None);
+        assert_eq!((error.line_num(), error.column()), (0, 0));
+        assert!(error.stack_trace().is_empty());
+        assert!(error.vm_fault().is_none());
+        assert_eq!(error.to_string(), first);
+    }
+    assert_eq!(recorder.errors(), vec![first]);
 }
 
 #[test]
@@ -783,37 +797,136 @@ fn compile_oversized_name(_state: &mut State) -> dellingr::Result<u8> {
     dellingr::Program::compile("return", Some(&name)).map(|_| 0)
 }
 
+/// Check the structured fields at notification and again on return. Display
+/// alone cannot expose an unrelated source name beside a host position.
+#[derive(Clone, Copy)]
+struct ExpectedSite {
+    source: Option<&'static [u8]>,
+    line: u32,
+    column: u32,
+    caller: Option<&'static [u8]>,
+    prefix: &'static str,
+}
+
+impl ExpectedSite {
+    fn check(self, error: &Error) {
+        assert_eq!(error.source_name(), self.source);
+        assert_eq!((error.line_num(), error.column()), (self.line, self.column));
+        assert!(error.vm_fault().is_none());
+        assert_eq!(error.stack_trace().len(), 1);
+        let frame = &error.stack_trace()[0];
+        assert_eq!(frame.source.as_deref(), self.caller);
+        assert_eq!(frame.line, 3);
+        assert!(error.to_string().starts_with(self.prefix), "{error}");
+    }
+
+    fn run(self, callback: dellingr::RustFunc) -> Error {
+        let recorder = Recorder::default();
+        let mut state = State::builder()
+            .callbacks(Box::new(CheckReport(self, recorder.clone())))
+            .build();
+        state.push_new_rust_fn(callback).expect("callback fits");
+        state.set_global("child").unwrap();
+        let program =
+            dellingr::Program::compile("\n\nchild()", self.caller).expect("outer compiles");
+        state.load(&program).expect("outer loads");
+        let error = state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+            .expect_err("the callback fails");
+        self.check(&error);
+        assert_eq!(recorder.errors(), vec![error.to_string()]);
+        error
+    }
+}
+
+struct CheckReport(ExpectedSite, Recorder);
+
+impl HostCallbacks for CheckReport {
+    fn on_print(&mut self, _source: Option<&[u8]>, _line: u32, _message: &[u8]) {}
+
+    fn on_error(&mut self, error: &Error) {
+        self.0.check(error);
+        self.1.on_error(error);
+    }
+}
+
+const UNLOCATED: ExpectedSite = ExpectedSite {
+    source: None,
+    line: 0,
+    column: 0,
+    caller: Some(b"outer.lua"),
+    prefix: "",
+};
+
+#[test]
+fn host_position_stays_separate_from_lua_caller() {
+    fn fail_at<const LINE: u32>(_state: &mut State) -> dellingr::Result<u8> {
+        Err(Error::new(
+            ErrorKind::HostError("bad config".into()),
+            LINE,
+            7,
+        ))
+    }
+
+    let host = ExpectedSite {
+        line: 500,
+        column: 7,
+        prefix: "outer.lua:3: bad config",
+        ..UNLOCATED
+    };
+    host.run(fail_at::<500>);
+    ExpectedSite { line: 0, ..host }.run(fail_at::<0>);
+    ExpectedSite {
+        line: 3,
+        caller: None,
+        prefix: "3: bad config",
+        ..host
+    }
+    .run(fail_at::<3>);
+    ExpectedSite {
+        source: Some(b"outer.lua"),
+        line: 3,
+        prefix: "outer.lua:3: host callback failed",
+        ..UNLOCATED
+    }
+    .run(fail_fn);
+}
+
 /// A compile error returned through a callback keeps the rejected source's
 /// location as its diagnostic, absent parts included, and gains only the
 /// caller's traceback.
 #[test]
 fn compile_error_through_callback_keeps_rejected_source_location() {
-    let cases: [(dellingr::RustFunc, &str); 3] = [
-        (compile_named_child, "child.lua:1:7:"),
-        (compile_unnamed_child, "1:7:"),
-        (compile_oversized_name, "source name size "),
-    ];
-    for (callback, prefix) in cases {
-        let (mut state, recorder) = Recorder::state();
-        state.push_new_rust_fn(callback).expect("callback fits");
-        state.set_global("child").unwrap();
-        let program =
-            dellingr::Program::compile("local a = 1\nlocal b = 2\nchild()", Some(b"outer.lua"))
-                .expect("outer compiles");
-        state.load(&program).expect("outer loads");
-        let error = state
-            .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-            .expect_err("the child compile fails");
-        let text = error.to_string();
-        assert!(text.starts_with(prefix), "{text}");
-        assert_eq!(
-            error.stack_trace()[0].source.as_deref(),
-            Some(b"outer.lua".as_slice())
-        );
-        assert_eq!(error.stack_trace()[0].line, 3);
-        if prefix != "child.lua:1:7:" {
-            assert_eq!(error.source_name(), None);
-        }
-        assert_eq!(recorder.errors(), vec![text]);
+    let child = ExpectedSite {
+        source: Some(b"child.lua"),
+        line: 1,
+        column: 7,
+        prefix: "child.lua:1:7:",
+        ..UNLOCATED
+    };
+    child.run(compile_named_child);
+    ExpectedSite {
+        source: None,
+        prefix: "1:7:",
+        ..child
     }
+    .run(compile_unnamed_child);
+    ExpectedSite {
+        prefix: "source name size ",
+        ..UNLOCATED
+    }
+    .run(compile_oversized_name);
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn check_float_refusal(callback: dellingr::RustFunc) {
+    let error = ExpectedSite {
+        prefix: "unsupported floating-point environment",
+        ..UNLOCATED
+    }
+    .run(callback);
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::UnsupportedFloatEnvironment(_)
+    ));
 }

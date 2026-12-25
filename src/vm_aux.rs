@@ -130,6 +130,10 @@ impl State {
 
     /// Opens all standard Lua libraries.
     ///
+    /// With snapshots enabled, opening libraries during setup for a raw
+    /// save fails with [`ErrorKind::OpenLibsInRawLoadSetup`] before
+    /// changing any state.
+    ///
     /// Refused inside [`State::with_restricted_env`] with
     /// [`ErrorKind::OpenLibsInRestrictedEnv`] before changing any state.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -146,6 +150,13 @@ impl State {
     pub(crate) fn open_libs_unchecked(&mut self) -> Result<()> {
         if self.in_restricted_env() {
             return Err(self.error(ErrorKind::OpenLibsInRestrictedEnv));
+        }
+        // Setup-only globals survive restore, but the saved metatable wins.
+        // Installing the catalog here would both expose an unprotected _G
+        // and let a library function claim a saved host function's id.
+        #[cfg(feature = "snapshot")]
+        if self.in_raw_load_setup() {
+            return Err(self.error(ErrorKind::OpenLibsInRawLoadSetup));
         }
         lua_std::open_libs(self)?;
         self.capture_env_tables();

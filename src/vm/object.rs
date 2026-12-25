@@ -611,11 +611,12 @@ pub(crate) struct GcHeap {
     /// The table whose mutation `watched_epoch` counts: the global table,
     /// once the State has one (`watch`).
     watched: TablePtr,
-    /// Advances on every mutable access to `watched` through `get_mut`, the
-    /// one mutable route to an object, so an unchanged epoch proves the
-    /// object unchanged without reaching it through the slot map, except for
-    /// the stores `watched_table_unmarked` admits. The builtin mirror
-    /// (`GlobalEnv`) is validated by it.
+    /// Validates builtin values in the `GlobalEnv` mirror. For the watched
+    /// table, `table_mut` bumps this on handout and `overwrite_live_slot`
+    /// and `overwrite_cached_slot` bump it on reaching the store. The two
+    /// global store paths (`edit_watched_unmarked` and `store_watched_probe`)
+    /// rely on the caller to bump it before a possible builtin write.
+    /// Other global writes can move slots without changing builtin values.
     watched_epoch: u64,
     /// The route epoch and the `__index` name it classifies by. The epoch
     /// advances, clearing the table's `on_route` bit, when a write that may
@@ -623,11 +624,12 @@ pub(crate) struct GcHeap {
     /// `TableEditor` but a live non-`__index` overwrite (the editor
     /// classifies each one) and any `as_table` handout. The cached global
     /// store (`store_watched_probe`) refuses a marked table, and
-    /// `overwrite_live_slot` is the caller-proven overwrite, so neither moves
-    /// it. An inherited-route cache entry records the epoch after marking
-    /// every table its route read, so an unchanged epoch proves none of them
-    /// changed. It saturates at `ROUTE_EPOCH_DISABLED`, where no route fills
-    /// or hits: a wrapped epoch could match a stale entry.
+    /// both slot overwrite helpers require a caller-proven non-`__index`
+    /// key, so none of these stores moves it. An inherited-route cache entry
+    /// records the epoch after marking every table its route read. An
+    /// unchanged epoch proves the route still holds. It saturates at
+    /// `ROUTE_EPOCH_DISABLED`, where no route fills or hits: a wrapped epoch
+    /// could match a stale entry.
     routes: RouteState,
     /// Collections left before the next one clears runtime cache entries
     /// naming freed objects (`GcHeap::runtime_cache_prune_due`).

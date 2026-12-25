@@ -6,14 +6,15 @@
 //! runs phases on one `State`:
 //!   - parse   `Program::compile` plus `State::load` (parser and codegen)
 //!   - setup   top-level chunk run (registers `_bench`, builds fixtures)
-//!   - cold    first `_bench` invocation
+//!   - cold    first post-setup `_bench` call, including result delivery.
+//!     Its finite numeric result is validated after COLD and reported as
+//!     `cold_result` for comparison across iterations and commits.
 //!   - warm    N further invocations on the same State, controlled by
 //!     `--iterations N`
 //!
 //! A script carrying the line `-- Harness host: records` gets the host
 //! function `_host_decode` installed as a global before the parse phase, so
-//! a workload can drive host callbacks reading its tables; every other
-//! script runs on a plain `State::new()`.
+//! a workload can drive host callbacks reading its tables.
 //!
 //! `--meter finite` gives the measured State a finite budget it never
 //! reaches, so the run takes the production meter path a game's budgeted
@@ -25,11 +26,13 @@
 //! instead (the `host` and `snapshot` benches): no `_bench`; its top level
 //! runs once as the fixture and sets a `count` global, then the kind's
 //! driver performs `count` host operations (`ScenarioKind` lists them),
-//! calls the file's optional `verify`, and prints KVs and a
-//! `host/<stem>: <count>: true` line.
+//! calls the file's `verify` when present, and prints KVs and a
+//! `host/<stem>: <count>: true` line. The records driver installs `_update`
+//! before setup and requires a verifier for its sum and field writes.
 //!
 //! A script path is required and is resolved from the caller's working
-//! directory. brokkr passes the bound workload's pinned file path.
+//! directory. Arguments must be UTF-8 without CR or LF for the line-based
+//! report. brokkr passes the bound workload's pinned file path.
 //!
 //! Output:
 //!   - KV pairs on stderr for phase timings and heap/object brackets, which
@@ -65,7 +68,13 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{Duration, Instant};
 
-use dellingr::{ArgCount, FieldName, LuaType, Program, RetCount, State};
+use dellingr::{ArgCount, LuaType, Program, RetCount, State};
+
+#[path = "../../bench/scenario.rs"]
+mod scenario;
+#[cfg(feature = "snapshot")]
+use scenario::save_bytes;
+use scenario::{Prepared, ScenarioKind, chunk_name, preflight, scenario_kind};
 
 // Install the counting allocator in this instrumented binary so
 // hotpath-alloc runs observe allocation traffic. Without it, allocations use
@@ -242,20 +251,31 @@ struct Args {
     meter: Meter,
 }
 
-fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+fn parse_args_from(
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> Result<Args, String> {
     let mut positional: Option<String> = None;
     let mut iterations = DEFAULT_ITERATIONS;
     let mut meter = Meter::Count;
 
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    let mut args = args.into_iter().map(|arg| {
+        let arg = arg
+            .into()
+            .into_string()
+            .map_err(|_| "arguments must be UTF-8")?;
+        if arg.contains(['\r', '\n']) {
+            return Err("arguments cannot contain line breaks");
+        }
+        Ok(arg)
+    });
+    while let Some(arg) = args.next().transpose()? {
         if arg == "--iterations" {
-            match args.next().map(|v| v.parse::<u32>()) {
+            match args.next().transpose()?.map(|v| v.parse::<u32>()) {
                 Some(Ok(n)) if n > 0 => iterations = n,
                 _ => return Err("--iterations requires a positive integer".to_owned()),
             }
         } else if arg == "--meter" {
-            meter = match args.next().as_deref() {
+            meter = match args.next().transpose()?.as_deref() {
                 Some("count") => Meter::Count,
                 Some("finite") => Meter::Finite,
                 _ => return Err("--meter requires `count` or `finite`".to_owned()),
@@ -277,11 +297,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
 }
 
 fn parse_args() -> Result<Args, String> {
-    parse_args_from(env::args().skip(1))
-}
-
-fn chunk_name(script_path: &Path) -> &[u8] {
-    script_path.as_os_str().as_encoded_bytes()
+    parse_args_from(env::args_os().skip(1))
 }
 
 struct Metric {
@@ -313,6 +329,7 @@ struct RunMetrics<'a> {
     parse_us: u128,
     cold_call_us: u128,
     cold_cost: u64,
+    cold_result: f64,
     warm_iterations: u32,
     warm_avg_us: f64,
     warm_avg_cost: u64,
@@ -332,6 +349,7 @@ fn run_metrics(run: &RunMetrics<'_>) -> Vec<Metric> {
         integer_metric("parse_us", run.parse_us, None),
         integer_metric("cold_call_us", run.cold_call_us, None),
         integer_metric("cold_cost", u128::from(run.cold_cost), None),
+        text_metric("cold_result", run.cold_result.to_string()),
         integer_metric(
             "warm_iterations",
             u128::from(run.warm_iterations),
@@ -417,26 +435,8 @@ fn wants_host_records(source: &[u8]) -> bool {
         .any(|line| line.trim_ascii_end() == HOST_RECORDS_DIRECTIVE)
 }
 
-/// The fields `_host_decode` reads, one descriptor per field: the way a
-/// host decodes the same fields of many records.
-static X: FieldName = FieldName::new("x");
-static Y: FieldName = FieldName::new("y");
-static VX: FieldName = FieldName::new("vx");
-static VY: FieldName = FieldName::new("vy");
-static HP: FieldName = FieldName::new("hp");
-static PLAYER: FieldName = FieldName::new("player");
-static KIND: FieldName = FieldName::new("kind");
-static ALIVE: FieldName = FieldName::new("alive");
-
-/// `_host_decode(e)`: the host side of a record-decoding workload. Reads
-/// eight own fields of the entity table in one `State::raw_fields` batch
-/// through `FieldName` descriptors and returns the sum the workload's Lua fallback
-/// computes.
 fn host_decode(state: &mut State) -> dellingr::Result<u8> {
-    let (x, y, vx, vy, hp, player, kind, alive): (f64, f64, f64, f64, f64, u32, &str, bool) =
-        state.raw_fields(1, (&X, &Y, &VX, &VY, &HP, &PLAYER, &KIND, &ALIVE))?;
-    let kind_len = kind.len() as f64;
-    let sum = x + y + vx + vy + hp + f64::from(player) + kind_len + f64::from(u8::from(alive));
+    let (sum, _) = scenario::decode(state)?;
     state.push_number(sum)?;
     Ok(1)
 }
@@ -499,141 +499,6 @@ fn run_warm_block(
     Ok(block_start.elapsed())
 }
 
-/// The line prefix that makes a file a Rust-driven scenario rather than a
-/// `_bench` workload: `-- Harness scenario: <kind>`, exactly one whole line.
-const SCENARIO_DIRECTIVE: &str = "-- Harness scenario: ";
-/// Upper bound on a scenario's `count`, so a typo cannot run for days and
-/// the count converts to `u32` and `f64` exactly.
-const MAX_SCENARIO_COUNT: u32 = 100_000_000;
-
-/// What a scenario's driver does with `count` operations after the file's
-/// top level has run. A kind's name is part of the measurement's identity:
-/// a stored run pairs with another only through the pinned file, so a
-/// change to what a kind does is a new kind name, never an edit under the
-/// old one (an older binary would run the old work under the same name).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScenarioKind {
-    /// `State::new()` then drop: construction and teardown of a standard
-    /// State.
-    StateNew,
-    /// `Program::compile` of the `source` string the file built, dropping
-    /// each Program: parse and codegen without `State::load`.
-    Compile,
-    /// The file's `chunk_source` compiled `chunks` times as distinct
-    /// Programs and run once each (each roots a closure), then `count`
-    /// explicit full collections with automatic collection off: the
-    /// per-collection work proportional to retained runtimes.
-    ManyChunks,
-    /// `State::invoke(&step, (i, 0.5))` returning one number.
-    InvokeTyped,
-    /// The stack sequence for the same call: push two numbers,
-    /// `call_anchor`, `to_number`, `pop`.
-    InvokeStack,
-    /// `State::save_state` of the graph the file built, retaining the
-    /// outputs in batches for comparison and disposal outside WARM.
-    SnapshotSave,
-    /// `State::load_state` of this build's own save of the file's graph,
-    /// dropping each restored State (teardown included).
-    SnapshotLoad,
-}
-
-const SCENARIO_KINDS: &[(&str, ScenarioKind)] = &[
-    ("state_new_v2", ScenarioKind::StateNew),
-    ("compile_v2", ScenarioKind::Compile),
-    ("many_chunks_v2", ScenarioKind::ManyChunks),
-    ("invoke_typed_v2", ScenarioKind::InvokeTyped),
-    ("invoke_stack_v2", ScenarioKind::InvokeStack),
-    ("snapshot_save_v2", ScenarioKind::SnapshotSave),
-    ("snapshot_load_v2", ScenarioKind::SnapshotLoad),
-];
-
-impl ScenarioKind {
-    fn name(self) -> &'static str {
-        SCENARIO_KINDS
-            .iter()
-            .find(|(_, kind)| *kind == self)
-            .map(|(name, _)| *name)
-            .expect("every kind is listed in SCENARIO_KINDS")
-    }
-
-    fn needs_snapshot(self) -> bool {
-        matches!(self, Self::SnapshotSave | Self::SnapshotLoad)
-    }
-}
-
-/// The scenario a file declares: `None` for an ordinary `_bench` workload,
-/// an error for a malformed or repeated directive or an unknown kind (exact
-/// match only, so a renamed kind never falls through to another driver).
-fn scenario_kind(source: &[u8]) -> Result<Option<ScenarioKind>, String> {
-    let mut found = None;
-    for line in source.split(|&b| b == b'\n') {
-        let line = line.trim_ascii_end();
-        let Some(name) = line.strip_prefix(SCENARIO_DIRECTIVE.as_bytes()) else {
-            continue;
-        };
-        if found.is_some() {
-            return Err("a scenario file declares one `-- Harness scenario:` line".to_owned());
-        }
-        let name =
-            std::str::from_utf8(name).map_err(|_| "the scenario kind is not UTF-8".to_owned())?;
-        let kind = SCENARIO_KINDS
-            .iter()
-            .find(|(known, _)| *known == name)
-            .map(|(_, kind)| *kind)
-            .ok_or_else(|| format!("unknown scenario kind `{name}`"))?;
-        found = Some(kind);
-    }
-    Ok(found)
-}
-
-/// Reads and clears the file's `count` global: a positive integer no larger
-/// than `MAX_SCENARIO_COUNT`. Clearing it keeps the scale dial out of any
-/// snapshot the scenario takes.
-fn take_count(state: &mut State) -> Result<u32, String> {
-    state.get_global("count").map_err(|e| e.to_string())?;
-    let value = state
-        .to_number(-1)
-        .map_err(|_| "a scenario file sets a numeric global `count`".to_owned())?;
-    state.pop(1).map_err(|e| e.to_string())?;
-    if !(value >= 1.0 && value <= f64::from(MAX_SCENARIO_COUNT) && value.fract() == 0.0) {
-        return Err(format!(
-            "`count` must be an integer from 1 to {MAX_SCENARIO_COUNT}, got {value}"
-        ));
-    }
-    state.push_nil().map_err(|e| e.to_string())?;
-    state.set_global("count").map_err(|e| e.to_string())?;
-    Ok(value as u32)
-}
-
-fn global_bytes(state: &mut State, name: &str) -> Result<Vec<u8>, String> {
-    state.get_global(name).map_err(|e| e.to_string())?;
-    let bytes = state
-        .to_bytes(-1)
-        .map(<[u8]>::to_vec)
-        .map_err(|_| format!("this scenario needs a string global `{name}`"))?;
-    state.pop(1).map_err(|e| e.to_string())?;
-    Ok(bytes)
-}
-
-fn global_count(state: &mut State, name: &str) -> Result<u32, String> {
-    state.get_global(name).map_err(|e| e.to_string())?;
-    let value = state
-        .to_number(-1)
-        .map_err(|_| format!("this scenario needs a numeric global `{name}`"))?;
-    state.pop(1).map_err(|e| e.to_string())?;
-    if !(value >= 1.0 && value <= f64::from(MAX_SCENARIO_COUNT) && value.fract() == 0.0) {
-        return Err(format!("`{name}` must be a positive integer, got {value}"));
-    }
-    Ok(value as u32)
-}
-
-fn anchored_function(state: &mut State, name: &str) -> Result<dellingr::Anchor, String> {
-    state.get_global(name).map_err(|e| e.to_string())?;
-    state
-        .anchor_function()
-        .map_err(|_| format!("this scenario needs a global function `{name}`"))
-}
-
 /// Calls the file's `verify` function when it defines one, after setting
 /// the global `result` the driver computed (nil when it computed none). A
 /// verify that errors fails the run. A restore must retain a verifier
@@ -658,16 +523,6 @@ fn run_verify(state: &mut State, result: Option<f64>, required: bool) -> Result<
         .map_err(|e| format!("verify failed: {e}"))
 }
 
-/// Runs the chunk's top level: the scenario's fixture.
-fn run_scenario_setup(state: &mut State, source: &[u8], script_path: &Path) -> Result<(), String> {
-    let program = Program::compile(source, Some(chunk_name(script_path)))
-        .map_err(|e| format!("parse error: {e}"))?;
-    state.load(&program).map_err(|e| e.to_string())?;
-    state
-        .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-        .map_err(|e| format!("setup error: {e}"))
-}
-
 /// Both clocks bracket the same work. FIFO writes can stall, so only
 /// sidecar timestamps can include the cost of writing the START marker.
 fn timed_phase<T>(
@@ -685,79 +540,6 @@ fn timed_phase<T>(
 
 const SETUP: (&str, &str) = ("SETUP_START", "SETUP_END");
 const WARM: (&str, &str) = ("WARM_START", "WARM_END");
-
-enum Prepared {
-    StateNew,
-    Compile(Vec<u8>),
-    ManyChunks(u32),
-    Invoke {
-        step: dellingr::Anchor,
-        height: usize,
-        typed: bool,
-    },
-    #[cfg(feature = "snapshot")]
-    Snapshot {
-        bytes: Vec<u8>,
-        verify: bool,
-        save: bool,
-    },
-}
-
-fn prepare(kind: ScenarioKind, state: &mut State) -> Result<Prepared, String> {
-    match kind {
-        ScenarioKind::StateNew => Ok(Prepared::StateNew),
-        ScenarioKind::Compile => Ok(Prepared::Compile(global_bytes(state, "source")?)),
-        ScenarioKind::ManyChunks => {
-            let chunk_source = global_bytes(state, "chunk_source")?;
-            let chunks = global_count(state, "chunks")?;
-            for _ in 0..chunks {
-                // A Program compiled on its own is a runtime of its own.
-                let program = Program::compile(&chunk_source, Some(b"scenario chunk"))
-                    .map_err(|e| format!("chunk_source does not compile: {e}"))?;
-                state.load(&program).map_err(|e| e.to_string())?;
-                state
-                    .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-                    .map_err(|e| format!("chunk error: {e}"))?;
-            }
-            // Settle: free the setup's garbage before the measured loop.
-            state.gc_collect();
-            Ok(Prepared::ManyChunks(chunks))
-        }
-        ScenarioKind::InvokeTyped | ScenarioKind::InvokeStack => Ok(Prepared::Invoke {
-            step: anchored_function(state, "step")?,
-            height: state.get_top(),
-            typed: kind == ScenarioKind::InvokeTyped,
-        }),
-        #[cfg(feature = "snapshot")]
-        ScenarioKind::SnapshotSave | ScenarioKind::SnapshotLoad => {
-            state.get_global("verify").map_err(|e| e.to_string())?;
-            let verify = state.typ(-1) != LuaType::Nil;
-            state.pop(1).map_err(|e| e.to_string())?;
-            state.gc_collect();
-            let bytes = save_bytes(state)?;
-            if bytes.is_empty() {
-                return Err("empty reference save".to_owned());
-            }
-            Ok(Prepared::Snapshot {
-                bytes,
-                verify,
-                save: kind == ScenarioKind::SnapshotSave,
-            })
-        }
-        #[cfg(not(feature = "snapshot"))]
-        ScenarioKind::SnapshotSave | ScenarioKind::SnapshotLoad => {
-            unreachable!("run_scenario refuses snapshot kinds without the snapshot feature")
-        }
-    }
-}
-
-#[cfg(feature = "snapshot")]
-fn save_bytes(state: &State) -> Result<Vec<u8>, String> {
-    state
-        .save_state()
-        .map(|save| save.bytes)
-        .map_err(|e| format!("save failed: {e}"))
-}
 
 #[cfg(feature = "snapshot")]
 fn restore(bytes: &[u8]) -> Result<Box<State>, String> {
@@ -820,6 +602,29 @@ struct ScenarioOutcome {
     extra: Vec<Metric>,
 }
 
+/// Exercise the same callback with a malformed record outside WARM.
+/// The host must recover the exact caller prefix before running verify.
+fn check_record_error(state: &mut State) -> Result<(), String> {
+    let height = state.get_top();
+    state.push_string("prefix").map_err(|e| e.to_string())?;
+    state.push_number(42.0).map_err(|e| e.to_string())?;
+    state.get_global("_update").map_err(|e| e.to_string())?;
+    state.new_table().map_err(|e| e.to_string())?;
+    let Err(error) = state.call(ArgCount::Fixed(1), RetCount::Fixed(1)) else {
+        return Err("the record callback accepted an empty record".to_owned());
+    };
+    if !matches!(error.kind(), dellingr::error::ErrorKind::ArgError(arg) if arg.field() == Some("x"))
+        || state.get_top() != height + 2
+        || state.to_bytes(-2).ok() != Some(b"prefix".as_slice())
+        || state.to_number(-1).ok() != Some(42.0)
+    {
+        return Err(format!(
+            "unexpected record failure or damaged prefix: {error}"
+        ));
+    }
+    state.pop(2).map_err(|e| e.to_string())
+}
+
 fn scenario_loop(
     prepared: &Prepared,
     state: &mut State,
@@ -847,14 +652,10 @@ fn scenario_loop(
                 Ok(())
             })?
         }
-        Prepared::Invoke {
-            step,
-            height,
-            typed,
-        } => {
+        Prepared::Invoke { step, height, kind } => {
             let (elapsed, sum) = timed_phase(marker, WARM, || {
                 let mut sum = 0.0;
-                if *typed {
+                if *kind != ScenarioKind::InvokeStack {
                     for i in 0..count {
                         let (r,): (f64,) = state
                             .invoke(step, (f64::from(i), 0.5))
@@ -879,9 +680,14 @@ fn scenario_loop(
             if state.get_top() != *height {
                 return Err("the call sequence left the stack at a different height".to_owned());
             }
+            if *kind == ScenarioKind::Records {
+                check_record_error(state)?;
+            }
             result = Some(sum);
             elapsed
         }
+        #[cfg(not(feature = "snapshot"))]
+        Prepared::SnapshotFixture => unreachable!("snapshot kinds require the snapshot build"),
         #[cfg(feature = "snapshot")]
         Prepared::Snapshot {
             bytes,
@@ -901,7 +707,14 @@ fn scenario_loop(
             return Ok(ScenarioOutcome { measured, extra });
         }
     };
-    run_verify(state, result, false)?;
+    let required = matches!(
+        prepared,
+        Prepared::Invoke {
+            kind: ScenarioKind::Records,
+            ..
+        }
+    );
+    run_verify(state, result, required)?;
     if matches!(prepared, Prepared::ManyChunks(_)) {
         extra.push(integer_metric(
             "final_object_count",
@@ -919,15 +732,8 @@ fn scenario_phases(
     path: &Path,
     marker: &mut impl FnMut(&'static str),
 ) -> Result<(Duration, u32, ScenarioOutcome), String> {
-    let (setup, (count, prepared)) = timed_phase(marker, SETUP, || {
-        if kind == ScenarioKind::ManyChunks {
-            // Keep the cache prune cadence independent of automatic GC.
-            state.gc_disable_auto();
-        }
-        run_scenario_setup(state, source, path)?;
-        let count = take_count(state)?;
-        Ok((count, prepare(kind, state)?))
-    })?;
+    let (setup, (count, prepared)) =
+        timed_phase(marker, SETUP, || preflight(kind, state, source, path))?;
     let outcome = scenario_loop(&prepared, state, count, marker)?;
     Ok((setup, count, outcome))
 }
@@ -980,6 +786,15 @@ fn run_scenario(kind: ScenarioKind, args: &Args, source: &[u8]) -> Result<(), St
     emit_metrics(&metrics);
     println!("{}", scenario_verdict(&args.script_path, count));
     Ok(())
+}
+
+fn take_result(state: &mut State) -> Result<f64, String> {
+    let value = state.to_number(-1).map_err(|e| e.to_string())?;
+    state.pop(1).map_err(|e| e.to_string())?;
+    if !value.is_finite() {
+        return Err("expected a finite number".to_owned());
+    }
+    Ok(value)
 }
 
 fn main() {
@@ -1072,12 +887,14 @@ fn main() {
     let setup_heap_bytes = state.heap_size();
     let setup_object_count = state.object_count();
 
-    // Phase 3: cold call - first invocation of `_bench`.
+    // Retain the result of the first post-footer call. Its round-trip
+    // decimal gives scripts with constant success lines a comparable verdict
+    // without another invocation or a change to the warm loop.
     require_bench(&mut state, &args.script_path, "cold");
 
     emit_marker("COLD_START");
     let cold_start = Instant::now();
-    if let Err(e) = state.call(ArgCount::Fixed(0), RetCount::Fixed(0)) {
+    if let Err(e) = state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
         eprintln!(
             "Cold `{BENCH_FUNCTION}` call error in {}: {e}",
             args.script_path.display()
@@ -1087,6 +904,16 @@ fn main() {
     let cold_call_us = cold_start.elapsed().as_micros();
     emit_marker("COLD_END");
     let cold_cost = state.cost_used() - setup_cost;
+    let cold_result = match take_result(&mut state) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "Invalid cold result in {}: {error}",
+                args.script_path.display()
+            );
+            exit(1);
+        }
+    };
 
     // Phase 4: warm calls, batched into at most MAX_WARM_BLOCKS sub-spans so
     // the sidecar sees within-process spread without flooding the FIFO.
@@ -1139,6 +966,7 @@ fn main() {
         parse_us,
         cold_call_us,
         cold_cost,
+        cold_result,
         warm_iterations: iterations,
         warm_avg_us,
         warm_avg_cost,
@@ -1155,9 +983,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Meter, RunMetrics, SCENARIO_KINDS, ScenarioKind, chunk_name, find_bench,
-        install_host_records, parse_args_from, run_metrics, scenario_kind, scenario_phases,
-        wants_host_records, write_kvs,
+        Meter, RunMetrics, ScenarioKind, chunk_name, find_bench, install_host_records,
+        parse_args_from, run_metrics, scenario_kind, scenario_phases, wants_host_records,
+        write_kvs,
     };
     use dellingr::State;
     use std::path::PathBuf;
@@ -1168,6 +996,31 @@ mod tests {
             parse_args_from(Vec::<String>::new()).err().as_deref(),
             Some("usage: dellingr-bench <script-path> [--iterations N] [--meter count|finite]")
         );
+    }
+
+    #[test]
+    fn report_arguments_are_single_line_utf8() {
+        for path in ["a\nb.lua", "a\rc.lua", "x\ncount=2"] {
+            assert!(parse_args_from([path]).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+            assert!(parse_args_from([invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn cold_results_must_be_finite_numbers() {
+        let mut state = State::new();
+        state.push_number(-32.5).expect("empty stack");
+        assert_eq!(super::take_result(&mut state).ok(), Some(-32.5));
+        assert_eq!(state.get_top(), 0);
+        state.push_number(f64::INFINITY).expect("empty stack");
+        assert!(super::take_result(&mut state).is_err());
+        state.push_boolean(false).expect("empty stack");
+        assert!(super::take_result(&mut state).is_err());
     }
 
     #[test]
@@ -1267,7 +1120,21 @@ mod tests {
             scenario_kind(b"-- Harness scenario: compile_v2\n-- Harness scenario: compile_v2\n")
                 .is_err()
         );
-        for (name, kind) in SCENARIO_KINDS {
+        for payload in [
+            "",
+            "  ",
+            "\t",
+            "compile_v2",
+            "  compile_v2",
+            " compile_v2 extra",
+        ] {
+            let bad = format!("-- Harness scenario:{payload}\nfunction _bench() end");
+            let valid = "-- Harness scenario: compile_v2";
+            assert!(scenario_kind(bad.as_bytes()).is_err());
+            assert!(scenario_kind(format!("{valid}\n{bad}").as_bytes()).is_err());
+            assert!(scenario_kind(format!("{bad}\n{valid}").as_bytes()).is_err());
+        }
+        for (name, kind) in super::scenario::SCENARIO_KINDS {
             assert_eq!(kind.name(), *name);
         }
     }
@@ -1363,6 +1230,22 @@ function step(a, b) return a * 2 + b end
 function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end end";
 
     #[test]
+    fn records_check_the_sum_writeback_and_error_prefix() {
+        let source = "count = 2
+            local t = {x=1, y=2, vx=1, vy=-1, hp=100, player=1, kind='unit', alive=true}
+            function step() return _update(t) end
+            function verify()
+                if result ~= 219 then error('wrong sum') end
+                if t.x ~= 3 then error('wrong write') end
+            end";
+        run_tiny(ScenarioKind::Records, source)
+            .expect("two updates and an error preserve the prefix");
+        for bad in [source.replace("219", "220"), source.replace("~= 3", "~= 4")] {
+            assert!(run_tiny(ScenarioKind::Records, &bad).is_err());
+        }
+    }
+
+    #[test]
     fn scenario_drivers_run_and_verify() {
         run_tiny(ScenarioKind::StateNew, "count = 2").expect("state_new");
         run_tiny(
@@ -1409,14 +1292,13 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
     #[test]
     fn restore_cannot_lose_a_required_verifier() {
         let mut state = State::new();
-        super::run_scenario_setup(
+        let (_, mut prepared) = super::preflight(
+            ScenarioKind::SnapshotLoad,
             &mut state,
-            b"function verify() end",
+            b"count = 1 function verify() end",
             std::path::Path::new("verify.lua"),
         )
         .expect("the fixture supplies a verifier");
-        let mut prepared = super::prepare(ScenarioKind::SnapshotLoad, &mut state)
-            .expect("a Lua function can be saved");
         let super::Prepared::Snapshot { bytes, .. } = &mut prepared else {
             panic!("snapshot load prepares a save");
         };
@@ -1491,6 +1373,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             parse_us: 2,
             cold_call_us: 3,
             cold_cost: 4,
+            cold_result: -32.5,
             warm_iterations: 20,
             warm_avg_us: 5.5,
             warm_avg_cost: 6,
@@ -1522,6 +1405,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
                 "parse_us",
                 "cold_call_us",
                 "cold_cost",
+                "cold_result",
                 "warm_iterations",
                 "warm_avg_us",
                 "warm_avg_cost",
@@ -1534,6 +1418,7 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
             ]
         );
         assert!(output.contains("meter=finite\n"));
+        assert!(output.contains("cold_result=-32.5\n"));
         assert!(output.contains("warm_avg_cost=6\n"));
         assert!(output.contains("warm_total_cost=123\n"));
         assert!(output.contains("cost_per_us=1.12\n"));

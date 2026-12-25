@@ -319,6 +319,14 @@ a registered workload spends time there:
 - A number key on a record (`m[i][j]`); a register key must be an
   entry-checked string, so a string-producing read used as a key
   (`column_key`'s outer `cs[c]`) stops the region at that read.
+- Three ordinary spellings of shapes a region does take, seen in bytecode:
+  `total = total + rec:method()` on a record read in the loop (a `MOVE` sits
+  between the record load and `SELF`), `x = upvalue.field` into an existing
+  local (the `GET_FIELD` destination differs from the scratch register), and
+  `upvalue_table[computed_key]` (the key is computed between `GET_UPVAL` and
+  `GET_TABLE`). Each runs as a region once the value goes through a fresh
+  local. `bench/method_polymorphic.lua` has the first shape, so check its
+  bytecode before reading its numbers as a region's.
 - Construction passes (`{}`, constructor calls, `SET_TABLE`), such as
   `object_fields`' first pass.
 - Arithmetic chains in activated functions (fib's `n - 1`, `n - 2`, `+`):

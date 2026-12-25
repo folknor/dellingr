@@ -73,6 +73,17 @@ macro_rules! kernel {
             add_dint(&p, &r)
         }
 
+        #[cfg($test_cfg)]
+        #[test]
+        fn accurate_sum_near_one() {
+            // Force the wide path. For z = 2^-52 the first Horner sum
+            // discards 0xffb6e966a70f6 at gap 52, above the midpoint.
+            // The test build checks each addition against exact integers.
+            let x = dint_fromd(1.0 + f64::EPSILON);
+            let ln = log_2(&x);
+            assert_eq!(dint_tod(&ln).to_bits(), f64::EPSILON.to_bits() - 1);
+        }
+
         #[cold]
         #[inline(never)]
         $(#[$feature])*

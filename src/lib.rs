@@ -256,10 +256,15 @@ impl Program {
     /// parsing starts (after `source.as_ref()`, which is caller code).
     pub fn compile(source: impl AsRef<[u8]>, name: Option<&[u8]>) -> Result<Program> {
         let source = source.as_ref();
-        if fp_env::unsupported() {
-            return Err(State::float_environment_error());
+        // Every refusal belongs to this compilation, even one before parsing
+        // that has no location at all. The same environment error raised by
+        // a running State still takes its location from the calling frame.
+        let (bytecode, globals) = if fp_env::unsupported() {
+            Err(State::float_environment_error())
+        } else {
+            compiler::compile_with_globals(source, name)
         }
-        let (bytecode, globals) = compiler::compile_with_globals(source, name)?;
+        .map_err(error::Error::seal_location)?;
         Ok(Program {
             bytecode: Arc::new(bytecode),
             globals: globals.into(),

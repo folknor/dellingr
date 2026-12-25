@@ -17,6 +17,13 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
 - **Replay-visible (saves):** a save keeps the initialization names of a
   library table that `State::open_libs` later replaced, so a field the script
   no longer has does not come back on load.
+- **Replay-visible:** `rawset` and the pattern functions check their arguments
+  before charging, and a number `table.concat` or `string.gsub` renders is
+  charged even when appending it exceeds the string size limit. Failed calls
+  cost, and report, what `docs/budget.md` says.
+- `State::open_libs` is refused while the setup of a raw save runs
+  (`ErrorKind::OpenLibsInRawLoadSetup`): the save decides which environment is
+  restored. It works as before once the load has returned.
 
 ### Fixed
 
@@ -27,8 +34,25 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
   change with it. A register-limit error carries its column.
 - **Replay-visible (edited saves only):** an `ipairs` step refused by the
   budget no longer overwrites loop variables a closure still captures.
-- `math.atan2` and two-argument `math.atan` subtract and certify tiny ratios
-  correctly. No input with a changed result is known.
+- **Replay-visible:** a zero key that is deleted and added again takes the sign
+  it is added with. A table past four hash keys could keep the deleted key's
+  sign.
+- **Replay-visible:** `table.insert` just below a moving last element gives
+  dead array storage back, as an append does. The storage grew without bound.
+  Collection timing can move.
+- The accurate paths of `math.atan2`, two-argument `math.atan`, `math.log` and
+  `^` round their wide intermediates correctly. No input with a changed result
+  is known.
+- An error a host callback returns with its own line keeps it, without the
+  calling chunk's name beside it. A compile refusal for an unsupported
+  floating-point environment keeps its missing location. An error returned a
+  second time keeps the context of its first report.
+- A corrupt save's error names the table field, runtime record or chunk cycle
+  that is wrong.
+- Marking anchors scales with the anchors held, not the most ever held, and
+  handles that outlive their `State` no longer keep its release buffer.
+- Compiling a source with an oversized name list, concatenation or table
+  constructor no longer keeps the excess in memory.
 - Argument errors number the arguments as written for calls through `__call`,
   chained and method calls included. A failure on a callable value the call
   inserted reads `bad __call receiver #N`. `ArgError::arg_number` is

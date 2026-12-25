@@ -494,76 +494,7 @@ pub(crate) fn qint_toi(a: &Qint) -> i64 {
     if a.sgn != 0 { r.wrapping_neg() } else { r }
 }
 
-/// Round the significand to the subnormal grid when the value is subnormal
-/// (round to nearest, ties to even).
-fn subnormalize_qint(a: &mut Qint) {
-    if a.ex > -1023 {
-        return;
-    }
-    let ex = (-(1011 + a.ex)) as u64;
-    let mut hi = a.hh >> ex;
-    let md = (a.hh >> (ex - 1)) & 0x1;
-    let lo = u64::from((a.hh & (!0u64 >> ex)) != 0 || a.hl != 0 || a.lh != 0 || a.ll != 0);
-    hi += if lo != 0 { md } else { hi & md };
-    a.hh = hi << ex;
-    a.hl = 0;
-    a.lh = 0;
-    a.ll = 0;
-    if a.hh == 0 {
-        a.ex += 1;
-        a.hh = 1u64 << 63;
-    }
-}
-
 /// Round to binary64, nearest even.
 pub(crate) fn qint_tod(a: &Qint) -> f64 {
-    let mut a = *a;
-    if a.ex <= -1075 {
-        // Below 2^-1074, where upstream's subnormal shift would exceed the
-        // limb width: the value is 2^-1075 or less, so it rounds to the
-        // smallest subnormal only when strictly above 2^-1075.
-        let above_half =
-            a.ex == -1075 && (a.hh != 1u64 << 63 || a.hl != 0 || a.lh != 0 || a.ll != 0);
-        let magnitude = if above_half { h!("0x1p-1074") } else { 0.0 };
-        return if a.sgn != 0 { -magnitude } else { magnitude };
-    }
-    subnormalize_qint(&mut a);
-    let mut r = f64::from_bits((a.hh >> 11) | (0x3ffu64 << 52));
-    let mut rd = 0.0;
-    if a.hh & 0x400 != 0 {
-        rd += h!("0x1p-53");
-    }
-    if a.hh & 0x3ff != 0 || a.hl != 0 || a.lh != 0 || a.ll != 0 {
-        rd += h!("0x1p-54");
-    }
-    if a.sgn != 0 {
-        rd = -rd;
-    }
-    r = f64::from_bits(r.to_bits() | (a.sgn << 63));
-    r += rd;
-    let e;
-    if a.ex > -1023 {
-        if a.ex > 1023 {
-            if a.ex == 1024 {
-                r *= 2.0;
-                e = h!("0x1p+1023");
-            } else {
-                r = if a.sgn != 0 { -f64::MAX } else { f64::MAX };
-                e = f64::MAX;
-            }
-        } else {
-            e = f64::from_bits(((a.ex.wrapping_add(1023) as u64) & 0x7ff) << 52);
-        }
-    } else if a.ex < -1074 {
-        if a.ex == -1075 {
-            r *= 0.5;
-            e = h!("0x1p-1074");
-        } else {
-            r = h!("0x1p-1074");
-            e = h!("0x1p-1074");
-        }
-    } else {
-        e = f64::from_bits(1u64 << (a.ex + 1074));
-    }
-    r * e
+    super::round_wide(a.hh, a.hl | a.lh | a.ll != 0, a.ex, a.sgn)
 }

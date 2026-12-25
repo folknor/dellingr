@@ -87,32 +87,8 @@ macro_rules! kernel {
         /// Round a normalised tangent significand (or zero) once to binary64.
         $(#[$feature])*
         pub(crate) fn dint_tod(a: &Dint) -> f64 {
-            let sign = a.sgn << 63;
-            // Translate from the point before the leading bit to the
-            // exponent of that bit. Saturation is deep underflow.
-            let e = a.ex.saturating_sub(1);
-            if a.hi == 0 || e < -1075 {
-                return from_bits(sign);
-            }
-            if e > 1023 {
-                return from_bits(sign | f64::INFINITY.to_bits());
-            }
-
-            // Keep 53 bits plus the round bit for normals. Each binade
-            // below the smallest normal loses one retained bit, down to
-            // just the round bit at half a minimum subnormal.
-            let shift = 74 + (-1022 - e).max(0);
-            let r = a.r();
-            let head = (r >> shift) as u64;
-            let sticky = r & ((1u128 << shift) - 1) != 0;
-            let kept = head >> 1;
-            let up = head & 1 != 0 && (sticky || kept & 1 != 0);
-
-            // For normals the leading bit supplies one exponent unit.
-            // Addition carries across binades, including into the smallest
-            // normal and from the largest finite number to infinity.
-            let base = ((e + 1022).max(0) as u64) << 52;
-            from_bits(sign | (base + kept + u64::from(up)))
+            // The binary point precedes the leading bit in tangent.
+            crate::crmath::round_wide(a.hi, a.lo != 0, a.ex.saturating_sub(1), a.sgn)
         }
 
         /// Exact product `a * b = hi + lo`.

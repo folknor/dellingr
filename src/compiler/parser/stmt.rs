@@ -1,10 +1,11 @@
 use super::super::ast::{Block, Expr, ExprKind, IfArm, Place, Stmt};
+use super::Names;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
 use super::TokenKind;
 use super::expr::Prefix;
-use crate::limits::{MAX_ASSIGNMENT_OFFSET, MAX_ASSIGNMENT_TARGETS, MAX_FIXED_RESULTS};
+use crate::limits::{MAX_ASSIGNMENT_OFFSET, MAX_ASSIGNMENT_TARGETS, MAX_FIXED_RESULTS, MAX_LOCALS};
 
 // The capped list's last zero-based target index is 254, below the assignment
 // receiver offset limit of 255. Keep this relation checked in every build so
@@ -118,27 +119,23 @@ impl<'a> Parser<'a> {
 
         let first = self.local_slot_count()?;
 
-        let names = self.parse_namelist()?;
+        let first_name = self.expect_variable_identifier()?;
+        let names = self.parse_namelist(first_name)?;
 
         let values = if self.input.try_pop(TokenKind::Assign)?.is_some() {
             let values = self.parse_explist()?;
-            self.check_multi_assign(names.len(), &values)?;
+            self.check_multi_assign(names.count, &values)?;
             values
         } else {
             Vec::new()
         };
 
-        // Every new local needs a slot; the highest is checked first.
-        for i in (0..names.len()).rev() {
-            self.bounded_u8(i, crate::limits::MAX_LOCALS, SyntaxError::TooManyLocals)?
-                .checked_add(first)
-                .ok_or_else(|| self.error_here(SyntaxError::TooManyLocals))?;
-        }
+        self.ensure_local_capacity(names.count)?;
 
         // Bring the new variables into scope. It is important they are not
         // in scope until after this statement.
-        let count = names.len();
-        for name in names {
+        let count = names.count;
+        for name in names.items {
             self.add_local(name)?;
         }
 
@@ -170,9 +167,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a comma-separated list of identifiers.
-    fn parse_namelist(&mut self) -> Result<Vec<&'a str>> {
-        let mut names = vec![self.expect_variable_identifier()?];
+    /// Complete a comma-separated list after its first identifier.
+    fn parse_namelist(&mut self, first_name: &'a str) -> Result<Names<'a>> {
+        let mut names = Names::new();
+        names.push(first_name);
         while self.input.try_pop(TokenKind::Comma)?.is_some() {
             names.push(self.expect_variable_identifier()?);
         }
@@ -282,28 +280,16 @@ impl<'a> Parser<'a> {
 
     /// Parses a generic `for` loop: `for var1, var2, ... in explist do body end`
     fn parse_generic_for(&mut self, first_name: &'a str) -> Result<Stmt> {
-        // Collect all loop variable names
-        let mut names = vec![first_name];
-        while self.input.try_pop(TokenKind::Comma)?.is_some() {
-            names.push(self.expect_variable_identifier()?);
-        }
+        let names = self.parse_namelist(first_name)?;
         self.expect(TokenKind::In)?;
-
-        let num_vars = self.bounded_u8(
-            names.len(),
-            usize::from(u8::MAX),
-            SyntaxError::TooManyLocals,
-        )?;
-        let local_count = 3usize
-            .checked_add(names.len())
-            .ok_or_else(|| self.error_here(SyntaxError::TooManyLocals))?;
 
         // The hidden control variables: iterator function, state, control var
         let base = self.local_slot_count()?;
 
         // The expressions run in the enclosing scope. Preserve the existing
         // local-limit error without declaring the future loop locals early.
-        self.ensure_local_capacity(local_count)?;
+        self.ensure_local_capacity(3 + names.count)?;
+        let num_vars = self.bounded_u8(names.count, MAX_LOCALS, SyntaxError::TooManyLocals)?;
 
         // Evaluate the expression list (should produce iterator, state, initial)
         let exprs = self.parse_explist()?;
@@ -314,7 +300,7 @@ impl<'a> Parser<'a> {
         self.add_local("")?; // control variable (slot 2)
 
         // Add the visible loop variables
-        for name in &names {
+        for name in names.items {
             self.add_local(name)?;
         }
 

@@ -117,22 +117,6 @@ The control runner's introductory invariant says nothing stores. Its own record 
 
 **Comment drift.** Besides the stack FP count, the `check_usable` commentary implies general library rechecks while `host_code_active` skips the actual register read for catalog ids. `pop_activation` commentary mentions an Arc decrement on record drop, but `CallInfo` stores a code key and the owning reference is in `Frame`. Those distinctions change where an optimization should go.
 
-## DOC-003 - The watched-epoch and cache-differential descriptions are wrong
-
-Scope: `dispatch`.
-
-- `src/vm/object.rs`, `GcHeap::watched_epoch`: the field doc says the epoch
-  moves "through `get_mut`, the one mutable route to an object" except for "the
-  stores `watched_table_unmarked` admits". The heap has neither. They are
-  `table_mut` and `edit_watched_unmarked`, and `overwrite_live_slot` and
-  `overwrite_cached_slot` are further mutable routes that bump the epoch
-  themselves. The behaviour is right; the invariant's stated owner is not.
-- `src/vm/cache_differential.rs` opens "Paired execution with the same build,
-  varying only inline-cache hits". With hits off, every library leaf also
-  declines to its callback (`State::call_leaf`), as `src/vm/caches.rs` and
-  `src/vm/leaf.rs` say. The comparison is stronger than its header claims, and
-  a failure there is not necessarily a cache fault.
-
 ## DOC-004 - Heap comments are attached to the wrong item or state the wrong unit
 
 Scopes: `heap`; in the performance hunt, `memory`.

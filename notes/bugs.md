@@ -23,12 +23,6 @@ Scope: `snapshot`.
 
 **Canonicality is weaker than round-trip equality on edited input.** validate_pointer_ids enforces uniqueness and the upper bound but accepts next_format_pointer_id equal to zero with no records, although State starts at one. A table with over four real hash keys and no marker can pass shape verification and become a map through with_capacity, acquiring a marker on resave. The verifier also admits unreachable records. These are examples of admitted states or encodings the writer would not normally produce, not evidence that engine-produced saves lose keys. Decide explicitly which to reject in a new format. Tightening acceptance is visible to callers loading edited saves.
 
-## BUG-003 - The cache differential compares returned objects only by type
-
-Scope: `dispatch`.
-
-**The cache differential has a blind spot.** `vm/cache_differential.rs` compares prints, total cost, displayed error, return scalars and saves around a continuation. Returned tables and functions are reduced to type, and a phase clears the stack. A wrong object with the same type can escape this comparison if nothing else roots it. Add continuations that inspect returned fields, compare identities, invoke returned closures and inspect effects after caught host-side errors. Compare structured fault PCs, host notifications and charge traces as well as totals. A test-only scalar reference can execute the original words directly. No production routing switch is needed.
-
 ## BUG-004 - SlotRef can be used against a table it was not validated for
 
 Scope: `dispatch`.

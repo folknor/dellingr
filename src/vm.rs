@@ -1524,17 +1524,6 @@ impl State {
         self.callbacks.on_print(source, line, message);
     }
 
-    /// Called when an error occurs. Notifies host callbacks.
-    pub(crate) fn host_error(&mut self, error: &mut Error) {
-        if error.mark_reported() {
-            let source =
-                Self::host_context_frame(&self.bytecode_caches, &self.in_flight.call_stack)
-                    .and_then(|(bytecode, _)| bytecode.source.as_ref());
-            error.attach_source_name_if_absent(source);
-            self.callbacks.on_error(error);
-        }
-    }
-
     /// Returns the active script caller's chunk name, byte-exact, or `None`
     /// outside execution or in an unnamed chunk.
     pub fn current_source(&self) -> Option<&[u8]> {
@@ -2100,7 +2089,7 @@ impl State {
     ///
     /// The position is filled in later from the innermost Lua activation,
     /// when the error is first reported or leaves that frame (see
-    /// `locate_error`), because that is the first point with access to the
+    /// `report_error`), because that is the first point with access to the
     /// frame's line information. Errors with no enclosing Lua activation -
     /// those raised by a host `RustFunc` called directly - keep a zero
     /// position.
@@ -2117,7 +2106,7 @@ impl State {
     /// The source line of the instruction before `cursor` in `bytecode`, the
     /// one a frame suspended or failed at (0 if unknown). A cursor of 0 reads
     /// the first instruction's line.
-    pub(super) fn line_before(bytecode: &Bytecode, cursor: usize) -> u32 {
+    fn line_before(bytecode: &Bytecode, cursor: usize) -> u32 {
         bytecode
             .line_info
             .get(cursor.saturating_sub(1))

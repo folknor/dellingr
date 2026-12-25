@@ -5,6 +5,7 @@ use super::super::ast::{
 use super::GlobalRef;
 use super::Literal;
 use super::Origin;
+use super::ParsedList;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -191,14 +192,21 @@ impl Parser<'_> {
         // A flattened chain reports its first operator, as Lua does when it
         // merges the right-associative concatenation instructions.
         let origin = token.origin();
-        let mut operands = vec![first, self.parse_addition()?];
+        let mut operands = ParsedList::<_, { MAX_EXPRESSIONS as usize }>::new();
+        operands.push(first);
+        operands.push(self.parse_addition()?);
         while self.input.try_pop(TokenKind::DotDot)?.is_some() {
             operands.push(self.parse_addition()?);
         }
-        if operands.len() > usize::from(MAX_EXPRESSIONS) {
+        if operands.count > usize::from(MAX_EXPRESSIONS) {
             return Err(self.error_here(SyntaxError::TooManyExpressions));
         }
-        Ok(Expr::new(origin, ExprKind::Concat { operands }))
+        Ok(Expr::new(
+            origin,
+            ExprKind::Concat {
+                operands: operands.items,
+            },
+        ))
     }
 
     /// Parses an addition expression (`+`, `-`). Precedence 4.

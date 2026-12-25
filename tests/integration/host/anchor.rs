@@ -145,17 +145,46 @@ fn anchor_dropped_on_another_thread_is_released() {
 }
 
 #[test]
+fn drop_racing_collection_is_drained_by_the_next_collection() {
+    let mut state = State::new();
+    state.gc_disable_auto();
+    let (a, before) = anchor_fresh_table(&mut state);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            drop(a);
+        });
+        start.wait();
+        state.gc_collect();
+        // The drop may land on either side of the queue swap.
+        let during = state.object_count();
+        assert!(during == before || during == before - 1);
+    });
+
+    assert_eq!(state.anchor_count(), 0);
+    state.gc_collect();
+    assert_eq!(state.object_count(), before - 1);
+}
+
+#[test]
 fn callback_dropping_an_anchor_mid_execution_is_collected_safely() {
     // A Rust callback anchors a fresh table, drops the handle and collects
     // while the calling Lua frame is live; the frame's own values survive.
     fn churn(state: &mut State) -> dellingr::Result<u8> {
+        state.gc_collect();
+        let baseline = state.object_count();
         state.new_table()?;
         let a = state.anchor()?;
+        assert_eq!(state.object_count(), baseline + 1);
         drop(a);
+        assert_eq!(state.object_count(), baseline + 1);
         state.gc_collect();
+        assert_eq!(state.object_count(), baseline);
         Ok(0)
     }
     let mut state = State::new();
+    state.gc_disable_auto();
     state.push_new_rust_fn(churn).unwrap();
     state.set_global("churn").unwrap();
     support::run(
@@ -284,12 +313,14 @@ fn anchored_closure_survives_gc_after_global_dropped() {
     let mut state = State::new();
     state.gc_disable_auto();
 
-    // Build a closure that returns a captured value, push it as a global.
+    // Assign after capture so the closure needs the cell, and only that
+    // cell keeps the table alive once the chunk returns.
     support::run(
         &mut state,
         r#"
-            captured = 7
-            handler = function() return captured end
+            local captured
+            handler = function() return captured.v end
+            captured = { v = 7 }
         "#,
     );
 

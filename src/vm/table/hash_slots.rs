@@ -367,13 +367,12 @@ impl SlotMut<'_> {
         &mut self.entries[position].1
     }
 
-    /// Move the key to a new slot at the back holding `value`, leaving its
-    /// old slot vacant. The index entry the lookup found is retargeted in
-    /// place: nothing is probed, erased or inserted. Returns the new
-    /// position.
-    pub(super) fn relocate(self, value: Val, resident: &mut ResidentBytes) -> usize {
+    /// Append the incoming binding and vacate its tombstone. Equal keys
+    /// hash alike even when the sign of zero changes, so the old index
+    /// entry can be retargeted in place.
+    pub(super) fn relocate(self, key: Val, value: Val, resident: &mut ResidentBytes) -> usize {
         let old = self.position();
-        let key = self.entries[old].0;
+        debug_assert_eq!(self.entries[old].0, key);
         debug_assert!(super::is_valid_table_key(&key));
         let position = self.entries.len();
         let capacity = self.entries.capacity();

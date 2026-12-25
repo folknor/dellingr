@@ -280,6 +280,18 @@ fn a_callback_error_in_a_changed_environment_is_kept() {
 }
 
 #[test]
+fn compile_refusal_keeps_its_absent_location_through_lua() {
+    fn compile_child(_state: &mut State) -> dellingr::Result<u8> {
+        under(DEFAULT | FTZ, || {
+            Program::compile("return", Some(b"child.lua"))
+        })
+        .map(|_| 0)
+    }
+
+    isolated(|| super::host_error_reporting::check_float_refusal(compile_child));
+}
+
+#[test]
 fn a_nested_refusal_leaves_the_call_usable_once_restored() {
     isolated(|| {
         let (mut state, recorder) = state_with_host(flip_push_and_restore);

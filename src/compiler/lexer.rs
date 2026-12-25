@@ -458,10 +458,8 @@ impl<'a> Lexer<'a> {
     /// every constant. That one check is the rule; a second one here could
     /// not fire.
     fn lex_string(&mut self, quote: u8) -> Result<std::result::Result<Vec<u8>, EscapeError>> {
-        let body_start = self.pos;
         let mut decoded = Vec::new();
         let mut failure = None;
-        let mut decoded_until = body_start;
 
         loop {
             let char_start = self.pos;
@@ -488,16 +486,9 @@ impl<'a> Lexer<'a> {
                 }
 
                 if failure.is_none() {
-                    match self.decode_string_escape(
-                        char_start,
-                        escaped,
-                        quote,
-                        self.pos,
-                        &mut decoded,
-                    ) {
-                        Ok(skip_until) => decoded_until = skip_until,
-                        Err(error) => failure = Some(error),
-                    }
+                    failure = self
+                        .decode_string_escape(char_start, escaped, &mut decoded)
+                        .err();
                 }
             } else if matches!(c, b'\r' | b'\n') {
                 // Report the newline's first byte: the end of the line the
@@ -505,7 +496,7 @@ impl<'a> Lexer<'a> {
                 // That matches the end-of-source case above and does not
                 // depend on whether the newline is CR, LF, CRLF or LFCR.
                 return Err(self.error_at(SyntaxError::UnclosedString, char_start));
-            } else if failure.is_none() && char_start >= decoded_until {
+            } else if failure.is_none() {
                 decoded.push(c);
             }
         }
@@ -523,110 +514,57 @@ impl<'a> Lexer<'a> {
     }
 
     fn decode_string_escape(
-        &self,
+        &mut self,
         slash_pos: usize,
         escaped: u8,
-        quote: u8,
-        lexical_end: usize,
         decoded: &mut Vec<u8>,
-    ) -> std::result::Result<usize, EscapeError> {
-        let bytes = self.source;
+    ) -> std::result::Result<(), EscapeError> {
         let error = |kind| EscapeError {
             kind,
             pos: slash_pos,
         };
-        let unchanged_end = lexical_end;
-
-        let skip_until = match escaped {
+        let byte = match escaped {
             b'0'..=b'9' => {
                 let mut value = u16::from(escaped - b'0');
-                let mut digits = 1;
-                let mut end = slash_pos + 2;
-                while digits < 3 {
-                    let Some(&digit) = bytes.get(end) else {
+                for _ in 0..2 {
+                    let Some(digit @ b'0'..=b'9') = self.peek_char() else {
                         break;
                     };
-                    if !digit.is_ascii_digit() {
-                        break;
-                    }
+                    self.next_char();
                     value = value * 10 + u16::from(digit - b'0');
-                    end += 1;
-                    digits += 1;
                 }
-                if value > 255 {
-                    return Err(error(EscapeErrorKind::DecimalTooLarge));
-                }
-                decoded.push(value as u8);
-                end
+                u8::try_from(value).map_err(|_| error(EscapeErrorKind::DecimalTooLarge))?
             }
             b'x' => {
-                let high_pos = slash_pos + 2;
-                let low_pos = high_pos + 1;
-                // Each digit is checked in order. A digit position past the
-                // end of the source is not a failure yet: the string cannot
-                // close, so it ends in `UnfinishedString`, which appended
-                // text may still complete (`"\x4` at EOF). A present byte
-                // that is not a hex digit (the quote included) is permanent.
-                let hex_digit = |pos: usize| match bytes.get(pos) {
-                    None => Ok(None),
-                    Some(&byte) if byte != quote => hex_value(byte)
-                        .map(Some)
-                        .ok_or_else(|| error(EscapeErrorKind::HexadecimalDigitExpected)),
-                    Some(_) => Err(error(EscapeErrorKind::HexadecimalDigitExpected)),
-                };
-                let Some(high) = hex_digit(high_pos)? else {
-                    return Ok(bytes.len());
-                };
-                let Some(low) = hex_digit(low_pos)? else {
-                    return Ok(bytes.len());
-                };
-                decoded.push(high * 16 + low);
-                low_pos + 1
+                let mut value = 0;
+                for _ in 0..2 {
+                    // EOF can still be repaired by appending digits. Leave
+                    // it for unfinished_string. A present non-digit is a
+                    // permanent error, but the scanner still needs to see
+                    // that byte (it may close the literal or start an escape).
+                    let Some(next) = self.peek_char() else {
+                        return Ok(());
+                    };
+                    let digit = hex_value(next)
+                        .ok_or_else(|| error(EscapeErrorKind::HexadecimalDigitExpected))?;
+                    self.next_char();
+                    value = value * 16 + digit;
+                }
+                value
             }
-            b'z' => unchanged_end,
-            b'\r' | b'\n' | b'n' => {
-                decoded.push(b'\n');
-                unchanged_end
-            }
-            b't' => {
-                decoded.push(b'\t');
-                unchanged_end
-            }
-            b'r' => {
-                decoded.push(b'\r');
-                unchanged_end
-            }
-            b'\\' => {
-                decoded.push(b'\\');
-                unchanged_end
-            }
-            b'"' => {
-                decoded.push(b'"');
-                unchanged_end
-            }
-            b'\'' => {
-                decoded.push(b'\'');
-                unchanged_end
-            }
-            b'a' => {
-                decoded.push(b'\x07');
-                unchanged_end
-            }
-            b'b' => {
-                decoded.push(b'\x08');
-                unchanged_end
-            }
-            b'f' => {
-                decoded.push(b'\x0C');
-                unchanged_end
-            }
-            b'v' => {
-                decoded.push(b'\x0B');
-                unchanged_end
-            }
+            b'z' => return Ok(()),
+            b'\r' | b'\n' | b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'\\' | b'"' | b'\'' => escaped,
+            b'a' => b'\x07',
+            b'b' => b'\x08',
+            b'f' => b'\x0C',
+            b'v' => b'\x0B',
             _ => return Err(error(EscapeErrorKind::Invalid)),
         };
-        Ok(skip_until)
+        decoded.push(byte);
+        Ok(())
     }
 
     /// Reads a numeral of either radix, including the leading-dot form, whose
@@ -1208,6 +1146,27 @@ mod tests {
         ];
         let linebreaks = &[0, 8, 43];
         check(input, tokens, linebreaks);
+    }
+
+    #[test]
+    fn numeric_escapes_consume_only_their_digits() {
+        let mut input = TokenStream::new(br#""\0654\x42C\7\255" next"#);
+        let (_, literal) = input.next_with_literal().expect("closed string must lex");
+        assert_eq!(literal, Some(Literal::String(Ok(b"A4BC\x07\xff".to_vec()))));
+        assert_eq!(input.next().expect("name follows").typ, Identifier);
+
+        for source in [br#""\x4" next"#.as_slice(), br#""\x4\"x" next"#] {
+            let mut input = TokenStream::new(source);
+            let (_, literal) = input.next_with_literal().expect("closed error is deferred");
+            assert_eq!(
+                literal,
+                Some(Literal::String(Err(EscapeError {
+                    kind: EscapeErrorKind::HexadecimalDigitExpected,
+                    pos: 1,
+                })))
+            );
+            assert_eq!(input.next().expect("name follows").typ, Identifier);
+        }
     }
 
     #[test]

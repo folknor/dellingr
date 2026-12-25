@@ -35,6 +35,16 @@ The load setup callback configures the rebuilt environment and function
 registrations. Values it leaves on the value stack are discarded before load
 returns; the loaded State starts with an empty stack.
 
+The save decides whether the standard library is installed. During setup
+for a raw save, `State::open_libs` returns `ErrorKind::OpenLibsInRawLoadSetup`
+before binding any ids or installing globals. Propagating that error gives
+`LoadError::Setup`. Setup can still register host functions under catalog
+names such as `print`. A raw State can open libraries after load, subject to
+the usual id checks. Standard saves allow repeated opens during setup.
+Before restoring saved values, the loader checks the environment again and
+returns `LoadError::EnvironmentMismatch` on a mismatch. That is a consistency
+check on the loader: the refusal above already keeps a setup from causing one.
+
 ## Environment tables
 
 - `math`, `string`, `table`, the metatable of `_G` and the shared string
@@ -149,7 +159,7 @@ returns; the loaded State starts with an empty stack.
 - A save records function ids for saved values and rendered identities.
   Registering the catalog alone writes no ids. For example, replacing
   `math.sin` with a number leaves its id out if no other saved value refers
-  to it and it was never rendered. A raw save can contain no function ids.
+  to it and it was never rendered. A raw save can omit function ids entirely.
 - A saved function value requires its registration on load. A missing id
   fails the load with `SnapshotError::UnknownFunction`. If the id appears
   only in a rendered identity record, load skips the missing function and

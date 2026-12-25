@@ -7,60 +7,6 @@ use super::TokenKind;
 use crate::limits::tuning::{INLINE_TEMPLATE_FIELDS, TABLE_INLINE_CAPACITY};
 use crate::limits::{MAX_TABLE_BATCH_SIZE, MAX_TABLE_TEMPLATE_FIELDS, MAX_TABLE_TEMPLATES};
 
-/// A named field's key literal and the index of its constructor item.
-type TableTemplateField = (u16, usize);
-
-#[derive(Debug)]
-struct TableTemplateCandidate {
-    pure_named: bool,
-    inline: [TableTemplateField; INLINE_TEMPLATE_FIELDS],
-    inline_len: u8,
-    fields: Option<Vec<TableTemplateField>>,
-}
-
-impl TableTemplateCandidate {
-    fn new() -> Self {
-        Self {
-            pure_named: true,
-            inline: [(0, 0); INLINE_TEMPLATE_FIELDS],
-            inline_len: 0,
-            fields: None,
-        }
-    }
-
-    fn push(&mut self, field: Option<TableTemplateField>) {
-        if !self.pure_named {
-            return;
-        }
-
-        let Some(field) = field else {
-            self.pure_named = false;
-            self.fields = None;
-            return;
-        };
-
-        if let Some(fields) = self.fields.as_mut() {
-            fields.push(field);
-        } else if usize::from(self.inline_len) < INLINE_TEMPLATE_FIELDS {
-            self.inline[usize::from(self.inline_len)] = field;
-            self.inline_len += 1;
-        } else {
-            let mut fields = Vec::with_capacity(INLINE_TEMPLATE_FIELDS + 1);
-            fields.extend_from_slice(&self.inline);
-            fields.push(field);
-            self.fields = Some(fields);
-        }
-    }
-
-    fn fields_for_template(&self, field_count: u8) -> Option<&[TableTemplateField]> {
-        if self.pure_named && usize::from(field_count) > INLINE_TEMPLATE_FIELDS {
-            self.fields.as_deref()
-        } else {
-            None
-        }
-    }
-}
-
 /// One parsed constructor entry.
 enum Entry {
     Positional(Expr),
@@ -94,13 +40,12 @@ impl Parser<'_> {
             // i is the number of pending array-style entries.
             let mut i = 0u8;
             let mut batch = 0u16;
-            let mut field_count = 0u8;
             // Named and computed-key fields: the hash-capacity hint. The
             // positional part needs no hint, because each SET_LIST batch
             // reserves the array for itself. A whole-constructor positional
             // total was declined: the reason is at `Table::set_list_tracked`.
             let mut keyed_count = 0u8;
-            let mut template_candidate = TableTemplateCandidate::new();
+            let mut pure_named = true;
             let last_positional_multi = loop {
                 // Keep the encoded batch size: constructor assignment order is
                 // unspecified, and changing flush timing changes replayed values
@@ -121,13 +66,12 @@ impl Parser<'_> {
                         .ok_or_else(|| self.error_here(SyntaxError::TooManyTableFields))?;
                 }
                 let entry = self.parse_table_entry()?;
-                field_count = field_count.saturating_add(1);
                 let mut tail_multi = false;
                 let item = match entry {
                     Entry::Positional(value) => {
+                        pure_named = false;
                         i += 1;
                         tail_multi = value.is_multi();
-                        template_candidate.push(None);
                         TableItem::Positional(value)
                     }
                     Entry::Named {
@@ -136,7 +80,6 @@ impl Parser<'_> {
                         origin,
                     } => {
                         keyed_count = keyed_count.saturating_add(1);
-                        template_candidate.push(Some((name, table.items.len())));
                         TableItem::Named {
                             name,
                             value,
@@ -145,8 +88,8 @@ impl Parser<'_> {
                         }
                     }
                     Entry::Keyed { key, value, origin } => {
+                        pure_named = false;
                         keyed_count = keyed_count.saturating_add(1);
-                        template_candidate.push(None);
                         TableItem::Keyed { key, value, origin }
                     }
                 };
@@ -172,13 +115,11 @@ impl Parser<'_> {
                     origin: self.input.last_origin(),
                 });
             } else {
-                if usize::from(field_count) > INLINE_TEMPLATE_FIELDS
-                    && !template_candidate
-                        .fields_for_template(field_count)
-                        .is_some_and(|fields| self.try_use_table_template(&mut table, fields))
-                    && usize::from(keyed_count) > TABLE_INLINE_CAPACITY
-                {
-                    table.alloc = TableAlloc::Presized(keyed_count);
+                if table.items.len() > INLINE_TEMPLATE_FIELDS {
+                    let templated = pure_named && self.try_use_table_template(&mut table);
+                    if !templated && usize::from(keyed_count) > TABLE_INLINE_CAPACITY {
+                        table.alloc = TableAlloc::Presized(keyed_count);
+                    }
                 }
                 if i > 0 {
                     table.items.push(TableItem::Flush {
@@ -221,42 +162,36 @@ impl Parser<'_> {
         }
     }
 
-    fn try_use_table_template(
-        &mut self,
-        table: &mut TableExpr,
-        fields: &[TableTemplateField],
-    ) -> bool {
-        if fields.is_empty() || self.funcs.chunk.table_templates.len() >= MAX_TABLE_TEMPLATES {
+    /// Choose at close so nested constructors get first claim on template IDs.
+    /// A pure named constructor has exactly one item per field, in slot order.
+    fn try_use_table_template(&mut self, table: &mut TableExpr) -> bool {
+        let index = self.funcs.chunk.table_templates.len();
+        // The presizing hint saturates, so check the actual item count.
+        if index >= MAX_TABLE_TEMPLATES || table.items.len() > MAX_TABLE_TEMPLATE_FIELDS {
             return false;
         }
-
-        let mut template = Vec::with_capacity(fields.len());
-        let mut field_indices = Vec::with_capacity(fields.len());
-        for (key_id, _) in fields {
-            if template.len() >= MAX_TABLE_TEMPLATE_FIELDS {
-                return false;
-            }
-            if template.contains(key_id) {
-                return false;
-            }
-            let entry_idx = match u8::try_from(template.len()) {
-                Ok(entry_idx) => entry_idx,
-                Err(_) => return false,
-            };
-            template.push(*key_id);
-            field_indices.push(entry_idx);
-        }
-
-        // Templates are optional: an unencodable index keeps ordinary table
-        // construction rather than rejecting the source.
-        let Ok(template_idx) = u8::try_from(self.funcs.chunk.table_templates.len()) else {
+        let Ok(template_idx) = u8::try_from(index) else {
             return false;
         };
+
+        let mut template = Vec::with_capacity(table.items.len());
+        for item in &table.items {
+            let TableItem::Named { name, .. } = item else {
+                return false;
+            };
+            if template.contains(name) {
+                return false;
+            }
+            template.push(*name);
+        }
+
+        // Only pin once the whole template is known to be usable.
         self.funcs.chunk.table_templates.push(template);
         table.alloc = TableAlloc::Template(template_idx);
-        for ((_, item_idx), entry_idx) in fields.iter().zip(field_indices) {
-            if let Some(TableItem::Named { pinned, .. }) = table.items.get_mut(*item_idx) {
-                *pinned = Some(entry_idx);
+        const _: () = assert!(MAX_TABLE_TEMPLATE_FIELDS <= u8::MAX as usize);
+        for (index, item) in (0..u8::MAX).zip(&mut table.items) {
+            if let TableItem::Named { pinned, .. } = item {
+                *pinned = Some(index);
             }
         }
         true

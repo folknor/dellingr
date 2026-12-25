@@ -37,7 +37,6 @@ fn signed_limits_are_applied_and_positive_limit_can_run_one_operation() {
 
     let output = run_stdin(["--limit", "1", "-"], source);
     assert!(output.status.success());
-    let expected_summary = format!("{COST_USED_PREFIX}1");
-    assert!(String::from_utf8_lossy(&output.stderr).contains(&expected_summary));
+    assert_eq!(output.stderr, format!("{COST_USED_PREFIX}1\n").as_bytes());
     assert!(!String::from_utf8_lossy(&output.stdout).contains(COST_USED_PREFIX));
 }

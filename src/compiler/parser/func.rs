@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::super::ast::{Expr, ExprKind, Place, Stmt, Suffix, Suffixed};
+use super::Names;
 use super::Origin;
 use super::Parser;
 use super::Result;
@@ -139,13 +140,16 @@ impl<'a> Parser<'a> {
 
     /// Parses the parameters in a function definition.
     /// Returns (params, is_vararg).
-    fn parse_params(&mut self) -> Result<(Vec<&'a str>, bool)> {
+    fn parse_params(&mut self, method: bool) -> Result<(Names<'a>, bool)> {
         let lparen_tok = self.input.next()?;
         match lparen_tok.typ {
             TokenKind::LParen => (),
             _ => return Err(self.err_unexpected(lparen_tok, TokenKind::LParen)),
         }
-        let mut args = Vec::new();
+        let mut args = Names::new();
+        if method {
+            args.push("self");
+        }
         let mut is_vararg = false;
 
         if self.input.try_pop(TokenKind::RParen)?.is_some() {
@@ -183,10 +187,7 @@ impl<'a> Parser<'a> {
         method: bool,
         origin: Origin,
     ) -> Result<u8> {
-        let (mut params, is_vararg) = self.parse_params()?;
-        if method {
-            params.insert(0, "self");
-        }
+        let (params, is_vararg) = self.parse_params(method)?;
         if self.funcs.chunk.nested.len() >= MAX_NESTED {
             return Err(self.error_here(SyntaxError::TooManyNestedFunctions));
         }

@@ -70,8 +70,8 @@ pub(crate) const TABLE_INLINE_CAPACITY: usize = 4;
 #[cfg(debug_assertions)]
 pub(crate) const TABLE_DEBUG_FULL_WALK_LIMIT: usize = 16;
 
-/// Named fields a table-constructor template stores inline in the parser
-/// before spilling to a heap vector.
+/// Maximum named fields the parser leaves to ordinary inline construction
+/// before considering a table template.
 pub(crate) const INLINE_TEMPLATE_FIELDS: usize = 4;
 
 /// Bytes of a global name kept in a save-diagnostic value path.

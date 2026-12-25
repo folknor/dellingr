@@ -308,7 +308,7 @@ fn finish_hex(prefix: u64, dropped_nonzero: bool, scale: i64) -> f64 {
     let shift = bit_count.saturating_sub(F64_PRECISION_BITS);
     let significand = round_shift_right(prefix, shift, dropped_nonzero);
     let adjusted_scale = scale.saturating_add(i64::from(shift));
-    scale_finite_by_power_of_two(significand as f64, adjusted_scale)
+    scale_normal_hex(significand as f64, adjusted_scale)
 }
 
 fn round_shift_right(value: u64, shift: u32, sticky: bool) -> u64 {
@@ -342,9 +342,10 @@ fn round_hex_subnormal(prefix: u64, sticky: bool, scale: i64) -> f64 {
     f64::from_bits(units)
 }
 
-fn scale_finite_by_power_of_two(value: f64, scale: i64) -> f64 {
+/// Scale a rounded, positive hex significand whose result is normal
+/// unless rounding carried it past the largest finite exponent.
+fn scale_normal_hex(value: f64, scale: i64) -> f64 {
     const FRACTION_MASK: u64 = (1_u64 << 52) - 1;
-    const ONE_EXPONENT_BITS: u64 = 1023_u64 << 52;
     let bits = value.to_bits();
     let encoded_exponent = ((bits >> 52) & 0x7ff) as i64;
     let value_exponent = encoded_exponent.saturating_sub(1023);
@@ -361,18 +362,7 @@ fn scale_finite_by_power_of_two(value: f64, scale: i64) -> f64 {
         exponent >= MIN_NORMAL_EXPONENT,
         "normal hex scaling must not receive a subnormal exponent"
     );
-    if exponent >= MIN_NORMAL_EXPONENT {
-        // The result is normal: assemble its encoding directly, with no
-        // floating-point operation at all.
-        return f64::from_bits((bits & FRACTION_MASK) | (((exponent + 1023) as u64) << 52));
-    }
-    // Not reached (see the assertion); kept correct anyway. Both scalings are
-    // by exact powers of two, the first exact and the second the only
-    // rounding.
-    let normalized = f64::from_bits((bits & FRACTION_MASK) | ONE_EXPONENT_BITS);
-    let first = f64::from_bits(1_u64 << 52); // 2^-1022
-    let second = f64::from_bits(((exponent + 1022 + 1023).max(1) as u64) << 52);
-    normalized * first * second
+    f64::from_bits((bits & FRACTION_MASK) | (((exponent + 1023) as u64) << 52))
 }
 
 fn split_exponent(bytes: &[u8], lower: u8, upper: u8) -> Option<(&[u8], Option<&[u8]>)> {
@@ -594,6 +584,8 @@ mod tests {
             ("-0x0p9999999999", Some(0x8000_0000_0000_0000)),
             ("0x1p1023", Some(0x7fe0_0000_0000_0000)),
             ("0x1.fffffffffffffp1023", Some(f64::MAX.to_bits())),
+            ("0x1.fffffffffffff8p1023", Some(f64::INFINITY.to_bits())),
+            ("0x1.fffffffffffff8p-1022", Some(0x0020_0000_0000_0000)),
             ("0x1p1024", Some(f64::INFINITY.to_bits())),
             ("0x1p-1022", Some(f64::MIN_POSITIVE.to_bits())),
             ("0x1p-1074", Some(0x0000_0000_0000_0001)),

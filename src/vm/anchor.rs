@@ -5,7 +5,7 @@
 //! namespace. Anchored values are GC roots: as long as an anchor is live,
 //! the value it points at survives collection.
 //!
-//! An `Anchor` owns its registry slot. Dropping it queues the slot for
+//! While the State lives, dropping an `Anchor` queues its slot for
 //! release; the State removes queued slots at the start of the next
 //! collection and before the next anchor is created. [`State::release_anchor`]
 //! removes the slot at once instead. Each slot is queued at most once, by the
@@ -25,9 +25,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use slotmap::{Key, KeyData, SlotMap, new_key_type};
+use slotmap::{DenseSlotMap, Key, KeyData, new_key_type};
 
 use super::ArgCount;
 use super::ErrorKind;
@@ -64,8 +64,8 @@ pub(crate) fn next_state_id() -> NonZeroU64 {
 }
 
 /// Keys of dropped anchors, waiting for their State to remove the slots.
-/// Shared by a State and every handle it issued, so a handle can be dropped
-/// on any thread, and after its State is gone.
+/// The registry is the only persistent strong owner. A drop racing teardown
+/// can finish a push, but surviving handles cannot retain the key buffer.
 #[derive(Default)]
 struct ReleaseQueue(Mutex<Vec<AnchorKey>>);
 
@@ -107,9 +107,9 @@ pub struct Anchor {
     /// Slotmap `KeyData::as_ffi()` encoding of the (slot, generation) pair.
     /// `NonZero` because slotmap reserves zero for null keys.
     key: NonZeroU64,
-    /// The issuing State's queue; `None` once `release_anchor` removed the
-    /// slot, so the drop does not queue it again.
-    queue: Option<Arc<ReleaseQueue>>,
+    /// Empty after explicit release. Outliving the State is also safe:
+    /// once the queue is gone, a drop has nothing left to do.
+    queue: Weak<ReleaseQueue>,
 }
 
 impl Anchor {
@@ -120,7 +120,7 @@ impl Anchor {
 
 impl Drop for Anchor {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue.take() {
+        if let Some(queue) = self.queue.upgrade() {
             queue.lock().push(self.slotmap_key());
         }
     }
@@ -151,16 +151,16 @@ impl Hash for Anchor {
 
 /// Per-`State` registry of retained values.
 ///
-/// The internal `Cells` of `Val` aside, `Registry` is itself plain data:
-/// a `state_id`, a `SlotMap` and the shared release queue. Slotmap
-/// iteration order is deterministic given identical insert/release history.
+/// Dense storage keeps handle keys stable while letting removal move the
+/// last value into a hole. Marking visits only occupied slots even after a
+/// large peak. Root order is immaterial to reachability.
 // Slots are freed only through their handle: by release_anchor, or by the
 // handle's drop followed by drain_released. This is not GC-managed
 // allocation storage and must not enter heap_size(), which drives existing GC
 // threshold policy.
 pub(crate) struct Registry {
     state_id: NonZeroU64,
-    slots: SlotMap<AnchorKey, Val>,
+    slots: DenseSlotMap<AnchorKey, Val>,
     released: Arc<ReleaseQueue>,
     /// The other half of the release queue's double buffer, empty between
     /// `drain_released` calls (see there).
@@ -171,21 +171,17 @@ impl Registry {
     pub(crate) fn new(state_id: NonZeroU64) -> Self {
         Self {
             state_id,
-            slots: SlotMap::with_key(),
+            slots: DenseSlotMap::with_key(),
             released: Arc::default(),
             spare: Vec::new(),
         }
     }
 
-    // Synchronization overhead, from the source: one mutex acquisition (the
-    // drain's swap) and one Arc clone per insert; one mutex acquisition and
-    // one Arc drop per armed handle drop. The shared queue is what lets a
-    // handle drop on any thread and after its State is gone. A cheaper
-    // scoped root for values that never escape a host callback was weighed
-    // and not built: no host shows anchor churn (the documented pattern
-    // reuses one anchor across ticks), and such roots would be a separate
-    // host API with its own root lifetime, shaped like `with_rooted_values`,
-    // not a change to this queue.
+    // Each insert drains once and creates one weak reference. A handle
+    // drop upgrades it for the duration of the push under the queue lock.
+    // A scoped root for values that never escape a callback would need a
+    // separate lifetime and API like `with_rooted_values`. Hosts typically
+    // reuse an anchor across ticks.
     pub(crate) fn insert(&mut self, value: Val) -> Anchor {
         // Recycle dropped slots first, so a host that never collects still
         // keeps the registry at its live size.
@@ -195,7 +191,7 @@ impl Registry {
         Anchor {
             state_id: self.state_id,
             key: NonZeroU64::new(ffi).expect("real slotmap keys are never zero"),
-            queue: Some(Arc::clone(&self.released)),
+            queue: Arc::downgrade(&self.released),
         }
     }
 
@@ -242,7 +238,7 @@ impl Registry {
         if a.state_id != self.state_id {
             return false;
         }
-        a.queue = None;
+        a.queue = Weak::new();
         let removed = self.slots.remove(a.slotmap_key()).is_some();
         debug_assert!(removed, "a live handle names a live slot");
         removed
@@ -256,7 +252,7 @@ impl Registry {
 
 impl Markable for Registry {
     fn mark_reachable(&self, heap: &GcHeap, worklist: &mut Vec<ObjectPtr>) {
-        for val in self.slots.values() {
+        for val in self.slots.values_as_slice() {
             val.mark_reachable(heap, worklist);
         }
     }
@@ -450,6 +446,29 @@ mod tests {
         }
         registry.drain_released();
         assert!(registry.slots.is_empty());
+    }
+
+    #[test]
+    fn draining_a_peak_leaves_only_the_survivor_in_the_mark_slice() {
+        let mut registry = Registry::new(next_state_id());
+        let others: Vec<_> = (0..1024).map(|_| registry.insert(Val::num(1.0))).collect();
+        let survivor = registry.insert(Val::num(2.0));
+        drop(others);
+        registry.drain_released();
+
+        assert_eq!(registry.slots.values_as_slice(), &[Val::num(2.0)]);
+        assert_eq!(registry.get(&survivor), Some(Val::num(2.0)));
+    }
+
+    #[test]
+    fn surviving_handles_do_not_retain_the_release_queue() {
+        let mut registry = Registry::new(next_state_id());
+        let first = registry.insert(Val::num(1.0));
+        let last = registry.insert(Val::num(2.0));
+        drop(first);
+        assert_eq!(registry.released.lock().len(), 1);
+        drop(registry);
+        assert!(last.queue.upgrade().is_none());
     }
 
     #[test]

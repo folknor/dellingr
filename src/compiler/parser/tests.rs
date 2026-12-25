@@ -1173,6 +1173,86 @@ fn number_literal_index_matches_numeric_equality() {
 }
 
 #[test]
+fn oversized_local_declaration_does_not_install_a_partial_prefix() {
+    let mut parser = parser_for_limit_test();
+    for _ in 0..MAX_LOCALS - 1 {
+        parser.add_local("x").expect("one slot remains free");
+    }
+    parser.input = TokenStream::new(b"local a, b");
+    let error = parser.parse_locals().expect_err("two slots cannot fit");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::SyntaxError(SyntaxError::TooManyLocals)
+    ));
+    assert_eq!(parser.funcs.locals.len(), MAX_LOCALS - 1);
+}
+
+#[test]
+fn parsed_lists_count_the_tail_without_retaining_it() {
+    let mut names = super::Names::new();
+    for _ in 0..MAX_LOCALS * 8 {
+        names.push("x");
+    }
+    assert_eq!(names.items.len(), MAX_LOCALS);
+    assert_eq!(names.count, MAX_LOCALS * 8);
+}
+
+#[test]
+fn oversized_name_lists_preserve_diagnostic_order() {
+    let names = vec!["x"; MAX_LOCALS * 2].join(",");
+    for source in [
+        format!("local {names},_ENV"),
+        format!("for {names},_ENV in f do end"),
+        format!("function f({names},_ENV) end"),
+    ] {
+        let error = parse_unfinalized(&source).expect_err("even discarded names are validated");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::SyntaxError(SyntaxError::UnsupportedEnvironmentName)
+        ));
+    }
+
+    // Truncating the count to MAX_LOCALS would let this tail fit.
+    let source = format!("local {names} = 1, 2, f()");
+    let error = parse_unfinalized(&source).expect_err("the call needs too many results");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::SyntaxError(SyntaxError::TooManyFixedResults)
+    ));
+
+    for header in [
+        format!("function f({names},...)"),
+        format!("for {names} in"),
+        format!("local {names} = 1"),
+    ] {
+        let error = parse_unfinalized(&header).expect_err("the header exceeds the local limit");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::SyntaxError(SyntaxError::TooManyLocals)
+        ));
+        assert_eq!(error.column() as usize, header.len() + 1);
+    }
+}
+
+#[test]
+fn oversized_concat_still_parses_the_last_operand() {
+    let chain = vec!["1"; usize::from(MAX_EXPRESSIONS)].join(" .. ");
+    parse_unfinalized(&format!("return {chain}")).expect("the full concat width fits");
+    let source = format!("return {chain} .. 2 .. 3");
+    let error = parse_unfinalized(&source).expect_err("the chain exceeds the operand limit");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::SyntaxError(SyntaxError::TooManyExpressions)
+    ));
+    assert_eq!(error.column() as usize, source.len() + 1);
+    let error = parse_unfinalized(&format!("{source} ..")).expect_err("missing final operand");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::SyntaxError(SyntaxError::UnexpectedEof)
+    ));
+}
+
+#[test]
 fn local_limit_matches_its_error_message() {
     let source = format!("local {}", identifier_list("v", MAX_LOCALS));
     parse_unfinalized(&source).expect("MAX_LOCALS local variables must compile");
@@ -1288,6 +1368,11 @@ fn table_template_field_limit_uses_the_generic_fallback() {
     let source = format!("t = {{{}}}", named_table_fields(MAX_TABLE_TEMPLATE_FIELDS));
     let bytecode = parse_unfinalized(&source).expect("MAX_TABLE_TEMPLATE_FIELDS fields must fit");
     assert_eq!(bytecode.table_templates[0].len(), MAX_TABLE_TEMPLATE_FIELDS);
+    let stores = opcodes(&bytecode, Instr::OP_INIT_FIELD_PINNED);
+    assert_eq!(stores.len(), MAX_TABLE_TEMPLATE_FIELDS);
+    for (index, store) in stores.iter().enumerate() {
+        assert_eq!(usize::from(store.d()), index);
+    }
 
     let source = format!(
         "t = {{{}}}",
@@ -1297,6 +1382,17 @@ fn table_template_field_limit_uses_the_generic_fallback() {
         parse_unfinalized(&source).expect("one more template field must use generic stores");
     assert!(bytecode.table_templates.is_empty());
     assert!(!opcodes(&bytecode, Instr::OP_NEW_TABLE_PRESIZED).is_empty());
+}
+
+#[test]
+fn nested_constructor_claims_the_last_template_before_its_parent() {
+    let prefix = "t = {a=1,b=2,c=3,d=4,e=5}\n".repeat(MAX_TABLE_TEMPLATES - 1);
+    let source = format!("{prefix}t = {{a=1,b=2,c=3,d=4,e={{a=1,b=2,c=3,d=4,e=5,f=6}}}}");
+    let chunk = parse_unfinalized(&source).expect("the outer constructor can fall back");
+    assert_eq!(chunk.table_templates.len(), MAX_TABLE_TEMPLATES);
+    assert_eq!(chunk.table_templates[MAX_TABLE_TEMPLATES - 1].len(), 6);
+    assert_eq!(opcodes(&chunk, Instr::OP_NEW_TABLE_PRESIZED).len(), 1);
+    assert_eq!(opcodes(&chunk, Instr::OP_INIT_FIELD).len(), 5);
 }
 
 #[test]

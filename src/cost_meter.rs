@@ -51,9 +51,11 @@ use crate::cost_model::{Charge, CostModel, Costing};
 /// library pays per write; no byte read or produced is charged except the
 /// per-byte unit of `string.upper`, `lower` and `reverse`, a match of the
 /// empty pattern is one matcher step, and `string.gmatch`'s first-call
-/// pattern charge is gone. Version 10 validates math arguments before
-/// charging. Invalid calls leave the balance unchanged and report their
-/// argument error even when the budget is spent.
+/// pattern charge is gone. Version 10 validates math, `rawset` and pattern
+/// function arguments before charging, even at a spent budget. A supplied
+/// invalid key still costs a write. Numeric elements of `table.concat` and
+/// numeric replacement results and position captures of `string.gsub` pay
+/// their rendering even when the append exceeds the string size cap.
 pub const COST_MODEL_VERSION: u16 = 10;
 
 /// Debug-only fold cap and charged-site observations.

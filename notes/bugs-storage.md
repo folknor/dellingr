@@ -18,52 +18,6 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## STORE-001 - Re-adding zero can recover the sign of a deleted key
-
-Scopes: `tables`; in the performance hunt, `tables`.
-
-### Account from `tables`
-
-**Key representation inconsistency.** The key normalization contract in src/vm/table.rs preserves the first inserted representation, including negative zero. Ordinary table reinsertion creates a new insertion at the back. The implementation disagrees on which representation belongs to that insertion. The difference reaches pairs, tostring and snapshot key bits.
-
-```lua
-local t = {}
-t[-0.0] = 1
-t.a, t.b, t.c, t.d = 1, 2, 3, 4
-t[0] = nil
-t[0] = 2
-for k in pairs(t) do
-    if k == 0 then return tostring(k) end
-end
-```
-
-The fifth key promotes the part to a map. One dead slot and four live ones mean no compaction. SlotMut::relocate in src/vm/table/hash_slots.rs copies the old key from the dead entry and appends it with the new value. The result is '-0'. Omit the four named keys and the inline shift-out appends the incoming key, giving '0'. Alternatively keep the map and clear a, b and c before re-adding zero. The compacting branch of insert_into_map_with_tombstones also appends the incoming key and gives '0'. All three re-adds have the same numeric key history. A live overwrite consistently keeps the original representation, which is all snapshot_preserves_first_inserted_negative_zero_table_key checks.
-
-There is no explicit public choice of sign across a deletion. The inconsistency is that one ordinary relocation inherits a discarded binding's spelling and the others do not. I would use the incoming key on every fresh insertion, including relocation, and keep the old key for an actual in-place revival under SlotPolicy. The lookup bucket can stay because the hashes agree. Pin both sign directions across inline, map, compacting map, and save/load. Changing this changes replay output and saved bytes.
-
-### Account from `tables` (performance hunt)
-
-**Surprising observable key spelling.** On ordinary map re-add without compaction `SlotMut::relocate` copies the old stored key. The compacting branch instead calls `push_tracked` with the incoming key. Inline shift-out also uses the incoming key. Insert negative zero plus four names, delete zero and re-add positive zero. The five-slot map with one dead position relocates the negative zero. Delete two of the names as well before re-adding and the three dead positions force compaction, producing positive zero. The sign can be observed through the iterated key, for example by division, and in saved bits. This is an inconsistency worth specifying, not a license to normalize stored keys. Making the cases uniform is replay-visible.
-
-## STORE-002 - A structural insert can grow a dead prefix forever
-
-Scope: `tables`.
-
-**Storage and GC pacing.** The window description in docs/limits.md says an append drops a dead prefix once it occupies half the window, with bounded catch-up. The raw positional shift describes growth at the border as an append. It bypasses that maintenance.
-
-```lua
-local q = {1, 'end'}
-for i = 1, 100000 do
-    table.insert(q, #q, i)
-    q[i] = nil
-end
-return #q
-```
-
-Each iteration shifts the final sentinel up one, writes the new item just below it, then deletes the old item. Only two adjacent keys survive. The border grows by one every time. In array_insert_at_len_tracked, pos == len, so this misses the no-shift branch. The structural branch reserves against the full old vector, increments vlen, pushes nil and rotates the last two slots. It never prepares the window. The deletion advances lead but never releases backing. After the loop the vector has 100002 slots, 100000 of them a dead prefix. Capacity contributes to gc_score. There is no old live key pinning the gap. The ordinary q[tail] append case in queue_window_stays_bounded does take the maintenance path.
-
-Include prefix reclamation in the structural shift plan, recomputing the physical bounds after any movement. Test capacity with a moving sentinel, including a partial budget and a migrated run. This is a distinct growth route from the sparse live ranges in the backlog. Reclaiming capacity sooner can change collection timing and string identities.
-
 ## STORE-003 - Arena exhaustion panics after changing the reported allocation count
 
 Scopes: `heap`; in the performance hunt, `snapshot`.

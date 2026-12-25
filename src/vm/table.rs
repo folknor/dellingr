@@ -138,10 +138,10 @@ pub(super) enum NormalizedTableKey<S, O, F> {
 
 /// Apply the common table-key validity and equality rule.
 ///
-/// Tables store the original key value so iteration preserves the first
-/// inserted representation, including negative zero. Load validation uses
-/// the returned key to compare serialized values without duplicating that
-/// rule.
+/// Iteration preserves the key that opened the slot, including the sign of
+/// zero. Live updates and in-place revivals keep it. Re-adding a deleted
+/// key at the back opens a new slot with the incoming representation.
+/// Load validation uses the returned key to compare serialized values.
 #[inline]
 pub(super) fn normalize_table_key<S, O, F>(
     key: TableKeyInput<S, O, F>,
@@ -2389,11 +2389,10 @@ impl Table {
         Ok(())
     }
 
-    /// Make the window end at `vlen` so an append can push. This is the one
-    /// place a window gives storage back: an all-dead window restarts at the
-    /// append key, and a dead prefix of at least half the window is dropped.
-    /// Both run only on an append, never on a nil write, so a traversal that
-    /// clears keys never sees the window move.
+    /// Make the window end at `vlen` so an append can push. An all-dead
+    /// window restarts at the append key, and a dead prefix of at least
+    /// half the window is dropped. Clearing keys during traversal never
+    /// moves the window.
     fn prepare_append(
         &mut self,
         resident: &mut ResidentBytes,
@@ -2619,7 +2618,7 @@ impl Table {
             } else {
                 // The old slot turns vacant, still a dead slot, so
                 // `dead_count` is unchanged.
-                slot.relocate(value, resident)
+                slot.relocate(key, value, resident)
             };
             self.hash_migratable += usize::from(may_migrate(&key));
             #[cfg(debug_assertions)]
@@ -2971,7 +2970,12 @@ impl Table {
         // `len + 1` is nil and becomes the slot the rotation consumes.
         let structural = len == self.vlen;
         let extra = if structural {
-            self.append_growth()?
+            let growth = self.append_growth()?;
+            // Moving the live border up is an append. Trim before planning
+            // the rotation and reservation: even a pos inside the old window
+            // can now need a downward extension after migration.
+            self.prepare_append(resident)?;
+            growth
         } else {
             usize::from(len == self.base + self.array.len())
         };
@@ -4187,6 +4191,81 @@ mod tests {
         assert_eq!(keys(&t), (1..=5).map(n).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn positional_insert_keeps_a_moving_sentinel_bounded() {
+        let mut t = Table::default();
+        fill(&mut t, 1..=2);
+        for head in 1..=1024 {
+            let border = t.array_len();
+            assert_eq!(border, head + 1);
+            t.array_insert(border, n(head)).unwrap();
+            t.insert(n(head), Val::NIL).unwrap();
+            assert_eq!(t.array_live, 2);
+            assert_eq!(t.get(&n(border)), n(head));
+            assert_eq!(t.get(&n(border + 1)), Val::boolean(true));
+            assert!(t.array.len() <= 5);
+            assert!(t.array.capacity() <= 4 * EMPTIED_WINDOW_CAPACITY);
+        }
+    }
+
+    fn sentinel_with_hash_run() -> Table {
+        let mut t = Table::default();
+        fill(&mut t, 1..=128);
+        for key in 1..=126 {
+            t.insert(n(key), Val::NIL).unwrap();
+        }
+        fill(&mut t, 130..=131);
+        t
+    }
+
+    #[test]
+    fn positional_insert_extends_back_into_the_trimmed_prefix() {
+        let mut t = sentinel_with_hash_run();
+        t.array_insert(125, Val::boolean(false)).unwrap();
+        // Key 125 was inside the original window. Trimming moves the base
+        // to 126, then four live keys after migration give two padding slots.
+        assert_eq!(t.base, 122);
+        assert_eq!(keys(&t), [125, 128, 129, 130, 131].map(n));
+        assert_eq!(t.get(&n(125)), Val::boolean(false));
+    }
+
+    #[test]
+    fn positional_insert_trims_before_migration_at_both_budget_cuts() {
+        use crate::error::ErrorKind;
+        use crate::{ArgCount, Program, RetCount, State};
+
+        let program = Program::compile("table.insert(t, 128, false)", None).unwrap();
+        for paid in [1, 2] {
+            let mut state = State::new();
+            state.new_table().unwrap();
+            let ptr = state.stack[0].as_table_ptr().unwrap();
+            state
+                .heap
+                .edit_table(ptr)
+                .replace_for_test(sentinel_with_hash_run());
+            state.set_global("t").unwrap();
+            state.load(&program).unwrap();
+            state.set_cost_budget(paid).unwrap();
+            let result = state.call(ArgCount::Fixed(0), RetCount::Fixed(0));
+            if paid == 1 {
+                assert!(matches!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::BudgetExceeded { .. }
+                ));
+            } else {
+                result.unwrap();
+            }
+            let table = state.heap.table(ptr);
+            assert_eq!((table.base, table.array_live, table.vlen), (126, 5, 131));
+            assert!(table.array.capacity() <= 4 * EMPTIED_WINDOW_CAPACITY);
+            assert_eq!(table.hash_live_len(), 0);
+            assert_eq!(table.get(&n(128)), Val::boolean(paid == 1));
+            for key in [127, 129, 130, 131] {
+                assert_eq!(table.get(&n(key)), Val::boolean(true));
+            }
+        }
+    }
+
     fn keys(t: &Table) -> Vec<Val> {
         let mut control = Val::NIL;
         let mut keys = Vec::new();
@@ -5059,6 +5138,69 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn zero_key_sign_follows_the_insertion_that_opened_the_slot() {
+        for original in [-0.0_f64, 0.0] {
+            let incoming = -original;
+            // Inline shift, map relocation, then map compaction (three dead
+            // slots against two live ones).
+            for (others, cleared) in [(2, 0), (4, 0), (4, 2)] {
+                let mut t = Table::default();
+                t.insert(Val::num(original), n(1)).unwrap();
+                fill_hash(&mut t, 1..=others);
+                t.insert(Val::num(incoming), n(2)).unwrap();
+                assert_eq!(keys(&t)[0].as_num().unwrap().to_bits(), original.to_bits());
+                t.insert(Val::num(incoming), Val::NIL).unwrap();
+                for key in 1..=cleared {
+                    t.insert(h(key), Val::NIL).unwrap();
+                }
+                t.insert(Val::num(incoming), n(3)).unwrap();
+                let check = |table: &Table| {
+                    let last = *keys(table).last().unwrap();
+                    assert_eq!(last.as_num().unwrap().to_bits(), incoming.to_bits());
+                    assert_eq!(table.get(&Val::num(original)), n(3));
+                };
+                check(&t);
+                #[cfg(feature = "snapshot")]
+                {
+                    let mut state = crate::State::new();
+                    state.new_table().unwrap();
+                    let ptr = state.stack[0].as_table_ptr().unwrap();
+                    state.heap.edit_table(ptr).replace_for_test(t);
+                    state.set_global("t").unwrap();
+                    let save = state.save_state().unwrap();
+                    let mut loaded = crate::State::load_state(
+                        &save.bytes,
+                        Box::new(crate::DefaultCallbacks),
+                        |_| Ok::<(), std::convert::Infallible>(()),
+                    )
+                    .unwrap();
+                    loaded.get_global("t").unwrap();
+                    check(loaded.heap.table(loaded.stack[0].as_table_ptr().unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_key_revival_in_place_keeps_the_original_sign() {
+        let mut t = Table::default();
+        t.set_slot_policy_tracked(
+            &mut ResidentBytes::default(),
+            SlotPolicy {
+                revive_in_place: true,
+                retain_dead: true,
+            },
+        );
+        t.insert(Val::num(-0.0), n(1)).unwrap();
+        t.insert(n(0), Val::NIL).unwrap();
+        t.insert(n(0), n(2)).unwrap();
+        assert_eq!(
+            keys(&t)[0].as_num().unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
     }
 
     #[cfg(feature = "snapshot")]

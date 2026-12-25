@@ -53,13 +53,6 @@ Scope: `heap`.
 - In the same file, `many_closures_shared_upvalue` changes `shared.value`, never `shared`. The ten closures get ten separate closed cells containing one table handle. A test for shared cells should rebind a captured scalar or replace the table through one closure and read it through another across collections.
 - `value_capture_cells_survive_the_closure_allocation_collection` describes cells already existing when the allocation collects. `reg_closure` now checks for collection before constructing the cells and publishes through a no-GC allocator. The test still usefully protects that ordering. Its explanation should describe the ordering. Likewise the inventory's `OpenUpvalue` comment refers to mid-capture collection even though that section cannot collect.
 
-## TEST-003 - The anchor GC tests check less than their names say
-
-Scope: `heap`.
-
-- `tests/integration/host/anchor.rs`, `anchored_closure_survives_gc_after_global_dropped`, calls `captured = 7` at top level. That is a global which remains rooted throughout. The test proves the anchored closure survives. Its comment about a captured value is misleading. Use a local table held only by the closure to exercise the edge from registry through closure and cell to table.
-- `callback_dropping_an_anchor_mid_execution_is_collected_safely` checks the caller's kept table and the logical handle count. The count subtracts queued drops even if collection failed to drain them. Compare object counts immediately around each drop and collection after establishing a collected baseline. The foreign-thread test joins before collecting, so it covers synchronized release. A separate concurrent drain test can accept either outcome for the racing cycle and require exact convergence after join and one more collection.
-
 ## TEST-004 - tombstoned_keys_and_values_are_not_gc_roots asserts the opposite of its name
 
 Scopes: `heap`, `tables`.
@@ -96,36 +89,6 @@ The tests in `tests/native_stack.rs` and `src/compiler.rs` exercise individual n
 
 The native stack coverage exercises deep individual syntax forms and flat chains. A useful additional test combines precedence levels within every parenthesis. Start with x and repeatedly surround it with `x or x and x < x .. x + x * ( ... )`. Each wrapper adds two active syntax units but keeps several Generator::expr, logical, compare_value and arith frames live during descent. The simple parenthesis case normalizes away in the tree. I could not establish an actual stack overflow by inspection. Treat this as an unverified coverage concern under the documented 2 MiB parse envelope.
 
-## TEST-008 - captured_non_number_leaf_fails_in_the_callee bypasses the guard
-
-Scope: `fast-paths`.
-
-**One named guard test bypasses the guard.** `captured_non_number_leaf_fails_in_the_callee` uses `function run() return f(1) end`. `Generator::return_stmt` emits a tail call. `tail_call_from_lua` tries library leaves only and admits a Lua closure normally. Neither twin exercises the numeric capture check in `try_numeric_leaf`. Use `return (f(1))` or a local result and retain the tail call as a separate control.
-
-## TEST-009 - Some every-budget sweeps stop before the run completes
-
-Scope: `fast-paths`.
-
-**Some every-budget sweeps omit the end.** In `numeric_leaf_matches_canonical_call_at_every_budget`, the custom model prices each step helper at 9 (Mul 0, Sub 5, Negate 3, Div 1). Two calls and one loop Add over 40 passes, plus the peek global write, cost 761. The sweep stops at 500. It never reaches the final 261 units or successful completion under that model. Derive each upper bound from a successful canonical run and include a budget above it for strict fold admission. `region_outcome_at` also discards the returned value. Compare it independently of the three values exposed by peek.
-
-## TEST-010 - One field leaf example uses a global and is never a leaf
-
-Scope: `fast-paths`.
-
-**One field leaf example uses a global.** The second example in `field_leaf_declines_to_canonical_semantics` says it runs a typed loop with a storing leaf. Its `acc` is global, so g contains GET_GLOBAL, which the leaf scanner accepts only in region mode. The loop cannot resolve g to a leaf. Make acc local to the enclosing chunk to test the claimed path.
-
-## TEST-011 - The fast-path differential cannot certify path selection
-
-Scopes: `fast-paths`; in the performance hunt, `loop-regions`.
-
-### Account from `fast-paths`
-
-**The differential cannot certify path selection.** The numeric sweeps change the source to discourage recognition, and separate unit tests count plans on other sources. Neither proves the measured call or loop actually committed. A test-only switch on identical bytecode plus per-run observations of entry, commit and fallback PC would cover the failure above without changing frame layout or captures. This would also make it possible to compare the same saved program cold and warm.
-
-### Account from `loop-regions` (performance hunt)
-
-Several differential tests in tests/integration/runtime/numeric_loop_execution.rs use a free unread upvalue or boolean load to force canonical execution. More permissive lowering or dead-code elimination can make both twins optimized. Verify the oracle stays canonical with a test-only direct execution choice or explicit plan and path assertions. A comparison of two equal results alone does not establish coverage.
-
 ## TEST-012 - The library-leaf observations lose information
 
 Scope: `fast-paths`.
@@ -149,6 +112,12 @@ Scope: `strings`.
 Scope: `host-api`.
 
 **The cross-thread interrupt test can pass without concurrent execution.** a_free_loop_stops_when_another_thread_triggers sleeps on the trigger thread while the other thread still has to compile, load and enter Lua. If the runner is delayed, the initial admission can observe the trigger. Use a callback that signals an already-entered chunk to coordinate the trigger and assert the interruption site. The separate synchronous loop tests do cover back edges.
+
+## TEST-017 - A fast-path assertion is satisfied by any loop in the program
+
+Scope: `fast-paths`.
+
+The region path assertions in `tests/integration/runtime/numeric_loop_execution.rs` require only that some event of the expected kind happened during `run()`. In a test with several loops, one loop can stop forming a region without the test noticing. Three tests in this file turned out to have been comparing canonical dispatch with itself, so the gap is a real one. Tie each assertion to the loop it is about.
 
 ## TEST-016 - check_window_below_open_upvalue uses a child full admission would reject
 

@@ -7,6 +7,11 @@
 //! comment above the default sweep). Tests placed here therefore run
 //! concurrently: each builds its own `State` and must keep to small memory.
 //!
+//! The numeric-paths lane uses the same compiled program in both arms,
+//! disabling regions and direct numeric leaves for the oracle. It checks
+//! actual commits on a complete run. The ordinary builds keep the source
+//! twins as independent regression cases without instrumentation.
+//!
 //! A sweep compiles each source once and loads the `Program` into a fresh
 //! State per outcome: a `Program` is immutable bytecode, and every cache,
 //! region plan and interned literal belongs to the State that loads it, so
@@ -17,7 +22,7 @@
 /// its selector from it, so a rename fails there instead of moving the tests.
 pub(crate) const MODULE: &str = module_path!();
 
-use dellingr::{ArgCount, Charge, CostModel, Costing, RetCount, State};
+use dellingr::{ArgCount, Charge, CostModel, Costing, Program, RetCount, State};
 
 use crate::support;
 use crate::support::PushNewRustFn;
@@ -48,15 +53,81 @@ fn region_program(twin: &str) -> String {
     )
 }
 
-/// How `run()` ended: `Ok` or the refusal's whole `Debug` record (kind with
-/// `used` and `budget`, line, column, source and stack trace), so a region
-/// that refused at another instruction or with another trace than
-/// canonical dispatch differs here, not only in the meter.
-type Ending = Result<(), String>;
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    Canonical,
+    Leaf,
+    ShortBranch,
+    StoringCalls,
+    Region,
+    RegionCall,
+    Ipairs,
+    Handoff,
+}
+
+impl Path {
+    // Observe only run(), excluding the setup chunk and peek(). Low
+    // budgets can refuse before entry or force a first-pass handoff.
+    fn call(self, state: &mut State, budget: i64) -> Ending {
+        let call = |state: &mut State| state.call(ArgCount::Fixed(0), RetCount::Fixed(1));
+        #[cfg(feature = "cost-fold-cap")]
+        let result = {
+            let regions = !matches!(self, Self::Canonical | Self::Leaf | Self::ShortBranch);
+            let leaves = !matches!(self, Self::Canonical);
+            let (result, events) = State::with_numeric_paths(regions, leaves, || call(state));
+            let saw = |name| events.iter().any(|&(event, _)| event == name);
+            if !regions {
+                assert!(!saw("region entry"), "{self:?}: {events:?}");
+            }
+            if !leaves {
+                assert!(events.is_empty(), "{self:?}: {events:?}");
+            } else if (budget == i64::MAX || matches!(self, Self::ShortBranch))
+                && !cfg!(any(
+                    feature = "fault-injection",
+                    feature = "disable-inline-caches"
+                ))
+            {
+                let observed = match self {
+                    Self::Canonical => unreachable!(),
+                    Self::Leaf => saw("leaf entry") && saw("leaf commit"),
+                    Self::ShortBranch => saw("path commit"),
+                    Self::StoringCalls => {
+                        events
+                            .iter()
+                            .filter(|(name, _)| *name == "region call")
+                            .count()
+                            == 5
+                    }
+                    Self::Region => saw("region pass"),
+                    Self::RegionCall => saw("region call"),
+                    Self::Ipairs => saw("ipairs pass") && saw("region call"),
+                    Self::Handoff => {
+                        !saw("region call")
+                            && matches!(
+                                events.as_slice(),
+                                [("region entry", _), ("region fallback", pc), ("leaf entry", call), ..]
+                                    if pc == call
+                            )
+                    }
+                };
+                assert!(observed, "{self:?}: {events:?}");
+            }
+            result
+        };
+        #[cfg(not(feature = "cost-fold-cap"))]
+        let result = call(state);
+        ending(result, budget)
+            .map(|()| state.to_number(-1).expect("run returns a number").to_bits())
+    }
+}
+
+// Compare the returned number independently of peek, including NaNs and
+// signed zero. A refusal includes its kind, meter, location and traceback.
+type Ending = Result<u64, String>;
 
 /// `Ok`, or the budget refusal as an `Ending`; any other error panics, so
 /// a sweep cannot degenerate into two equal failures of another kind.
-fn ending<T>(result: Result<T, dellingr::error::Error>, budget: i64) -> Result<T, String> {
+fn ending(result: dellingr::Result<()>, budget: i64) -> Result<(), String> {
     result.map_err(|error| {
         assert!(
             matches!(
@@ -69,17 +140,58 @@ fn ending<T>(result: Result<T, dellingr::error::Error>, budget: i64) -> Result<T
     })
 }
 
-/// Outcome of `run()` under `budget`: how it ended, the meter, and what
-/// the captured locals hold afterwards.
-fn region_outcome(
-    model: &CostModel,
-    program: &dellingr::Program,
-    budget: i64,
-) -> (Ending, u64, [f64; 3]) {
-    region_outcome_at(model, program, budget, false)
+// Instrumented builds select the path at execution time. Ordinary
+// builds still need the alternate source to discourage recognition.
+fn reference<'a>(program: &'a Program, alternate: &'a Program) -> &'a Program {
+    if cfg!(feature = "cost-fold-cap") {
+        program
+    } else {
+        alternate
+    }
 }
 
-/// `region_outcome`, where with `collecting` the program's `arm()`, called
+// One successful reference run establishes the range even for a custom
+// model. Include one unit of slack for strict fold admission, and a full
+// run where even a leaf's untaken paths fit.
+fn sweep<T: PartialEq + std::fmt::Debug>(
+    model: &CostModel,
+    fast: &Program,
+    twin: &Program,
+    path: Path,
+    outcome: impl Fn(&Program, Path, i64) -> (Ending, u64, T),
+) -> T {
+    let oracle = reference(fast, twin);
+    let whole = outcome(oracle, Path::Canonical, i64::MAX);
+    assert!(whole.0.is_ok(), "reference under {model:?}: {whole:?}");
+    assert_eq!(
+        outcome(fast, path, i64::MAX),
+        whole,
+        "{path:?} under {model:?}"
+    );
+    let used = i64::try_from(whole.1).expect("small fixed program");
+    for budget in -1..=used + 1 {
+        assert_eq!(
+            outcome(fast, path, budget),
+            outcome(oracle, Path::Canonical, budget),
+            "{path:?}, budget {budget} under {model:?}"
+        );
+    }
+    whole.2
+}
+
+fn compare(
+    model: &CostModel,
+    fast: &Program,
+    twin: &Program,
+    path: Path,
+    collecting: bool,
+) -> [u64; 3] {
+    sweep(model, fast, twin, path, |program, mode, budget| {
+        region_outcome(model, program, mode, budget, collecting)
+    })
+}
+
+/// With `collecting` the program's `arm()`, called
 /// just before its loop, leaves automatic GC pressure that only a
 /// checkpoint can service: the policy's zero initial threshold is due at
 /// once and arms the poll, so the first poll after it collects. In an
@@ -91,12 +203,13 @@ fn region_outcome(
 /// allocations would collect it and raise the threshold past the live
 /// count, and a host-set threshold (`gc_set_threshold`) is manual, which a
 /// checkpoint never services.
-fn region_outcome_at(
+fn region_outcome(
     model: &CostModel,
-    program: &dellingr::Program,
+    program: &Program,
+    path: Path,
     budget: i64,
     collecting: bool,
-) -> (Ending, u64, [f64; 3]) {
+) -> (Ending, u64, [u64; 3]) {
     let mut state = State::builder()
         .costing(Costing::Metered(model.clone()))
         .build();
@@ -113,10 +226,7 @@ fn region_outcome_at(
     support::run_program(&mut state, program);
     state.set_cost_budget(budget).expect("the State is metered");
     state.get_global("run").expect("run is defined");
-    let completed = ending(
-        state.call(ArgCount::Fixed(0), RetCount::Fixed(1)).map(drop),
-        budget,
-    );
+    let completed = path.call(&mut state, budget);
     let used = state.cost_used();
     state
         .set_cost_budget(i64::MAX)
@@ -125,7 +235,7 @@ fn region_outcome_at(
     // `peek = function ...` is a charged global write: a budget too small
     // for it leaves no closure, the same on both paths.
     if state.typ(-1) == dellingr::LuaType::Nil {
-        return (completed, used, [f64::MIN; 3]);
+        return (completed, used, [f64::MIN.to_bits(); 3]);
     }
     state
         .call(ArgCount::Fixed(0), RetCount::Fixed(3))
@@ -135,7 +245,7 @@ fn region_outcome_at(
         state.to_number(-2).expect("last is a number"),
         state.to_number(-1).expect("k is a number"),
     ];
-    (completed, used, values)
+    (completed, used, values.map(f64::to_bits))
 }
 
 #[test]
@@ -151,13 +261,7 @@ fn numeric_loop_region_matches_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=600 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -197,9 +301,6 @@ fn literal_region_program(twin: &str) -> String {
 fn literal_region_matches_canonical_dispatch_at_every_budget() {
     let region = support::compile(literal_region_program(""));
     let canonical = support::compile(literal_region_program("local _u = up"));
-    let bits = |(completed, used, values): (Ending, u64, [f64; 3])| {
-        (completed, used, values.map(f64::to_bits))
-    };
     let models = [
         CostModel::default(),
         CostModel::default()
@@ -209,13 +310,7 @@ fn literal_region_matches_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=700 {
-            assert_eq!(
-                bits(region_outcome(model, &region, budget)),
-                bits(region_outcome(model, &canonical, budget)),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -249,9 +344,6 @@ fn nan_region_program(twin: &str) -> String {
 fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
     let region = support::compile(nan_region_program(""));
     let canonical = support::compile(nan_region_program("local _u = up"));
-    let bits = |(completed, used, values): (Ending, u64, [f64; 3])| {
-        (completed, used, values.map(f64::to_bits))
-    };
     let models = [
         CostModel::default(),
         CostModel::default()
@@ -260,18 +352,14 @@ fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=700 {
-            assert_eq!(
-                bits(region_outcome(model, &region, budget)),
-                bits(region_outcome(model, &canonical, budget)),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
 /// A loop reading fields of an upvalue table and of a local table it never
 /// writes, besides arithmetic, so it runs as a region with invariant reads.
+/// A field of the upvalue is read into a new local, as a region takes such a
+/// read only where the field replaces the table in the same register.
 fn field_region_program(twin: &str) -> String {
     format!(
         r#"
@@ -283,7 +371,8 @@ fn field_region_program(twin: &str) -> String {
             local obj = {{ gain = 0.25 }}
             for i = 1, 40 do
                 sum = sum + cfg.rate * i - obj.gain
-                last = cfg.bias
+                local bias = cfg.bias
+                last = bias
                 k = sum * obj.gain
                 {twin}
             end
@@ -305,13 +394,7 @@ fn numeric_loop_region_with_field_reads_matches_canonical_dispatch_at_every_budg
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=400 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -401,26 +484,17 @@ fn numeric_loop_region_writing_upvalues_matches_canonical_dispatch_at_every_budg
         let region = support::compile(upvalue_write_program("", open));
         let canonical = support::compile(upvalue_write_program("local _u = up", open));
         for model in &models {
-            for budget in -1..=900 {
-                assert_eq!(
-                    region_outcome(model, &region, budget),
-                    region_outcome(model, &canonical, budget),
-                    "budget {budget} under {model:?}, open {open}"
-                );
-            }
-            // A collection at the region's first back-edge checkpoint, while
-            // an open cell still holds its entry number.
-            assert_eq!(
-                region_outcome_at(model, &region, i64::MAX, true),
-                region_outcome_at(model, &canonical, i64::MAX, true),
-                "collecting under {model:?}, open {open}"
-            );
+            compare(model, &region, &canonical, Path::Region, false);
+            // Collect at the first back edge with the entry value still in the cell.
+            compare(model, &region, &canonical, Path::Region, true);
         }
     }
 }
 
 /// A loop with forward branches, a write on one arm only, and indexed reads
-/// of an upvalue table and of a local table it never writes. `ys` misses
+/// of an upvalue table and of a local table it never writes. The upvalue
+/// read's key is a local, as a region takes such a read only with the table
+/// load adjacent to the index. `ys` misses
 /// past 25 and answers through `__index`, which exits the region mid-body
 /// to canonical dispatch.
 fn control_region_program(twin: &str) -> String {
@@ -435,7 +509,8 @@ fn control_region_program(twin: &str) -> String {
             local ys = setmetatable({{}}, {{ __index = function(_, key) return key * 2 end }})
             for i = 1, 25 do ys[i] = 31 - i end
             for i = 1, 40 do
-                local a = xs[i % 30 + 1]
+                local j = i % 30 + 1
+                local a = xs[j]
                 local b = ys[i]
                 if a < b or b == 7 then
                     sum = sum + a
@@ -465,13 +540,7 @@ fn numeric_loop_region_with_branches_matches_canonical_dispatch_at_every_budget(
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -529,13 +598,7 @@ fn numeric_loop_region_with_decided_tests_matches_canonical_dispatch_at_every_bu
     ];
     for model in &models {
         for collecting in [false, true] {
-            for budget in -1..=1400 {
-                assert_eq!(
-                    region_outcome_at(model, &region, budget, collecting),
-                    region_outcome_at(model, &canonical, budget, collecting),
-                    "budget {budget} under {model:?}, collecting {collecting}"
-                );
-            }
+            compare(model, &region, &canonical, Path::Region, collecting);
         }
     }
 }
@@ -580,13 +643,7 @@ fn numeric_leaf_matches_canonical_call_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=500 {
-            assert_eq!(
-                region_outcome(model, &leaf, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &leaf, &canonical, Path::Leaf, false);
     }
 }
 
@@ -622,8 +679,17 @@ fn while_branching_leaf_program(twin: &str) -> String {
 fn branching_leaf_admitted_by_path_matches_canonical_call_at_every_budget() {
     let leaf = support::compile(while_branching_leaf_program(""));
     let canonical = support::compile(while_branching_leaf_program("local _u = false"));
+    // With default weights the peek write and -k leave two units.
+    // The first pick skips the multiply and subtract: one unit fits,
+    // while its three-unit whole weight does not.
+    let model = CostModel::default();
+    let oracle = reference(&leaf, &canonical);
+    assert_eq!(
+        region_outcome(&model, &leaf, Path::ShortBranch, 4, false),
+        region_outcome(&model, oracle, Path::Canonical, 4, false)
+    );
     let models = [
-        CostModel::default(),
+        model,
         CostModel::default()
             .with(Charge::Add, 0)
             .with(Charge::Sub, 5)
@@ -631,13 +697,7 @@ fn branching_leaf_admitted_by_path_matches_canonical_call_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=700 {
-            assert_eq!(
-                region_outcome(model, &leaf, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &leaf, &canonical, Path::Leaf, false);
     }
 }
 
@@ -692,13 +752,7 @@ fn captured_number_leaf_matches_canonical_call_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=400 {
-            assert_eq!(
-                region_outcome(model, &leaf, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &leaf, &canonical, Path::Leaf, false);
     }
 }
 
@@ -730,19 +784,8 @@ fn mixed_leaf_rereads_both_captures_between_calls() {
     let leaf = support::compile(source(""));
     let canonical = support::compile(source("local _u = false"));
     let model = CostModel::default();
-    let (result, used, values) = region_outcome(&model, &leaf, i64::MAX);
-    result.expect("both calls complete");
-    assert_eq!(
-        values.map(f64::to_bits),
-        [15.0, 23.0, 7.0].map(f64::to_bits)
-    );
-    for budget in -1..=i64::try_from(used).expect("small fixed program") + 1 {
-        assert_eq!(
-            region_outcome(&model, &leaf, budget),
-            region_outcome(&model, &canonical, budget),
-            "budget {budget}"
-        );
-    }
+    let values = compare(&model, &leaf, &canonical, Path::Leaf, false);
+    assert_eq!(values, [15.0, 23.0, 7.0].map(f64::to_bits));
 }
 
 /// A typed loop calling leaves that read number captures: a value capture
@@ -811,36 +854,64 @@ fn region_calling_captured_number_leaves_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=600 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::RegionCall, false);
     }
 }
 
-/// A captured non-number fails in the callee, at its own line, as
-/// canonical dispatch does.
+// Parentheses keep the CALL whose numeric leaf guard sees the table.
+// A tail call admits a Lua closure directly and never tries that guard.
+fn captured_table_error(expression: &str, tail: bool) {
+    let source = |prefix: &str| {
+        support::compile(format!(
+            "local x = {{}}\nlocal function f(y)\n{prefix}\nreturn x + y\nend\nfunction run() return {expression} end"
+        ))
+    };
+    let outcome = |program: &Program, enabled: bool| {
+        let mut state = State::new();
+        support::run_program(&mut state, program);
+        state.get_global("run").expect("run is defined");
+        let call = |state: &mut State| state.call(ArgCount::Fixed(0), RetCount::Fixed(1));
+        #[cfg(feature = "cost-fold-cap")]
+        let result = {
+            let (result, events) = State::with_numeric_paths(false, enabled, || call(&mut state));
+            if enabled && !tail && !cfg!(feature = "fault-injection") {
+                let [("leaf entry", call), ("capture fallback", resume)] = events.as_slice() else {
+                    panic!("expected a capture refusal: {events:?}");
+                };
+                assert_eq!(call, resume);
+            } else {
+                assert!(events.is_empty(), "{events:?}");
+            }
+            result
+        };
+        #[cfg(not(feature = "cost-fold-cap"))]
+        let result = call(&mut state);
+        let error = result.expect_err("adding a table fails");
+        assert_eq!(
+            error.line_num(),
+            4,
+            "tail {tail}, enabled {enabled}: {error}"
+        );
+        assert!(
+            error.to_string().contains("arithmetic on a table"),
+            "{error}"
+        );
+        format!("{error:?}")
+    };
+    let program = source("");
+    let twin = source("local _u = false");
+    let expected = outcome(reference(&program, &twin), false);
+    assert_eq!(outcome(&program, true), expected);
+}
+
 #[test]
 fn captured_non_number_leaf_fails_in_the_callee() {
-    let source = |twin: &str| {
-        format!(
-            "local x = {{}}\nlocal function f(y)\n{twin}\nreturn x + y\nend\nfunction run() return f(1) end"
-        )
-    };
-    let outcome = |source: String| {
-        let program = support::compile(source);
-        let mut state = State::builder().build();
-        support::run_program(&mut state, &program);
-        state.get_global("run").expect("run is defined");
-        let error = state
-            .call(ArgCount::Fixed(0), RetCount::Fixed(1))
-            .expect_err("adding a table fails");
-        error.to_string()
-    };
-    assert_eq!(outcome(source("")), outcome(source("local _u = false")));
+    captured_table_error("(f(1))", false);
+}
+
+#[test]
+fn captured_non_number_tail_call_fails_in_the_callee() {
+    captured_table_error("f(1)", true);
 }
 
 /// A typed loop calling global numeric leaves, one with a temporary above
@@ -883,13 +954,7 @@ fn numeric_loop_region_with_leaf_calls_matches_canonical_dispatch_at_every_budge
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=700 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::RegionCall, false);
     }
 }
 
@@ -1016,13 +1081,40 @@ fn field_leaf_matches_canonical_call_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &leaf, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &leaf, &canonical, Path::Leaf, false);
+    }
+}
+
+#[test]
+fn region_calls_storing_field_leaf_on_every_pass() {
+    // Capture acc: a global load inside g would exclude it from leaf plans.
+    let program = support::compile(
+        r#"
+        local acc = { v = 0 }
+        function g(x) acc.v = acc.v + x return x end
+        function run()
+            local s = 0
+            for i = 1, 5 do s = g(i) end
+            return s + acc.v
+        end
+        "#,
+    );
+    // The second run reuses the warmed call and field sites.
+    let run = |path: Path| {
+        let mut state = State::new();
+        support::run_program(&mut state, &program);
+        [20.0_f64, 35.0].map(|expected| {
+            state.set_cost_budget(i64::MAX).expect("metered State");
+            state.get_global("run").expect("run is defined");
+            let result = path.call(&mut state, i64::MAX);
+            assert_eq!(result, Ok(expected.to_bits()));
+            state.pop(1).expect("run left one result");
+            state.cost_used()
+        })
+    };
+    let used = run(Path::StoringCalls);
+    if cfg!(feature = "cost-fold-cap") {
+        assert_eq!(used, run(Path::Canonical));
     }
 }
 
@@ -1052,18 +1144,6 @@ fn field_leaf_declines_to_canonical_semantics() {
     "##,
     );
     assert_eq!(n, 5.0);
-    // A typed loop calling a leaf that stores reads each field from its slot
-    // on every call.
-    let n = eval_number(
-        r#"
-        acc = { v = 0 }
-        function g(x) acc.v = acc.v + x return x end
-        local s = 0
-        for i = 1, 5 do s = g(i) end
-        return s + acc.v
-    "#,
-    );
-    assert_eq!(n, 20.0);
     let error = support::run_error(
         r#"
         local function add(t, n) t.x = t.x + n return t.x end
@@ -1141,13 +1221,7 @@ fn numeric_loop_region_with_method_calls_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=1200 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::RegionCall, false);
     }
 }
 
@@ -1216,7 +1290,9 @@ fn numeric_loop_region_method_calls_decline_what_a_store_could_change() {
 /// one inheriting two `__index` levels up, one record holding the method
 /// itself, one class whose method is no leaf, one record inheriting a field
 /// its method reads, and a method storing into its record, which the loop
-/// then reads and stores. The loop is nested in a round loop, with a branch
+/// then reads and stores. The call's result goes through a local, as
+/// `sum + s:area()` copies `sum` between the record's load and its method
+/// lookup, which no region takes. The loop is nested in a round loop, with a branch
 /// beside the call and a `break` out of the inner loop. `{twin}` goes into
 /// the inner body, where an unread upvalue load keeps every loop canonical,
 /// and `{leaf_twin}` into every leaf, where a free boolean load makes it no
@@ -1272,7 +1348,8 @@ fn record_method_program(twin: &str, leaf_twin: &str) -> String {
                 for i = 1, 9 do
                     if round == 3 and i == 6 then break end
                     local s = shapes[i]
-                    sum = sum + s:area()
+                    local area = s:area()
+                    sum = sum + area
                     if sum > 40 then sum = sum - 40 end
                     k = k + i
                     {twin}
@@ -1298,13 +1375,7 @@ fn numeric_loop_region_with_method_calls_on_records_matches_canonical_dispatch_a
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::RegionCall, false);
     }
 }
 
@@ -1378,8 +1449,8 @@ fn captured_method_program(twin: &str, leaf_twin: &str) -> String {
 #[test]
 fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_budget() {
     let region = support::compile(captured_method_program("", ""));
-    // Only the loop canonical: the same leaves, called directly.
     let direct = support::compile(captured_method_program("local _u = up", ""));
+    let direct = reference(&region, &direct);
     let canonical = support::compile(captured_method_program("local _u = up", "local _u = false"));
     let models = [
         CostModel::default(),
@@ -1390,22 +1461,8 @@ fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_
         CostModel::zero(),
     ];
     for model in &models {
-        // The sweep's top budget runs the whole program, D included.
-        let whole = region_outcome(model, &region, i64::MAX);
-        assert_eq!(whole.0, Ok(()), "under {model:?}");
-        for budget in (-1..=900).chain([i64::MAX]) {
-            let expected = region_outcome(model, &canonical, budget);
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                expected,
-                "budget {budget} under {model:?}"
-            );
-            assert_eq!(
-                region_outcome(model, &direct, budget),
-                expected,
-                "direct leaves, budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, direct, &canonical, Path::Leaf, false);
     }
 }
 
@@ -1476,13 +1533,7 @@ fn branching_field_leaves_match_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &fast, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &fast, &canonical, Path::RegionCall, false);
     }
 }
 
@@ -1541,20 +1592,9 @@ fn straight_line_loops_calling_branching_leaves_match_canonical_dispatch_at_ever
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &fast, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-            // Armed pressure makes the region hand its first `clamp` call
-            // to dispatch, whose call admission collects.
-            assert_eq!(
-                region_outcome_at(model, &fast, budget, true),
-                region_outcome_at(model, &canonical, budget, true),
-                "budget {budget} under {model:?}, a call under GC pressure"
-            );
-        }
+        compare(model, &fast, &canonical, Path::RegionCall, false);
+        // Armed pressure hands the first clamp call back to dispatch.
+        compare(model, &fast, &canonical, Path::Handoff, true);
     }
 }
 
@@ -1602,13 +1642,7 @@ fn numeric_loop_region_with_nested_loops_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -1674,13 +1708,7 @@ fn numeric_loop_region_with_records_matches_canonical_dispatch_at_every_budget()
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -1769,13 +1797,7 @@ fn ipairs_region_with_records_matches_canonical_dispatch_at_every_budget() {
     ];
     for model in &models {
         for collecting in [false, true] {
-            for budget in -1..=900 {
-                assert_eq!(
-                    region_outcome_at(model, &region, budget, collecting),
-                    region_outcome_at(model, &canonical, budget, collecting),
-                    "budget {budget} under {model:?}, collecting {collecting}"
-                );
-            }
+            compare(model, &region, &canonical, Path::Ipairs, collecting);
         }
     }
 }
@@ -1840,13 +1862,7 @@ fn numeric_loop_region_with_keyed_records_matches_canonical_dispatch_at_every_bu
         CostModel::zero(),
     ];
     for model in &models {
-        for budget in -1..=900 {
-            assert_eq!(
-                region_outcome(model, &region, budget),
-                region_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        compare(model, &region, &canonical, Path::Region, false);
     }
 }
 
@@ -1913,13 +1929,7 @@ fn numeric_loop_region_with_record_tests_matches_canonical_dispatch_at_every_bud
     ];
     for model in &models {
         for collecting in [false, true] {
-            for budget in -1..=700 {
-                assert_eq!(
-                    region_outcome_at(model, &region, budget, collecting),
-                    region_outcome_at(model, &canonical, budget, collecting),
-                    "budget {budget} under {model:?}, collecting {collecting}"
-                );
-            }
+            compare(model, &region, &canonical, Path::Region, collecting);
         }
     }
 }
@@ -1979,9 +1989,10 @@ fn record_test_root_program(twin: &str) -> String {
 /// roots at its last collection decided.
 fn rooted_outcome(
     model: &CostModel,
-    program: &dellingr::Program,
+    program: &Program,
+    path: Path,
     budget: i64,
-) -> (Result<f64, String>, u64, usize) {
+) -> (Ending, u64, usize) {
     let mut state = State::builder()
         .costing(Costing::Metered(model.clone()))
         .build();
@@ -1998,8 +2009,7 @@ fn rooted_outcome(
     state.gc_set_threshold(1);
     state.set_cost_budget(budget).expect("the State is metered");
     state.get_global("run").expect("run is defined");
-    let result = ending(state.call(ArgCount::Fixed(0), RetCount::Fixed(1)), budget)
-        .map(|_| state.to_number(-1).expect("run returns a number"));
+    let result = path.call(&mut state, budget);
     (result, state.cost_used(), state.object_count())
 }
 
@@ -2012,13 +2022,13 @@ fn record_tests_root_what_canonical_dispatch_roots_at_every_budget() {
     let canonical = support::compile(record_test_root_program("k = up"));
     let models = [CostModel::default(), CostModel::zero()];
     for model in &models {
-        for budget in -1..=600 {
-            assert_eq!(
-                rooted_outcome(model, &region, budget),
-                rooted_outcome(model, &canonical, budget),
-                "budget {budget} under {model:?}"
-            );
-        }
+        sweep(
+            model,
+            &region,
+            &canonical,
+            Path::Region,
+            |program, path, budget| rooted_outcome(model, program, path, budget),
+        );
     }
 }
 

@@ -125,6 +125,10 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(
     max_workers: usize,
     map: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
+    assert!(
+        max_workers > 0,
+        "parallel checks require a positive worker limit"
+    );
     #[expect(
         clippy::disallowed_methods,
         reason = "The harness sizes workers to the host; results remain in item order."
@@ -152,6 +156,27 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(
             .flat_map(|handle| handle.join().expect("worker thread panicked"))
             .collect()
     });
+    assert_eq!(results.len(), items.len(), "one result per input");
     results.sort_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, result)| result).collect()
+}
+
+#[test]
+#[should_panic(expected = "parallel checks require a positive worker limit")]
+fn zero_workers_cannot_silently_pass_a_failing_check() {
+    let failures = parallel_failures(&[1], 0, |_| Some("failed".to_string()));
+    assert_eq!(failures.len(), 1);
+}
+
+#[test]
+fn parallel_checks_preserve_cardinality_and_order() {
+    let items = [4, 1, 4, 3];
+    for workers in [1, 2, 8] {
+        assert_eq!(parallel_map(&items, workers, |&item| item), items);
+        assert!(parallel_map(&items[..0], workers, |&item| item).is_empty());
+        let failures = parallel_failures(&items, workers, |item| {
+            (item % 2 != 0).then(|| item.to_string())
+        });
+        assert_eq!(failures, ["1", "3"]);
+    }
 }

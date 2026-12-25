@@ -194,6 +194,106 @@ use crate::instr::{ArgCount, ArithOp, ArithOperands, CompareOp, Instr, RetCount}
 use crate::limits::{MAX_CALL_DEPTH, MAX_METAMETHOD_DEPTH, MAX_STACK_SIZE};
 use crate::numeral::{lua_add, lua_div, lua_modulo, lua_mul, lua_sub};
 
+// Like the charge log, this belongs to one test invocation on one thread.
+// Keep the plans installed so the oracle changes neither bytecode nor the
+// layout of frames, closures, caches or saved state.
+#[cfg(feature = "cost-fold-cap")]
+mod paths {
+    use std::cell::RefCell;
+
+    use super::State;
+
+    type Events = Vec<(&'static str, usize)>;
+
+    struct Trace {
+        regions: bool,
+        leaves: bool,
+        events: Events,
+    }
+
+    // process-global: isolated per thread and restored on unwind.
+    thread_local! {
+        static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    }
+
+    struct Restore(Option<Trace>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACE.set(self.0.take());
+        }
+    }
+
+    impl State {
+        /// Select numeric execution paths for a test and record events with
+        /// zero-based bytecode PCs. A region fallback names the next opcode
+        /// to dispatch, a leaf fallback the CALL that needs an activation.
+        #[doc(hidden)]
+        pub fn with_numeric_paths<T>(
+            regions: bool,
+            leaves: bool,
+            work: impl FnOnce() -> T,
+        ) -> (T, Events) {
+            let _restore = Restore(TRACE.replace(Some(Trace {
+                regions,
+                leaves,
+                events: Vec::new(),
+            })));
+            let result = work();
+            let trace = TRACE.take().expect("the observation scope owns its trace");
+            (result, trace.events)
+        }
+    }
+
+    pub(super) fn regions() -> bool {
+        TRACE.with_borrow(|trace| trace.as_ref().is_none_or(|t| t.regions))
+    }
+
+    // Every early return from try_numeric_leaf hands the same CALL to
+    // admission. Keep the reason for the capture guard separately visible.
+    pub(super) struct Attempt {
+        pc: usize,
+        pub(super) outcome: &'static str,
+    }
+
+    fn call_pc(state: &State) -> usize {
+        let caller = state
+            .in_flight
+            .call_stack
+            .last()
+            .expect("CALL recorded its Lua caller's next instruction");
+        caller.ip - 1
+    }
+
+    impl Attempt {
+        pub(super) fn begin(state: &State) -> Option<Self> {
+            if !TRACE.with_borrow(|trace| trace.as_ref().is_none_or(|t| t.leaves)) {
+                return None;
+            }
+            let pc = call_pc(state);
+            record("leaf entry", pc);
+            Some(Self {
+                pc,
+                outcome: "leaf fallback",
+            })
+        }
+    }
+
+    impl Drop for Attempt {
+        fn drop(&mut self) {
+            record(self.outcome, self.pc);
+        }
+    }
+
+    pub(super) fn record(event: &'static str, pc: usize) {
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.events.push((event, pc));
+            }
+        });
+    }
+}
+
 /// Mirror slots per region or leaf: registers first, then constants. Code
 /// touching more is left to canonical dispatch.
 const MIRROR_SLOTS: usize = 32;
@@ -3186,7 +3286,14 @@ impl State {
         frame: &Frame,
         ip: &mut usize,
     ) -> Result<()> {
-        if region.body.control {
+        #[cfg(feature = "cost-fold-cap")]
+        {
+            if !paths::regions() {
+                return Ok(());
+            }
+            paths::record("region entry", *ip);
+        }
+        let result = if region.body.control {
             match region.head {
                 Head::Numeric => self.run_control_shape::<false>(region, frame, ip),
                 Head::Ipairs { .. } => self.run_control_shape::<true>(region, frame, ip),
@@ -3195,7 +3302,12 @@ impl State {
             self.run_region::<false>(region, frame, ip)
         } else {
             self.run_region::<true>(region, frame, ip)
+        };
+        #[cfg(feature = "cost-fold-cap")]
+        if result.is_ok() && *ip != region.step_pc + 1 {
+            paths::record("region fallback", *ip);
         }
+        result
     }
 
     /// The control runner instantiated for `region`'s body shape, under the
@@ -3446,6 +3558,8 @@ impl State {
                                     self.run_leaf_fields(callee, seed, fields, argument)
                                 }
                             };
+                            #[cfg(feature = "cost-fold-cap")]
+                            paths::record("region call", site.pc);
                             if !fast {
                                 // bounded: one leaf body's charge sites plus its tail charge
                                 for &(cursor, charge) in callee
@@ -3493,6 +3607,8 @@ impl State {
                 }
             }
 
+            #[cfg(feature = "cost-fold-cap")]
+            paths::record("region pass", step_pc);
             // FOR_LOOP, from the mirror's controls.
             *ip = step_pc + 1;
             let step = x[2];
@@ -4080,6 +4196,8 @@ impl State {
                                 None => leaf.eval::<false>(seed, argument),
                                 Some(fields) => self.run_leaf_fields(leaf, seed, fields, argument),
                             };
+                            #[cfg(feature = "cost-fold-cap")]
+                            paths::record("region call", site.pc);
                             // The leaf's whole weight bounded the segment or
                             // was admitted; the charges made are the path's.
                             if fast {
@@ -4115,6 +4233,10 @@ impl State {
                     }
                 }
                 break;
+            }
+            #[cfg(feature = "cost-fold-cap")]
+            if IPAIRS {
+                paths::record("ipairs pass", step_pc);
             }
             // Tested again rather than carried from the last segment, though
             // the segment's bound includes the tail and carrying it is exact:
@@ -4216,6 +4338,8 @@ impl State {
                 continue;
             }
 
+            #[cfg(feature = "cost-fold-cap")]
+            paths::record("region pass", step_pc);
             // FOR_LOOP, from the mirror's controls.
             *ip = step_pc + 1;
             let step = x[2];
@@ -5002,6 +5126,10 @@ impl State {
         let Some(leaf) = closure.runtime.numeric_leaf.as_ref() else {
             return false;
         };
+        #[cfg(feature = "cost-fold-cap")]
+        let Some(mut attempt) = paths::Attempt::begin(self) else {
+            return false;
+        };
         let body = &leaf.body;
         if self.in_flight.call_depth >= MAX_CALL_DEPTH
             || self.heap.gc_poll_requested()
@@ -5060,7 +5188,13 @@ impl State {
                     };
                     match value.kind() {
                         ValKind::Num(n) => n,
-                        _ => return false,
+                        _ => {
+                            #[cfg(feature = "cost-fold-cap")]
+                            {
+                                attempt.outcome = "capture fallback";
+                            }
+                            return false;
+                        }
                     }
                 }
                 Constant::Field { .. } => return false,
@@ -5113,6 +5247,14 @@ impl State {
                 leaf.body.path_weight(path),
             )
         };
+        #[cfg(feature = "cost-fold-cap")]
+        {
+            attempt.outcome = if by_path {
+                "path commit"
+            } else {
+                "leaf commit"
+            };
+        }
         self.debit_folded(weight);
         match result {
             Some(result) if expected != RetCount::Fixed(0) => {

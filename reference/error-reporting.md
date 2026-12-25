@@ -15,9 +15,9 @@ recognised by identity for this.
 No kind carries free-form text built by dellingr. Each failure source has its
 own typed kind: `ScriptError` (the `ErrorValue` a script passed to `error()`),
 `LibraryError` (a `LibraryError` reason), `PatternError`, `SyntaxError`,
-`ArgError`, `TypeError`, the limit kinds, and the restricted-environment setup
-refusals `OpenLibsInRestrictedEnv` and
-`SetGlobalNamedRustFnInRestrictedEnv`. `InternalError` wraps an opaque
+`ArgError`, `TypeError`, the limit kinds, and the environment setup refusals
+`OpenLibsInRestrictedEnv`, `SetGlobalNamedRustFnInRestrictedEnv` and
+`OpenLibsInRawLoadSetup`. `InternalError` wraps an opaque
 `InternalError` reason that only dellingr constructs: it always means a
 dellingr bug. `HostError` is the one kind dellingr never constructs; it boxes
 a `RustFunc`'s own `std::error::Error`, which `Error::source` returns and
@@ -55,16 +55,33 @@ selected frame is absent. A direct host call of the built-in `error` has
 neither a traceback nor a location, so the omitted level and explicit level 1
 render alike in that case.
 
-An error leaving compilation has its location sealed: the rejected source's
-name, line and column, absent parts included, are its prefix even after a
-Rust callback returns it through Lua. The VM still attaches the caller's
-traceback and VM fault, but never fills the line or source name from the
-calling frame, and `Display` prefixes the sealed location rather than the
-first traceback frame. So `Program::compile("local =", Some(b"child.lua"))`
+## Error locations across callbacks
+
+The first execution report fixes the location, traceback and instruction
+context that `on_error` sees. Returning the same `Error` again preserves
+all three and sends no further notification. This includes a direct host
+call whose error had no Lua context, even if a later callback returns it
+through a named Lua chunk.
+
+When the VM adds a traceback to an unlocated error, it takes the source
+name and line together from the innermost frame. The column is unknown.
+A host that supplies a nonzero line or column with `Error::new` keeps
+those coordinates and an absent `source_name()`. The default display
+prefix still names the Lua call site. For example, a host error at
+`500:7` returned on line 3 of `outer.lua` displays `outer.lua:3: ...`.
+Even an unnamed caller on line 500 displays only `500: ...`. A nonempty
+host-supplied traceback and its accompanying position are kept as given.
+
+An error leaving `Program::compile` has its location sealed. The rejected
+source's name, line and column, absent parts included, are its prefix even
+after a Rust callback returns it through Lua. The VM adds the caller's
+traceback. Only an `InternalError` can also acquire a `VmFault` at the
+calling instruction. For example, `Program::compile("local =", Some(b"child.lua"))`
 returned from a callback on line 3 of `outer.lua` renders
-`child.lua:1:7: ...` with `outer.lua:3:` in the traceback; an unnamed
-rejected source renders `1:7: ...` and `source_name()` stays `None`; a
-locationless refusal such as an oversized source name has no prefix.
+`child.lua:1:7: ...` with `outer.lua:3:` in the traceback. An unnamed
+rejected source renders `1:7: ...` and `source_name()` stays `None`.
+An oversized source name or an unsupported floating-point environment
+refused before parsing leaves the compile error without a prefix.
 
 ## Argument error names
 

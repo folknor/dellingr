@@ -1,8 +1,8 @@
 //! Cost-model invariants for data-dependent native library work.
 
-use dellingr::error::{Error, ErrorKind, LibraryError};
+use dellingr::error::{Error, ErrorKind, LibraryError, TypeError};
 use dellingr::limits::MAX_STRING_BYTES;
-use dellingr::{ArgCount, LuaType, RetCount, State};
+use dellingr::{ArgCount, Charge, CostModel, Costing, LuaType, RetCount, State};
 
 use super::cost_golden::pinned_cost;
 use crate::support;
@@ -160,6 +160,125 @@ fn format_output_across_the_size_cap_charges_only_built_joins() {
     );
     assert_eq!(crossing_cost, 0);
     assert_eq!(fitting_cost, 1);
+}
+
+/// Each call ends with a one-digit conversion. Price only that conversion
+/// and joins so the matcher and setup cannot spend the test budget.
+#[test]
+fn rendering_precedes_the_output_size_check() {
+    let model = CostModel::zero()
+        .with(Charge::NumberToText, 5)
+        .with(Charge::Join, 1);
+    // The same s is a literal prefix everywhere except the template case.
+    // There "%1" becomes one digit after the two unreplaced bytes "ab",
+    // so the output is again one byte longer than s, with one extra join.
+    let cases = [
+        ("return table.concat({s, 7})", 1),
+        ("return table.concat({s, tostring(7)})", 1),
+        (
+            "local t = setmetatable({s}, {__index = function() return 7 end}) \
+             return table.concat(t, nil, 1, 2)",
+            1,
+        ),
+        ("return string.format('%s%s', s, 7)", 1),
+        ("return string.format('%s%d', s, 7)", 1),
+        ("return string.gsub('ab', '.', {a = s, b = 7})", 1),
+        (
+            "return string.gsub('ab', '().', function(p) \
+             if p == 1 then return s end return p end)",
+            1,
+        ),
+        (
+            "return string.gsub('ab', '().', function(p) \
+             if p == 1 then return s end return tostring(p) end)",
+            1,
+        ),
+        ("return string.gsub('abc', '()c', s)", 2),
+    ];
+    for len in [MAX_STRING_BYTES - 1, MAX_STRING_BYTES] {
+        let mut state = State::builder()
+            .costing(Costing::Metered(model.clone()))
+            .build();
+        let mut bytes = vec![b'a'; len];
+        bytes[len - 2..].copy_from_slice(b"%1");
+        state.push_bytes(&bytes).unwrap();
+        drop(bytes);
+        state.set_global("s").unwrap();
+        for (source, joins) in cases {
+            let before = state.cost_used();
+            let result = support::try_run(&mut state, source);
+            let used = state.cost_used() - before;
+            if len < MAX_STRING_BYTES {
+                result.unwrap();
+                assert_eq!(used, 5 + joins, "{source}");
+            } else {
+                let error = result.expect_err("the digit crosses the string cap");
+                assert!(
+                    matches!(error.kind(), ErrorKind::StringSizeExceeded { size, limit }
+                        if *size == MAX_STRING_BYTES + 1 && *limit == MAX_STRING_BYTES),
+                    "{source}: {error}"
+                );
+                assert_eq!(used, 5, "{source}");
+            }
+        }
+        if len == MAX_STRING_BYTES {
+            state.set_cost_budget(0).unwrap();
+            for (source, _) in cases {
+                let error = support::try_run(&mut state, source).expect_err("rendering refused");
+                assert!(
+                    matches!(error.kind(), ErrorKind::BudgetExceeded { .. }),
+                    "{source}: {error}"
+                );
+                assert_eq!(state.cost_used(), 0, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rawset_and_pattern_argument_errors_precede_admission() {
+    for (source, index) in [
+        ("rawset(1)", 1),
+        ("rawset(_G)", 2),
+        ("rawset(_G, nil)", 3),
+        ("string.find('a', 'a', 1.5)", 3),
+        ("string.match('a', 'a', 1.5)", 3),
+        ("string.gmatch('a', 'a', 1.5)", 3),
+        ("string.find(1, false, 1.5)", 2),
+        ("string.match(1, 2, false)", 3),
+        ("string.gmatch(1, 2, false)", 3),
+        ("string.gsub(1, 2, false)", 3),
+        ("string.gsub(1, 2, 3, 1.5)", 4),
+    ] {
+        for budget in [0, 10] {
+            let mut state = State::new();
+            state.set_cost_budget(budget).unwrap();
+            let error = support::try_run(&mut state, source).expect_err("invalid argument");
+            assert!(
+                matches!(error.kind(), ErrorKind::ArgError(arg) if arg.arg_number() == index),
+                "{source}: {error}"
+            );
+            assert_eq!(state.cost_used(), 0, "{source}");
+            assert_eq!(state.cost_remaining(), budget, "{source}");
+        }
+    }
+}
+
+#[test]
+fn rawset_charges_an_attempted_store_with_a_nil_key() {
+    for source in ["rawset(_G, nil, 1)", "_G[nil] = 1"] {
+        let mut state = State::new();
+        let error = support::try_run(&mut state, source).expect_err("nil key");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::TypeError(TypeError::TableKeyNil)
+        ));
+        assert_eq!(state.cost_used(), 1, "{source}");
+        state.set_cost_budget(0).unwrap();
+        let error = support::try_run(&mut state, source).expect_err("write refused");
+        assert!(matches!(error.kind(), ErrorKind::BudgetExceeded { .. }));
+        assert_eq!(state.cost_used(), 0, "{source}");
+    }
 }
 
 #[test]

@@ -56,7 +56,8 @@ pub struct StackFrame {
 /// Instruction context for an internal error escaping Lua dispatch.
 ///
 /// The error kind retains its original detail and display text. Host API and
-/// compiler errors have no executing instruction and do not carry this record.
+/// compiler errors have no executing instruction of their own. An internal
+/// error propagated through Lua can acquire the calling instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmFault {
     /// Zero-based instruction index in the executing chunk.
@@ -288,13 +289,21 @@ struct ErrorContext {
     /// for an `ErrorKind::LibraryError`, which names its function itself.
     library_function: Option<LibraryFunction>,
     vm_fault: Option<VmFault>,
-    /// The location (source name, line, column) was settled where the error
-    /// arose, in a source other than the Lua code it propagates through: a
-    /// compilation's rejected source. Absence is part of that location, so
-    /// an unnamed or unlocated compile error stays unnamed or unlocated.
-    /// Runtime location filling leaves it alone, and `Display` prefixes it
-    /// instead of the traceback's first frame.
-    sealed_location: bool,
+    location: LocationPolicy,
+}
+
+/// How the diagnostic site relates to the innermost traceback frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocationPolicy {
+    /// The current frame can supply the location. A host building its own
+    /// trace can supply a column for its first frame.
+    Current,
+    /// The VM added a Lua caller to a host position. Display the call site
+    /// without borrowing the host's column, even if the line numbers agree.
+    SeparateCaller,
+    /// Compilation settled the entire location, absent parts included.
+    /// Display it even when the VM adds the caller's traceback.
+    Sealed,
 }
 
 // Keep typed metadata behind accessors so Error's existing Debug output stays stable.
@@ -539,6 +548,12 @@ pub enum ErrorKind {
     /// snapshot token map they also replace outlive it; the call is refused
     /// before any state changes.
     OpenLibsInRestrictedEnv,
+    /// A host called `State::open_libs` in the setup of a load whose save
+    /// has no standard library. The save decides which environment is
+    /// restored, so the call is refused before any state changes. The host
+    /// can open the libraries once the load has returned. Only raised in
+    /// builds with the `snapshot` feature.
+    OpenLibsInRawLoadSetup,
     /// A host called `State::set_global_named_rust_fn` inside
     /// `State::with_restricted_env`. Its global would be discarded on
     /// restore while its function-table entry would remain for the State's
@@ -1288,7 +1303,10 @@ pub enum TypeError {
 // main impls
 
 impl Error {
-    /// Construct an error with explicit source location.
+    /// Construct an error with explicit source location. A nonzero line or
+    /// column keeps this position unnamed when returned through Lua. The
+    /// caller appears in the traceback and supplies the default display prefix.
+    /// With both coordinates zero the VM can supply the whole location.
     pub fn new(kind: impl Into<ErrorKind>, line_num: u32, column: u32) -> Self {
         Self::boxed(kind.into(), line_num, column)
     }
@@ -1342,17 +1360,20 @@ impl Error {
         self
     }
 
-    /// Attach the reporting frame's source name unless the error already
-    /// carries one, so `on_error` sees where the error was first reported.
-    /// A sealed location keeps its absence: an unnamed rejected source is not
-    /// renamed after the chunk that compiled it.
-    pub(crate) fn attach_source_name_if_absent(&mut self, source_name: Option<&Arc<[u8]>>) {
-        if self.source_name().is_none()
-            && !self.has_sealed_location()
-            && let Some(name) = source_name
+    /// Take a Lua location as a unit from the very frame that will render
+    /// it. Never complete a position supplied by the host or compiler.
+    pub(crate) fn with_vm_trace(mut self, trace: Vec<StackFrame>) -> Self {
+        if self.location_policy() == LocationPolicy::Current
+            && let Some(frame) = trace.first()
         {
-            self.context_mut().name = Some(Arc::clone(name));
+            if self.line_num() == 0 && self.column() == 0 && self.source_name().is_none() {
+                self.0.line_num = frame.line;
+                self.context_mut().name = frame.source.clone();
+            } else {
+                self.context_mut().location = LocationPolicy::SeparateCaller;
+            }
         }
+        self.with_stack_trace(trace)
     }
 
     fn context_mut(&mut self) -> &mut ErrorContext {
@@ -1363,35 +1384,26 @@ impl Error {
                 pattern_function: None,
                 library_function: None,
                 vm_fault: None,
-                sealed_location: false,
+                location: LocationPolicy::Current,
             })
         })
     }
 
     /// Seal this error's location as the one its origin settled, so the VM
     /// never fills it from the Lua frame the error later propagates through.
-    /// Applied once, to every error leaving compilation.
     pub(crate) fn seal_location(mut self) -> Self {
-        self.context_mut().sealed_location = true;
+        self.context_mut().location = LocationPolicy::Sealed;
         self
     }
 
-    /// Whether this error's location was sealed by its origin.
-    pub(crate) fn has_sealed_location(&self) -> bool {
+    fn location_policy(&self) -> LocationPolicy {
         self.0
             .context
             .as_deref()
-            .is_some_and(|context| context.sealed_location)
+            .map_or(LocationPolicy::Current, |context| context.location)
     }
 
-    /// Whether `on_error` has already been notified for this error.
-    pub(crate) fn is_reported(&self) -> bool {
-        self.0
-            .context
-            .as_deref()
-            .is_some_and(|context| context.reported)
-    }
-
+    /// Claim the first report before adding any execution context.
     pub(crate) fn mark_reported(&mut self) -> bool {
         let context = self.context_mut();
         let first_report = !context.reported;
@@ -1681,7 +1693,7 @@ impl fmt::Display for Error {
         // diagnostic even when the error propagated through Lua and gained the
         // caller's traceback: the first frame names the caller, not the source.
         let prefix_frame = match prefix_location {
-            PrefixLocation::Current if self.has_sealed_location() => None,
+            PrefixLocation::Current if self.location_policy() == LocationPolicy::Sealed => None,
             PrefixLocation::Current => self.0.stack_trace.first(),
             PrefixLocation::Suppressed => None,
             PrefixLocation::TraceFrame(index) => self.0.stack_trace.get(index as usize),
@@ -1710,7 +1722,7 @@ impl fmt::Display for Error {
                         let same_site = matches!(
                             prefix_location,
                             PrefixLocation::Current | PrefixLocation::TraceFrame(0)
-                        ) && frame.line != 0
+                        ) && self.location_policy() == LocationPolicy::Current
                             && frame.line == self.0.line_num;
                         let column = if same_site { self.0.column } else { 0 };
                         if column == 0 {
@@ -1857,6 +1869,9 @@ impl fmt::Display for ErrorKind {
             }
             OpenLibsInRestrictedEnv => {
                 f.write_str("cannot open libraries inside a restricted environment")
+            }
+            OpenLibsInRawLoadSetup => {
+                f.write_str("cannot open libraries during setup for a raw save")
             }
             SetGlobalNamedRustFnInRestrictedEnv => f.write_str(
                 "cannot register and install a named Rust function inside a restricted environment",

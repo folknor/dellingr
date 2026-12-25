@@ -2,7 +2,7 @@
 -- (brokkr.d/bench.toml). Each bench builds the harness
 -- (src/bin/dellingr-bench.rs) and binds `workload` to one pinned file; this
 -- runs the harness on it once per iteration and records the KV report it
--- writes to stderr, returning the workload's success line as the verdict.
+-- writes to stderr. The verdict includes the computed result when available.
 -- The iteration's wall is the whole harness process, the
 -- workload's top-level footer included: that footer is the measured
 -- workload, not warm-up overhead.
@@ -31,35 +31,18 @@ function preflight(params)
     end
 end
 
+local report = require("report")
+
 function bench(params, keys)
-    local r
-    if params.meter ~= nil then
-        r = binary_with({ hotpath = "harness" }, params.workload.file, "--meter", params.meter):ok()
-    else
-        r = binary_with({ hotpath = "harness" }, params.workload.file):ok()
-    end
-    for line in string.gmatch(r.stderr, "[^\n]+") do
-        local key, value = string.match(line, "^([%w_]+)=(.*)$")
-        if key then
-            record[key] = tonumber(value) or value
+    local file = params.workload.file
+    local stdout = report.run(file, params.meter)
+    -- One round over the 64 records sums to 13024. Both kernels run 20
+    -- rounds and the seconds-scale wrapper repeats the kernel 700 times.
+    if keys.workload == "host_records" and record.cold_result then
+        local repeats = string.match(file.path, "/bench/host_records%.lua$") and 700 or 1
+        if tonumber(record.cold_result) ~= 13024 * 20 * repeats then
+            fail("wrong host record aggregate")
         end
     end
-    if record.warm_avg_cost == nil then
-        fail("the harness wrote no warm_avg_cost KV to stderr")
-    end
-    if params.meter ~= nil then
-        if record.meter ~= params.meter then
-            fail("the harness reported meter " .. tostring(record.meter) .. ", not " .. params.meter)
-        end
-    elseif record.meter ~= nil and record.meter ~= "count" then
-        fail("an unbound meter must run count-only, the harness reported " .. tostring(record.meter))
-    end
-    -- The workload's success line (`bench/sort: true`, `tables/sort: 39:
-    -- true`) is the verdict: iterations that disagree fail the run, and
-    -- `brokkr results --compare` names a verdict that moved between commits.
-    local verdict = string.match(r.stdout, "([^\n]*: [^\n]*)\n?$")
-    if verdict == nil then
-        fail("the workload printed no success line")
-    end
-    return verdict
+    return report.workload(stdout, file.path)
 end

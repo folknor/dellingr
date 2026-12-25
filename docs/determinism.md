@@ -11,9 +11,10 @@ The library polls two asynchronous host inputs during a run. One is the
 interrupted is unaffected by it. One that is ends at a point that depends on
 timing, so it is not a replay; the flag is not saved in snapshots.
 
-The other is the anchor release queue. Dropping an `Anchor` on any thread
-queues its release; collections (including automatic collections during Lua
-execution) and anchor creation drain the queue. A concurrent drop can therefore
+The other is the anchor release queue. Handles can outlive the State without
+keeping the queue buffer alive. While the State lives, dropping an `Anchor`
+on any thread queues its release. Collections (including automatic collections
+during Lua execution) and anchor creation drain the queue. A concurrent drop can
 change which collection frees a value retained only by that anchor. This can
 change object and string counts, later collection thresholds, and the `%p`
 identity of a string rebuilt after collection. For replay, drop anchors on the
