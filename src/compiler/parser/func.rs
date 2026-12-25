@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::super::ast::{Expr, ExprKind, Place, Stmt, Suffix, Suffixed};
+use super::Origin;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -13,20 +14,20 @@ impl<'a> Parser<'a> {
     /// Parses a function declaration, which is any statement that starts with
     /// the keyword `function`.
     pub(super) fn parse_fndecl(&mut self) -> Result<Stmt> {
-        let line = self.input.next()?.line; // 'function' keyword
+        let origin = self.input.next()?.origin(); // 'function' keyword
         let start = self.input.peek()?.start;
         let name = self.expect_variable_identifier()?;
         match self.input.peek_type()? {
-            TokenKind::Dot => self.parse_fndecl_table(name, start, line),
-            TokenKind::Colon => self.parse_fndecl_method(name, start, line),
-            _ => self.parse_fndecl_basic(name, start, line),
+            TokenKind::Dot => self.parse_fndecl_table(name, start, origin),
+            TokenKind::Colon => self.parse_fndecl_method(name, start, origin),
+            _ => self.parse_fndecl_basic(name, start, origin),
         }
     }
 
     /// Parses a basic function declaration, which just assigns the function to
     /// a local, upvalue, or global variable. A global name is marked written
     /// before the body parses, so it precedes the body's occurrences.
-    fn parse_fndecl_basic(&mut self, name: &'a str, start: usize, line: u32) -> Result<Stmt> {
+    fn parse_fndecl_basic(&mut self, name: &'a str, start: usize, origin: Origin) -> Result<Stmt> {
         let (variable, global) = self.resolve_identifier(name, start)?;
         self.mark_global_write(global)?;
         let target = match variable {
@@ -36,11 +37,11 @@ impl<'a> Parser<'a> {
             Variable::Builtin(builtin) => Place::Builtin(builtin),
         };
         self.mark_written(&target);
-        let nested = self.parse_fndef(Some(name.to_string()), false, line)?;
+        let nested = self.parse_fndef(Some(name.to_string()), false, origin)?;
         Ok(Stmt::Function {
             target,
             nested,
-            line,
+            origin,
         })
     }
 
@@ -48,10 +49,15 @@ impl<'a> Parser<'a> {
     /// name was resolved.
     fn declaration_table(&mut self, table_name: &'a str, start: usize) -> Result<Expr> {
         let (table, _) = self.resolve_identifier(table_name, start)?;
-        Ok(variable_read(table, self.input.last_line()))
+        Ok(variable_read(table, self.input.last_origin()))
     }
 
-    fn parse_fndecl_table(&mut self, table_name: &'a str, start: usize, line: u32) -> Result<Stmt> {
+    fn parse_fndecl_table(
+        &mut self,
+        table_name: &'a str,
+        start: usize,
+        origin: Origin,
+    ) -> Result<Stmt> {
         let base = self.declaration_table(table_name, start)?;
         let mut suffixes = Vec::new();
 
@@ -70,7 +76,7 @@ impl<'a> Parser<'a> {
         while self.input.try_pop(TokenKind::Dot)?.is_some() {
             suffixes.push(Suffix::Field {
                 name: last_field_id,
-                line: self.input.last_line(),
+                origin: self.input.last_origin(),
             });
             last_field = self.expect_identifier()?;
             full_name.push('.');
@@ -81,7 +87,7 @@ impl<'a> Parser<'a> {
         let (name, method) = if self.input.try_pop(TokenKind::Colon)?.is_some() {
             suffixes.push(Suffix::Field {
                 name: last_field_id,
-                line: self.input.last_line(),
+                origin: self.input.last_origin(),
             });
             let method_name = self.expect_identifier()?;
             full_name.push(':');
@@ -93,13 +99,16 @@ impl<'a> Parser<'a> {
         let object = if suffixes.is_empty() {
             base
         } else {
-            Expr::new(ExprKind::Suffixed(Box::new(Suffixed { base, suffixes })))
+            Expr::new(
+                base.origin,
+                ExprKind::Suffixed(Box::new(Suffixed { base, suffixes })),
+            )
         };
-        let nested = self.parse_fndef(Some(full_name), method, line)?;
+        let nested = self.parse_fndef(Some(full_name), method, origin)?;
         Ok(Stmt::Function {
             target: Place::Field { object, name },
             nested,
-            line,
+            origin,
         })
     }
 
@@ -109,7 +118,7 @@ impl<'a> Parser<'a> {
         &mut self,
         table_name: &'a str,
         start: usize,
-        line: u32,
+        origin: Origin,
     ) -> Result<Stmt> {
         let object = self.declaration_table(table_name, start)?;
 
@@ -120,11 +129,11 @@ impl<'a> Parser<'a> {
         let name = self.find_or_add_string(method_name)?;
 
         // Parse the function params and body with implicit self.
-        let nested = self.parse_fndef(Some(full_name), true, line)?;
+        let nested = self.parse_fndef(Some(full_name), true, origin)?;
         Ok(Stmt::Function {
             target: Place::Field { object, name },
             nested,
-            line,
+            origin,
         })
     }
 
@@ -166,13 +175,13 @@ impl<'a> Parser<'a> {
     /// Parses the parameters and body of a function definition with an
     /// optional diagnostic name. A `method` (`function t:m()`) gets the
     /// implicit leading `self` parameter. Returns the new function's
-    /// nested-chunk index. `defined_line` is the line of the `function`
+    /// nested-chunk index. `origin` identifies the `function`
     /// keyword.
     pub(super) fn parse_fndef(
         &mut self,
         name: Option<String>,
         method: bool,
-        defined_line: u32,
+        origin: Origin,
     ) -> Result<u8> {
         let (mut params, is_vararg) = self.parse_params()?;
         if method {
@@ -187,7 +196,7 @@ impl<'a> Parser<'a> {
 
         let mut new_chunk = self.parse_chunk(&params, is_vararg)?;
         new_chunk.name = name.map(Arc::from);
-        new_chunk.defined_line = defined_line;
+        new_chunk.defined_line = origin.line;
 
         let index = self.bounded_u8(
             self.funcs.chunk.nested.len(),

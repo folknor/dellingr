@@ -1607,6 +1607,8 @@ impl State {
     /// then, so a load still keeps a deleted one deleted. The library tables
     /// `open_libs` built (`math`, `string`, `table`, the global and string
     /// metatables) keep the same rule and are sealed with the globals.
+    /// Reopening the libraries preserves each role's name history across
+    /// table replacements, including replacements before sealing.
     ///
     /// Call it once the host has installed its environment (libraries, host
     /// functions, any setup Lua) and before gameplay scripts run. With the
@@ -2935,7 +2937,6 @@ mod runtime_tests {
 mod snapshot_env_alias_tests {
     use super::{Builtin, DefaultCallbacks, State, Val};
     use crate::instr::{ArgCount, RetCount};
-    use std::convert::Infallible;
 
     #[test]
     fn aliased_builtin_slots_use_last_environment_token_on_load() {
@@ -2968,13 +2969,23 @@ mod snapshot_env_alias_tests {
         );
 
         let save = state.save_state().expect("aliased environment saves");
-        let mut loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), |_| {
-            Ok::<(), Infallible>(())
-        })
+        // The retired string table's keys (including match) stay absent.
+        // A genuinely new setup key identifies the token that resolved.
+        let mut loaded = State::load_state(
+            &save.bytes,
+            Box::new(DefaultCallbacks),
+            |state| -> crate::Result<()> {
+                state.get_global("string")?;
+                state.push_string("setup_marker")?;
+                state.push_boolean(true)?;
+                state.set_table_raw(-3)
+            },
+        )
         .expect("aliased environment loads");
         crate::Program::compile(
             "if math ~= string then error('builtin alias changed') end; \
-                 if math.match == nil then error('last token did not resolve') end",
+                 if not math.setup_marker then error('last token did not resolve') end; \
+                 if math.match ~= nil then error('retired string key came back') end",
             None,
         )
         .and_then(|program| loaded.load(&program))

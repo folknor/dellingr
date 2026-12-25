@@ -84,7 +84,7 @@ brokkr bench --commit <ref> wall --workload <W>      # old VM, current workload 
 brokkr bench --iterations 5 wall --workload a,b      # one stored run per workload
 brokkr bench host --scenario <S>                     # Rust-driven scenario, seconds scale
 brokkr bench --hotpath host_kernel --scenario <S>    # the same scenario, ms scale
-brokkr bench snapshot --scenario snapshot_save       # snapshot scenarios (snapshot build)
+brokkr bench snapshot --scenario snapshot_save_v2    # snapshot scenarios (snapshot build)
 brokkr bench wall --workload <W> --meter finite      # budgeted meter (the game's path)
 brokkr bench --rounds 3 --versus meter wall --workload <W> --meter count,finite  # meter A/B
 ```
@@ -99,7 +99,7 @@ Host-side work a script cannot drive (State construction, compilation, collectio
 - **Interleave matched A/B cells** and compare medians with sign consistency across pairs; `--iterations N` is best-of-N within one cell and cannot cancel drift. With `--rounds`, the default is one iteration per cell; pass `--iterations 3` for best-of-three cells. A same-day matched pair beats any historical number.
 - **Suspect code layout before mechanism**: binaries whose executed path is identical have measured about 11% apart. Run a five-launch same-binary control before trusting a small delta. `brokkr bench --rounds 3 --commit A --commit B layout --workload <W> --layout all` repeats a matched pair under each code-alignment recipe in `data.layouts`: a delta that flips with the recipe is sensitive to it, one that holds is robust across the tested recipes, and neither names a cause (`reference/performance.md`, "Code-alignment recipe sweeps").
 - Never point instrumentation (`--hotpath`, any `--features hotpath` build) at a seconds-scale `bench/` file: its event queue is unbounded and backlogs tens of GB. `wall` declares no `hotpath_features`, so brokkr refuses `--hotpath` on it, and the profilable benches bind only `data.workloads.hotpath`; keep it that way.
-- Read instrumented runs as distributions (call counts, % of total), never as absolute times. When a result's iteration walls disagree, don't read it as one number. Before calling a delta a regression, read `brokkr sidecar`: SETUP is the standalone footer, WARM is the verdict phase.
+- Read instrumented runs as distributions (call counts, % of total), never as absolute times. When a result's iteration walls disagree, don't read it as one number. Before calling a delta a regression, read `brokkr sidecar`: SETUP is the standalone footer, WARM is the verdict phase. A scenario may emit several WARM spans (`brokkr.d/host.lua`); `--durations --human` totals them, while `--phase WARM` selects the first.
 - A run of a tree with source changes is stored marked dirty and never compared.
 - Performance numbers in markdown include commit hash and hostname.
 - The paired files keep the same kernel in the same proportions (`corpus::bench_scripts` checks the bytecode). Editing a registered file means updating its `xxhash` pin in `brokkr.d/bench.toml` (`xxhsum -H2 <file>`), which deliberately cuts its stored history; brokkr refuses on hash drift.

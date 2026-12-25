@@ -1028,11 +1028,9 @@ impl Frame {
                 }
                 Instr::OP_TFOR_CALL => {
                     fixed_cost!(Instr::OP_TFOR_CALL);
-                    // A next/ipairs step stays in the loop; an ipairs step's
-                    // index advance is one `Add`, as the iterator callback
-                    // charges it (its results are already in the loop
-                    // registers, which a refusal unwinds unread). Every other
-                    // step calls out, so it records the call site first.
+                    // Admit the index advance before writing even exhaustion
+                    // nils. Admitted bytecode can leave these slots captured,
+                    // and error unwind closes the cells from the stack.
                     match state.tfor_fast_step(
                         ra,
                         inst.b() as u8,
@@ -1040,11 +1038,12 @@ impl Frame {
                         &frame.runtime.caches,
                     ) {
                         FastStep::Stepped => {}
-                        FastStep::Advanced => {
+                        FastStep::Ipairs(key, value) => {
                             #[cfg(not(feature = "cost-fold-cap"))]
                             Self::charge_fixed(state, Charge::Add)?;
                             #[cfg(feature = "cost-fold-cap")]
                             Self::charge_fixed(state, *ip, Charge::Add)?;
+                            state.write_tfor_results(ra, inst.b() as u8, key, value);
                         }
                         FastStep::Declined => {
                             state.record_call_site(*ip);
@@ -1423,6 +1422,126 @@ mod tests {
             .call(ArgCount::Fixed(0), RetCount::Fixed(1))
             .expect("the error boundary leaves the state callable");
         assert_eq!(state.to_number(-1).expect("the capture is a number"), 7.0);
+    }
+
+    /// Compiled generic loops close captured variables before the next
+    /// step. Admitted chunks can instead keep both slots open across it.
+    #[test]
+    fn refused_ipairs_step_preserves_captured_results() {
+        for vars in [1, 2] {
+            for source in ["return ipairs({41})", "return ipairs({41, 42})"] {
+                for region in [false, true] {
+                    check_refused_ipairs_step(vars, source, region);
+                }
+            }
+        }
+    }
+
+    fn check_refused_ipairs_step(vars: u8, source: &str, region: bool) {
+        use crate::compiler::{UpvalueDesc, verify};
+        use crate::{CostModel, Costing, LuaType, Program};
+
+        let child = Bytecode {
+            code: vec![
+                Instr::get_upval(0, 0),
+                Instr::get_upval(1, 1),
+                Instr::ret(0, RetCount::Fixed(2)),
+            ],
+            line_info: vec![1; 3],
+            max_stack: 2,
+            upvalues: vec![UpvalueDesc::Local(3), UpvalueDesc::Local(4)],
+            ..Bytecode::default()
+        };
+        // Both bodies are free. NOT forces dispatch and MOVE admits a region.
+        let body = if region {
+            Instr::mov(5, 3)
+        } else {
+            Instr::not(5, 3)
+        };
+        let code = vec![
+            Instr::closure(5, 0),
+            Instr::set_global(5, 0, None),
+            Instr::jump(1),
+            body,
+            Instr::tfor_call(0, vars, None),
+            Instr::tfor_loop(0, -3),
+            Instr::ret(0, RetCount::Fixed(0)),
+        ];
+        let parent = Arc::new(Bytecode {
+            line_info: vec![1; code.len()],
+            code,
+            num_params: 3,
+            num_locals: 2,
+            max_stack: 6,
+            string_literals: vec![b"peek".to_vec()],
+            nested: vec![Arc::new(child)],
+            ..Bytecode::default()
+        });
+        let child = parent.nested[0].as_ref();
+        verify::validate_bytecode(parent.as_ref()).expect("the iterator loop is valid");
+        verify::validate_bytecode(child).expect("the capture reader is valid");
+        verify::validate_child(parent.as_ref(), child).expect("both captures name locals");
+
+        let model = CostModel::zero().with(Charge::Add, 2);
+        let mut state = State::builder().costing(Costing::Metered(model)).build();
+        state.push_chunk(&parent).expect("the loop fits");
+        let runtime = state
+            .resolve_bytecode_runtime(&parent)
+            .expect("the loop runtime was just loaded");
+        assert_eq!(runtime.numeric_loops.get_ipairs(3).is_some(), region);
+        let setup = Program::compile(source, None).expect("the iterator setup is valid Lua");
+        state.load(&setup).expect("the setup fits");
+        state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(3))
+            .expect("ipairs supplies the loop arguments");
+
+        // The first advance crosses the budget and must deliver its results.
+        state.set_cost_budget(1).expect("the State is metered");
+        let error = state
+            .call(ArgCount::Fixed(3), RetCount::Fixed(0))
+            .expect_err("the second advance must be refused");
+        assert!(matches!(
+            error.kind(),
+            super::super::ErrorKind::BudgetExceeded { used: 2, budget: 1 }
+        ));
+        assert_eq!(state.cost_used(), 2);
+        state.set_cost_budget(10).expect("the State is metered");
+        state.get_global("peek").expect("the closure was published");
+        state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(2))
+            .expect("the closure survives unwind");
+        assert_eq!(state.to_number(-2).expect("the first key survives"), 1.0);
+        if vars == 2 {
+            assert_eq!(state.to_number(-1).expect("the first value survives"), 41.0);
+        } else {
+            assert_eq!(state.typ(-1), LuaType::Nil);
+        }
+    }
+
+    #[test]
+    fn ipairs_fallback_charges_each_advance_once() {
+        use crate::{CostModel, Costing, Program};
+
+        let model = CostModel::zero().with(Charge::Add, 1);
+        let mut state = State::builder().costing(Costing::Metered(model)).build();
+        let program = Program::compile(
+            "local t = setmetatable({}, {__index = {41}})
+             local last
+             for _, v in ipairs(t) do last = v end
+             return last",
+            None,
+        )
+        .expect("the fallback loop is valid Lua");
+        state.load(&program).expect("the loop fits");
+        state.set_cost_budget(2).expect("the State is metered");
+        state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(1))
+            .expect("two advances cover the inherited value and exhaustion");
+        assert_eq!(state.cost_used(), 2);
+        assert_eq!(
+            state.to_number(-1).expect("the inherited value is numeric"),
+            41.0
+        );
     }
 
     #[test]

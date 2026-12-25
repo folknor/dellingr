@@ -909,8 +909,8 @@ fn registered_scenarios_are_pinned_named_and_runnable() {
     );
     for dir in ["bench/host/", "bench/host/small/"] {
         assert_eq!(
-            bodies[&format!("{dir}invoke_typed.lua")],
-            bodies[&format!("{dir}invoke_stack.lua")],
+            bodies[&format!("{dir}invoke_typed_v2.lua")],
+            bodies[&format!("{dir}invoke_stack_v2.lua")],
             "the two invoke forms must call the same step the same number of times"
         );
     }

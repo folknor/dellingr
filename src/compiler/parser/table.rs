@@ -1,4 +1,5 @@
 use super::super::ast::{Expr, ExprKind, TableAlloc, TableExpr, TableItem};
+use super::Origin;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -63,17 +64,24 @@ impl TableTemplateCandidate {
 /// One parsed constructor entry.
 enum Entry {
     Positional(Expr),
-    Named { name: u16, value: Expr, line: u32 },
-    Keyed { key: Expr, value: Expr, line: u32 },
+    Named {
+        name: u16,
+        value: Expr,
+        origin: Origin,
+    },
+    Keyed {
+        key: Expr,
+        value: Expr,
+        origin: Origin,
+    },
 }
 
 impl Parser<'_> {
     /// Parses a table constructor after its opening brace, which was read on
-    /// `open_line`.
-    pub(super) fn parse_table(&mut self, open_line: u32) -> Result<Expr> {
+    /// `open_origin`.
+    pub(super) fn parse_table(&mut self, open_origin: Origin) -> Result<Expr> {
         let mut table = TableExpr {
             alloc: TableAlloc::Plain,
-            line: open_line,
             items: Vec::new(),
         };
         // Skip any leading separators (handles {;} and {,}). This is an
@@ -101,7 +109,7 @@ impl Parser<'_> {
                     table.items.push(TableItem::Flush {
                         count: Some(i),
                         batch,
-                        line: self.input.last_line(),
+                        origin: self.input.last_origin(),
                     });
                     i = 0;
                     // Overflow needs more full batches than a u16 counts.
@@ -122,20 +130,24 @@ impl Parser<'_> {
                         template_candidate.push(None);
                         TableItem::Positional(value)
                     }
-                    Entry::Named { name, value, line } => {
+                    Entry::Named {
+                        name,
+                        value,
+                        origin,
+                    } => {
                         keyed_count = keyed_count.saturating_add(1);
                         template_candidate.push(Some((name, table.items.len())));
                         TableItem::Named {
                             name,
                             value,
-                            line,
+                            origin,
                             pinned: None,
                         }
                     }
-                    Entry::Keyed { key, value, line } => {
+                    Entry::Keyed { key, value, origin } => {
                         keyed_count = keyed_count.saturating_add(1);
                         template_candidate.push(None);
-                        TableItem::Keyed { key, value, line }
+                        TableItem::Keyed { key, value, origin }
                     }
                 };
                 table.items.push(item);
@@ -157,7 +169,7 @@ impl Parser<'_> {
                 table.items.push(TableItem::Flush {
                     count: None,
                     batch,
-                    line: self.input.last_line(),
+                    origin: self.input.last_origin(),
                 });
             } else {
                 if usize::from(field_count) > INLINE_TEMPLATE_FIELDS
@@ -172,12 +184,12 @@ impl Parser<'_> {
                     table.items.push(TableItem::Flush {
                         count: Some(i),
                         batch,
-                        line: self.input.last_line(),
+                        origin: self.input.last_origin(),
                     });
                 }
             }
         }
-        Ok(Expr::new(ExprKind::Table(Box::new(table))))
+        Ok(Expr::new(open_origin, ExprKind::Table(Box::new(table))))
     }
 
     /// Parses a table entry.
@@ -190,7 +202,7 @@ impl Parser<'_> {
                 Ok(Entry::Named {
                     name,
                     value,
-                    line: self.input.last_line(),
+                    origin: self.input.last_origin(),
                 })
             }
             TokenKind::LSquare => {
@@ -202,7 +214,7 @@ impl Parser<'_> {
                 Ok(Entry::Keyed {
                     key,
                     value,
-                    line: self.input.last_line(),
+                    origin: self.input.last_origin(),
                 })
             }
             _ => Ok(Entry::Positional(self.parse_expr()?)),

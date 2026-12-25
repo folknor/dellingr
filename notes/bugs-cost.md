@@ -18,109 +18,26 @@ tests or its benchmarks. Every reproduction and expected value is derived from
 the code unless an entry says otherwise. An entry reported from several scopes
 carries each hunter's account.
 
-## COST-001 - Math functions charge before validating their arguments
+## COST-001 - rawset and the pattern functions charge before validating their arguments
 
-Scopes: `math`, `cost-and-errors`, `fast-paths`, `snapshot`.
+Scope: `cost-and-errors`.
 
-### Account from `math`
+Most of the library, the math functions included, validates its arguments and
+then charges, so an argument error costs nothing and is reported as itself at a
+spent budget. Four functions still do the reverse:
 
-**High priority, observable today.** The Math library paragraph in "Native charges" in `docs/budget.md` explicitly promises validation first and no cost for an argument error. In `src/lua_std/math.rs`, every fixed-price entry in `MATH_FUNCTIONS` begins with `state.charge(Charge::Math..., 1)?`. The type, optional argument, arity, integer and interval checks all follow it. This affects acos, asin, atan, atan2, ceil, cos, deg, exp, floor, fmod, log, modf, rad, random, sin, sqrt and tan. The three special cases abs, min and max do validate without spending on an invalid call.
+- `rawset` (`src/lua_std/basic.rs`) charges its `TableWrite` before checking
+  that argument 1 is a table or that arguments 2 and 3 exist, so `rawset(1)`
+  pays for a write it never makes.
+- `string.find`, `match` and `gmatch` (`src/lua_std/string.rs`) charge their
+  call unit before reading `init`, so `string.find("a", "a", 1.5)` pays 1 and,
+  at a spent budget, reports exhaustion instead of the bad argument. `gsub`
+  reads its count `n` before charging.
 
-Each of these chunks isolates the problem. Run each separately on a fresh metered State and inspect the delta across the call, including on error.
-
-```lua
-return math.sin(nil)
-return math.atan2(1)
-return math.log(2, false)
-return math.random(1.5)
-return math.random(0)
-return math.random(3, 1)
-return math.random(1, 2, 3)
-```
-
-With default weights and available fuel, each fails after spending one unit instead of zero. With a spent budget and positive weight, the debit fails before the validator can report the bad argument, empty range or arity. For example, the explicitly documented empty-interval error for `math.random(0)` becomes a budget error. With a custom weight the entire weight is at stake, even if it crosses the budget. The random calls do leave the RNG alone. Numeric domain results such as the NaN from `math.sqrt(-1)` are successful computations and should still be charged.
-
-The apparent validation in `src/vm/leaf.rs` does not protect the contract. `leaf_number`, `leaf_modf` and `leaf_random` return `Ok(None)` on an argument they cannot accept. Both normal and tail calls in `src/vm/eval.rs` then run the callback. Direct host calls also reach the callback. `State::charge` debits the live balance and error unwinding keeps admitted charges. The host can observe the counter, reuse the State or save the resulting balance. This affects subsequent work even though Lua cannot catch the error.
-
-The leaf differential cases already contain several good invalid probes, but both arms execute the same faulty callback. The versioned native probes in `tests/fixtures/cost_golden.txt` cover valid calls. Add independent expectations for cost, error kind and unchanged stream at positive and spent budgets, including a custom weight, normal and tail calls, and a host call. Include a valid call afterwards to establish remaining fuel.
-
-**Recommended change.** Give each math operation one definition of argument decoding, price and evaluation shared by both entry paths. Decode into validated operands, including a validated range or no-argument draw for random. Only after successful decoding admit the price, then compute or draw. Keep the callback entry interrupt poll and the established stack checks. A fast path can still decline to the diagnostic path. Avoid maintaining two independently ordered implementations of the same operation. Changing failed-call accounting or admission is replay-visible and falls under the cost model version and changelog rules in `docs/budget.md`.
-
-### Account from `cost-and-errors`
-
-Severity: medium. Confidence: high (code against an explicit sentence).
-
-Claim broken: `docs/budget.md`, "Native charges", math library: every math
-function but `abs`, `min` and `max` "charges its own published unit per call.
-Its arguments are validated first, so an argument error costs nothing."
-
-Code: every one of those callbacks in `src/lua_std/math.rs` does the reverse.
-`state.charge(Charge::MathX, 1)?` is the first statement, and the argument
-check follows it (`math.sin`, `cos`, `atan2`, `sqrt`, `floor`, `ceil`,
-`random`, `tan`, `acos`, `asin`, `atan`, `deg`, `rad`, `exp`, `log`, `fmod`,
-`modf`). The library leaves do not hide it: a leaf with an ill-typed argument
-declines before any side effect (`State::call_leaf`, `src/vm/leaf.rs`), and the
-callback then runs with "whatever charge it makes first", as that module's own
-comment puts it.
-
-Two consequences, the second worse than the first:
-
-- `math.sin("x")`, `math.floor()`, `math.random(2, 1)` and `math.random(1, 2, 3)`
-  leave `cost_used` one unit higher (one weight, under another model) than
-  documented.
-- With the budget spent, the script author gets the wrong error.
-  `math.sin("x")` at a budget of 0 raises `BudgetExceeded`, not the argument
-  error. The bug in the script is reported as exhaustion, although
-  `BudgetExceeded` is the kind "which a host matches on to tell exhaustion from
-  a script bug" (same page, "When the budget runs out").
-
-The sentence arrived with cost model 9 (d549c6e). No test covers it: the
-`native` rows of `tests/fixtures/cost_golden.txt` use only valid arguments, and
-`leaves_cross_the_budget_where_their_callbacks_do` compares the leaf with the
-callback, which agree with each other and both disagree with the page.
-`string.gsub` has exactly the test the math library lacks
-(`gsub_rejects_an_invalid_replacement_before_charging`, at budget 0).
-
-The rest of the library is split on the same question, which suggests one
-rule should be applied everywhere rather than a patch to `math.rs`:
-
-- Validate, then charge: `math.abs`, `string.sub`, `upper`, `lower`,
-  `reverse`, `len`, `gsub`, `tonumber`, `table.insert`, `remove`, `move`,
-  `sort`, the `ipairs` iterator.
-- Charge, then validate: the math functions above; `rawset`, which charges its
-  `TableWrite` before checking that argument 1 is a table or that arguments
-  2 and 3 exist, so `rawset(1)` pays for a write it never makes;
-  `string.find`, `match` and `gmatch`, which charge their call unit before
-  reading `init`, so `string.find("a", "a", 1.5)` pays 1 and, at a spent
-  budget, reports exhaustion. `gsub` reads its count `n` before charging.
-
-The page makes no promise about the `rawset`, `find`, `match` and `gmatch`
-error paths, so those are the same smell and not separate defects. One wrinkle
-for `rawset`: `t[nil] = 1` does charge its `TableWrite` and then fail, so a
-bad key (as opposed to a bad or missing argument) arguably should keep paying.
-
-Fix: move the charge below the argument reads. In `math.rs` the shape
-`leaf_number` already uses (validate, commit, compute) could be the one
-definition both paths share, which would also remove the seventeen hand-ordered
-closures. It is an admission change, so under "`COST_MODEL_VERSION`" it needs a
-version bump (9 is released). If the code is what is wanted, the sentence in
-`docs/budget.md` has to go instead.
-
-### Account from `fast-paths`
-
-**Claim.** Under Native charges, `docs/budget.md` says math arguments are validated first and an argument error costs nothing. The earlier per-call pricing description and the code disagree with that sentence.
-
-With a fresh meter, `return math.floor('x')` uses one MathFloor unit before raising its argument error. With budget zero it raises BudgetExceeded before validating the string. `math.random(0)` similarly charges MathRandom before reporting the empty interval, without advancing the random stream. A non-default positive weight is charged in full if admitted.
-
-The guards in `State::call_leaf` and `leaf_random` decline these inputs without charging. Execution then reaches `MATH_FUNCTIONS` in `src/lua_std/math.rs`. Every callback with a dedicated Math charge calls `state.charge` before its checks, including the optional second argument of atan and log and the arity and interval checks of random. Abs checks first, and min and max are free. Direct host invocation reaches the same callbacks. The leaf differential includes invalid calls but both arms use the same implementation for them.
-
-I would document the current per-call behavior and pin the error, cost and next draw independently at budget zero and with room. If the validation-first promise is intended, move the charges after validation in all affected callbacks. That changes error precedence, cost on failure and saved counters. It requires the project's cost-model version and replay review.
-
-### Account from `snapshot`
-
-**Cost contract.** docs/budget.md under the math library says arguments are validated first and argument errors cost nothing. In src/lua_std/math.rs, `math.sin` charges MathSin before checking argument 1, `math.atan2` charges before checking either argument and `math.random` charges before checking arity, integer conversion or range. The same ordering occurs throughout the fixed-price callbacks. `math.sin(nil)` with a positive MathSin price debits that price on error. With an already exhausted budget it can report budget exhaustion instead of the argument error. `leaf_number` declines invalid arguments and falls back to the callback, so direct Lua dispatch does not repair it. A subsequent save faithfully records the unexpected use. No RNG draw is needed for the `math.random(0)` case.
-
-Validate before admitting the charge, keeping the charge before a draw or other effect. Cover both host and Lua dispatch, a positive custom weight, an exhausted budget, and the cost after unwinding. The native charge goldens use successful calls. Changing failed-call cost or error precedence is replay-visible and needs cost-model review.
+`docs/budget.md` makes no promise about these four error paths, so this is one
+rule applied unevenly rather than a broken contract. One wrinkle for `rawset`:
+`t[nil] = 1` does charge its `TableWrite` and then fail, so a bad key, as
+opposed to a bad or missing argument, arguably should keep paying.
 
 ## COST-002 - A rendered number goes uncharged when its append exceeds the string cap
 

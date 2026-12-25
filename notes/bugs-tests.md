@@ -149,3 +149,9 @@ Scope: `strings`.
 Scope: `host-api`.
 
 **The cross-thread interrupt test can pass without concurrent execution.** a_free_loop_stops_when_another_thread_triggers sleeps on the trigger thread while the other thread still has to compile, load and enter Lua. If the runner is delayed, the initial admission can observe the trigger. Use a callback that signals an already-entered chunk to coordinate the trigger and assert the interruption site. The separate synchronous loop tests do cover back edges.
+
+## TEST-016 - check_window_below_open_upvalue uses a child full admission would reject
+
+Scope: `dispatch`.
+
+The `check_window_below_open_upvalue` test in `src/vm/frame.rs` verifies its hand-built parent bytecode without verifying the child descriptor. The default local count would fail full child admission, so the test runs on a shape the verifier never lets through. Found by inspection while working beside it.

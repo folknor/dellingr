@@ -346,29 +346,9 @@ const fn catalog_position(id: &str) -> usize {
     panic!("the catalog lists every library leaf")
 }
 
-/// The catalog entries the dispatch loop executes directly when Lua calls
-/// them (`vm/leaf.rs`), by id.
+/// Non-math leaves by catalog id. The math catalog generates its leaves
+/// alongside the callbacks in registration order.
 const LEAF_IDS: &[(&str, Leaf)] = &[
-    ("math.floor", Leaf::Floor),
-    ("math.ceil", Leaf::Ceil),
-    ("math.sqrt", Leaf::Sqrt),
-    ("math.abs", Leaf::Abs),
-    ("math.deg", Leaf::Deg),
-    ("math.rad", Leaf::Rad),
-    ("math.sin", Leaf::Sin),
-    ("math.cos", Leaf::Cos),
-    ("math.tan", Leaf::Tan),
-    ("math.asin", Leaf::Asin),
-    ("math.acos", Leaf::Acos),
-    ("math.exp", Leaf::Exp),
-    ("math.atan", Leaf::Atan),
-    ("math.log", Leaf::Log),
-    ("math.atan2", Leaf::Atan2),
-    ("math.fmod", Leaf::Fmod),
-    ("math.min", Leaf::Min),
-    ("math.max", Leaf::Max),
-    ("math.modf", Leaf::Modf),
-    ("math.random", Leaf::Random),
     ("type", Leaf::Type),
     ("rawequal", Leaf::RawEqual),
     ("rawlen", Leaf::RawLen),
@@ -385,6 +365,12 @@ const LEAF_IDS: &[(&str, Leaf)] = &[
 const LEAVES: [Option<Leaf>; CATALOG_LEN] = {
     let mut leaves = [None; CATALOG_LEN];
     let mut index = 0;
+    // bounded: one leaf per function in the fixed math catalog segment.
+    while index < math::OPERATIONS.len() {
+        leaves[segment_offset(MATH_SEGMENT) + index] = Some(Leaf::Math(math::OPERATIONS[index]));
+        index += 1;
+    }
+    index = 0;
     // bounded: the fixed leaf list.
     while index < LEAF_IDS.len() {
         let position = catalog_position(LEAF_IDS[index].0);
@@ -650,8 +636,7 @@ pub(super) fn check_optional_type_named(
 }
 
 /// `check_type_named` for a number followed by `to_number`, in one pass
-/// (`State::check_number`). Only for an argument checked and read before the
-/// next one is checked: `atan2` and `fmod` check both before reading either.
+/// (`State::check_number`).
 pub(super) fn check_number_named(
     state: &mut State,
     arg_number: isize,
@@ -684,11 +669,12 @@ pub(super) fn exact_integer_value(
     function_name: &str,
 ) -> Result<i64> {
     exact_i64(number).ok_or_else(|| {
-        state.error(ErrorKind::argument_detail(
+        argument_error(
+            state,
             arg_number,
             function_name,
             crate::error::ArgDetail::NoInteger,
-        ))
+        )
     })
 }
 

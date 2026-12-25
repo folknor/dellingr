@@ -702,6 +702,49 @@ fn captured_number_leaf_matches_canonical_call_at_every_budget() {
     }
 }
 
+#[test]
+fn mixed_leaf_rereads_both_captures_between_calls() {
+    let source = |twin: &str| {
+        format!(
+            r#"
+            function run()
+                local k, t = 1, {{v = 2}}
+                local first, second = 0, 0
+                peek = function() return first, second, t.v end
+                local function f(x)
+                    {twin}
+                    x = x + k
+                    x = x + t.v
+                    x = x + t.v
+                    t.v = k
+                    return x
+                end
+                first = f(10)
+                k, t = 7, {{v = 3}}
+                second = f(10)
+                return second
+            end
+            "#
+        )
+    };
+    let leaf = support::compile(source(""));
+    let canonical = support::compile(source("local _u = false"));
+    let model = CostModel::default();
+    let (result, used, values) = region_outcome(&model, &leaf, i64::MAX);
+    result.expect("both calls complete");
+    assert_eq!(
+        values.map(f64::to_bits),
+        [15.0, 23.0, 7.0].map(f64::to_bits)
+    );
+    for budget in -1..=i64::try_from(used).expect("small fixed program") + 1 {
+        assert_eq!(
+            region_outcome(&model, &leaf, budget),
+            region_outcome(&model, &canonical, budget),
+            "budget {budget}"
+        );
+    }
+}
+
 /// A typed loop calling leaves that read number captures: a value capture
 /// (`scale`), a closed cell shared by two closures (`make`'s `x`, written
 /// after both are created), a cell open on an enclosing frame below the

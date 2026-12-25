@@ -102,8 +102,12 @@ rendering").
   shifts that C leaves undefined at the limb width are made total, and every
   `__builtin_fma` becomes a call to `fma`, which each kernel instance binds
   to its backend.
-- Departures from the literal port, all in the `pow` and `atan2`
-  implementations and their helpers:
+- Departures from the literal port:
+  - Tangent's wide conversion translates the exponent from the binary
+    point before the leading bit and rounds directly to binary64, including
+    signed underflow and overflow. Its fast reducer normalises both limbs
+    together so the second term always starts after 53 bits, even when
+    the high limb is zero.
   - Bit-identical simplification: pow's exactness predicate (upstream
     `is_exact`) is narrowed to the one case its only reader, `exact_pow`,
     consults (positive non-integer y, x not a power of two) and evaluated
@@ -120,6 +124,11 @@ rendering").
     the sign on overflow. The input that panicked dev builds before these
     guards (x = 0x1.62a88613629b6p+678, y = 2^1014) is pinned in the golden
     file.
+  - For tiny positive-x ratios, `atan2` recovers dyadic quotients exactly
+    before nudging the magnitude toward zero. The two-unit subtraction
+    propagates the low limb's borrow through the upper 128 bits and keeps
+    the significand normalized. For non-dyadic ratios the rounding check
+    includes the wide division error.
   - Certification window: pow's phase-3 near-boundary test accepts tails 1
     to 60 units below a boundary, where upstream's expression accepts 60 to
     120; the error bound is 60 units, so the port's window is the one the

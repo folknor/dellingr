@@ -17,7 +17,7 @@ use std::cell::Cell;
 
 mod fma;
 mod golden;
-mod oracle;
+pub(super) mod oracle;
 mod rng;
 
 pub(crate) use oracle::parse_hex_float;

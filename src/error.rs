@@ -926,19 +926,31 @@ pub struct ArgError {
     expected: Option<LuaType>,
     /// Lua type the caller actually supplied.
     received: Option<LuaType>,
-    /// Whether the failing call was written as a method call (`obj:name()`).
-    /// `arg_number` keeps the callee's own position; the rendering counts
-    /// from the first argument the script author typed, as reference Lua
-    /// does, and calls a bad receiver "bad self".
-    method_call: bool,
-    /// Set once the innermost Rust callback that returned this error has
-    /// decided `method_call`, so an outer call that merely propagates the
-    /// error cannot reinterpret it.
-    settled: bool,
+    /// The innermost callback settles the origin, even for a plain call
+    /// with no implicit arguments. Outer callbacks cannot reinterpret it.
+    origin: Option<ArgumentOrigin>,
     /// The field of a table argument that failed, for errors raised by
     /// [`State::raw_field`](crate::State::raw_field). `expected` and
     /// `received` then describe the field, not the argument.
     field: Option<String>,
+}
+
+/// Leading arguments supplied by call resolution, in callee order:
+/// the callable values (innermost first), then the optional method self.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArgumentOrigin {
+    pub(crate) callables: u8,
+    pub(crate) method: bool,
+}
+
+impl ArgumentOrigin {
+    /// The origin of a call whose callee was itself a function.
+    pub(crate) fn direct(method: bool) -> Self {
+        Self {
+            callables: 0,
+            method,
+        }
+    }
 }
 
 use crate::limits::MAX_RESULTS;
@@ -1410,15 +1422,11 @@ impl Error {
         &self.0.stack_trace
     }
 
-    /// Record whether the call whose Rust callback produced this error was a
-    /// method call. Only the first (innermost) callback to return an argument
-    /// error decides; outer calls propagating it leave it alone.
-    pub(crate) fn settle_method_call(mut self, method: bool) -> Self {
-        if let ErrorKind::ArgError(argument) = &mut self.0.kind
-            && !argument.settled
-        {
-            argument.settled = true;
-            argument.method_call = method;
+    /// Only the first callback to return an argument error knows which
+    /// arguments the VM supplied on its behalf.
+    pub(crate) fn settle_arguments(mut self, origin: ArgumentOrigin) -> Self {
+        if let ErrorKind::ArgError(argument) = &mut self.0.kind {
+            argument.origin.get_or_insert(origin);
         }
         self
     }
@@ -1533,8 +1541,7 @@ impl ErrorKind {
             detail,
             expected: None,
             received: None,
-            method_call: false,
-            settled: false,
+            origin: None,
             field: None,
         })
     }
@@ -1578,11 +1585,11 @@ impl ArgError {
     }
 
     /// Whether the failing call was a method call (`obj:name()`). The
-    /// rendered message then counts arguments without the receiver, and
-    /// reports a bad first argument as a bad `self`; [`Self::arg_number`] is
-    /// still the callee's own position.
+    /// rendered message reports a bad method receiver as a bad `self`,
+    /// even when callable values precede it. [`Self::arg_number`] keeps
+    /// the callee's own position.
     pub fn is_method_call(&self) -> bool {
-        self.method_call
+        self.origin.is_some_and(|origin| origin.method)
     }
 
     /// The field of a table argument that failed, for errors raised by
@@ -1600,8 +1607,7 @@ impl ArgError {
             detail: ArgDetail::TypeMismatch,
             expected: None,
             received: None,
-            method_call: false,
-            settled: false,
+            origin: None,
             field: None,
         }
     }
@@ -1621,8 +1627,7 @@ impl ArgError {
             detail,
             expected,
             received: Some(received),
-            method_call: false,
-            settled: false,
+            origin: None,
             field: Some(field.to_owned()),
         }
     }
@@ -1640,8 +1645,7 @@ impl ArgError {
             detail: ArgDetail::TypeMismatch,
             expected: Some(expected),
             received,
-            method_call: false,
-            settled: false,
+            origin: None,
             field: None,
         }
     }
@@ -1928,17 +1932,25 @@ impl fmt::Display for ArgError {
             None => extra,
         };
 
-        if self.method_call && self.arg_number > 0 {
-            return match self.arg_number - 1 {
-                0 => write!(f, "calling '{func_name}' on bad self ({extra})"),
-                number => write!(f, "bad argument #{number} to '{func_name}' ({extra})"),
-            };
+        let mut number = self.arg_number;
+        if let Some(origin) = self.origin
+            && number > 0
+        {
+            if number <= isize::from(origin.callables) {
+                return write!(
+                    f,
+                    "bad __call receiver #{number} to '{func_name}' ({extra})"
+                );
+            }
+            number -= isize::from(origin.callables);
+            if origin.method {
+                if number == 1 {
+                    return write!(f, "calling '{func_name}' on bad self ({extra})");
+                }
+                number -= 1;
+            }
         }
-        write!(
-            f,
-            "bad argument #{} to '{}' ({})",
-            self.arg_number, func_name, extra
-        )
+        write!(f, "bad argument #{number} to '{func_name}' ({extra})")
     }
 }
 

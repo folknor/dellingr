@@ -139,7 +139,9 @@ macro_rules! kernel {
                 l = -l;
             }
             if i == 0 && h < h!("0x1p-37") {
-                // Defer to the accurate path.
+                // Defer to the accurate path. This also covers any
+                // low-limb-only set_dd input: h < 2^-64 and i = 0,
+                // so the low term cannot affect the final result.
                 return (h, l, 1.0);
             }
             let i = i as usize;

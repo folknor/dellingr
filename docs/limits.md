@@ -282,8 +282,14 @@ capacity.
   `set_global_named_rust_fn` is refused there: its function-table entry would
   outlive the discarded global and prevent the host from retrying the id.
 - Never reclaimed, with the `snapshot` feature: the pins, one interned string
-  per name initialization wrote into the global table or a library table,
-  plus any a sealed load's setup adds.
+  per distinct name initialization wrote into the global table or a library
+  table, plus names added by sealed library installation or load setup.
+  Reopening libraries before sealing pins the retiring tables' string keys.
+  Each library role keeps its pins across replacements, even when the old
+  table is collected. Repeated replacements during initialization can grow
+  this history without bound if each introduces new names, as computed names
+  grow the unsealed global table. `State::seal_globals` ends that growth: a
+  later replacement adds only the names `open_libs` itself installs.
 - Never reclaimed: Rust function table entries live for the State's lifetime,
   whether reachable or not. Host entries come from `add_rust_fn` in every
   build, and with the `snapshot` feature from `register_rust_fn` or

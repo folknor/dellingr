@@ -84,67 +84,35 @@ macro_rules! kernel {
             }
         }
 
-        $(#[$feature])*
-        fn subnormalize_dint(a: &mut Dint) {
-            if a.ex > -1023 {
-                return;
-            }
-            let ex = (-(1011 + a.ex)) as u64;
-            let mut hi = a.hi >> ex;
-            let md = (a.hi >> (ex - 1)) & 0x1;
-            let lo = u64::from((a.hi & (!0u64 >> ex)) != 0 || a.lo != 0);
-            hi += if lo != 0 { md } else { hi & md };
-            a.hi = hi << ex;
-            a.lo = 0;
-            if a.hi == 0 {
-                a.ex += 1;
-                a.hi = 1u64 << 63;
-            }
-        }
-
-        /// Round to binary64, nearest even.
+        /// Round a normalised tangent significand (or zero) once to binary64.
         $(#[$feature])*
         pub(crate) fn dint_tod(a: &Dint) -> f64 {
-            let mut a = *a;
-            subnormalize_dint(&mut a);
-            let mut r = from_bits((a.hi >> 11) | (0x3ffu64 << 52));
-            let mut rd = 0.0;
-            if (a.hi >> 10) & 0x1 != 0 {
-                rd += h!("0x1p-53");
+            let sign = a.sgn << 63;
+            // Translate from the point before the leading bit to the
+            // exponent of that bit. Saturation is deep underflow.
+            let e = a.ex.saturating_sub(1);
+            if a.hi == 0 || e < -1075 {
+                return from_bits(sign);
             }
-            if a.hi & 0x3ff != 0 || a.lo != 0 {
-                rd += h!("0x1p-54");
+            if e > 1023 {
+                return from_bits(sign | f64::INFINITY.to_bits());
             }
-            if a.sgn != 0 {
-                rd = -rd;
-            }
-            r = from_bits(bits(r) | (a.sgn << 63));
-            r += rd;
-            let e;
-            if a.ex > -1022 {
-                if a.ex > 1024 {
-                    if a.ex == 1025 {
-                        r *= 2.0;
-                        e = h!("0x1p+1023");
-                    } else {
-                        r = f64::MAX;
-                        e = f64::MAX;
-                    }
-                } else {
-                    e = from_bits(((a.ex.wrapping_add(1022) as u64) & 0x7ff) << 52);
-                }
-            } else if a.ex < -1073 {
-                if a.ex == -1074 {
-                    r *= 0.5;
-                    e = h!("0x1p-1074");
-                } else {
-                    r = h!("0x1p-1074");
-                    e = h!("0x1p-1074");
-                }
-            } else {
-                e = from_bits(1u64 << (a.ex + 1073));
-            }
-            r * e
+
+            // Keep 53 bits plus the round bit for normals. Each binade
+            // below the smallest normal loses one retained bit, down to
+            // just the round bit at half a minimum subnormal.
+            let shift = 74 + (-1022 - e).max(0);
+            let r = a.r();
+            let head = (r >> shift) as u64;
+            let sticky = r & ((1u128 << shift) - 1) != 0;
+            let kept = head >> 1;
+            let up = head & 1 != 0 && (sticky || kept & 1 != 0);
+
+            // For normals the leading bit supplies one exponent unit.
+            // Addition carries across binades, including into the smallest
+            // normal and from the largest finite number to infinity.
+            let base = ((e + 1022).max(0) as u64) << 52;
+            from_bits(sign | (base + kept + u64::from(up)))
         }
 
         /// Exact product `a * b = hi + lo`.
@@ -335,45 +303,26 @@ macro_rules! kernel {
         /// `c1/2^64 + c0/2^128` as a double-double (truncated).
         $(#[$feature])*
         pub(crate) fn set_dd(c1: u64, c0: u64) -> (f64, f64) {
-            let mut c1 = c1;
-            let mut c0 = c0;
-            if c1 != 0 {
-                let e = u64::from(c1.leading_zeros());
-                if e != 0 {
-                    c1 = (c1 << e) | (c0 >> (64 - e));
-                    c0 <<= e;
-                }
-                let f = 0x3fe - e;
-                let h = from_bits((f << 52) | ((c1 << 1) >> 12));
-                c0 = (c1 << 53) | (c0 >> 11);
-                let l = if c0 != 0 {
-                    let g = u64::from(c0.leading_zeros());
-                    if g != 0 {
-                        c0 <<= g;
-                    }
-                    from_bits(((f - 53 - g) << 52) | ((c0 << 1) >> 12))
-                } else {
-                    0.0
-                };
-                (h, l)
-            } else if c0 != 0 {
-                let e = u64::from(c0.leading_zeros());
-                let f = 0x3fe - 64 - e;
-                // Shift the most significant bit out (a shift of 64 leaves nothing).
-                c0 = if e + 1 < 64 { c0 << (e + 1) } else { 0 };
-                let h = from_bits((f << 52) | (c0 >> 12));
-                c0 <<= 52;
-                let l = if c0 != 0 {
-                    let g = u64::from(c0.leading_zeros());
-                    c0 = if g + 1 < 64 { c0 << (g + 1) } else { 0 };
-                    from_bits(((f - 64 - g) << 52) | (c0 >> 12))
-                } else {
-                    0.0
-                };
-                (h, l)
-            } else {
-                (0.0, 0.0)
+            let fraction = (u128::from(c1) << 64) | u128::from(c0);
+            if fraction == 0 {
+                return (0.0, 0.0);
             }
+            let zeros = fraction.leading_zeros();
+            let aligned = fraction << zeros;
+            let f = 0x3fe - u64::from(zeros);
+            let h = from_bits((f << 52) | ((aligned << 1) >> 76) as u64);
+
+            // Keep the reducer's 64-bit residual window immediately after
+            // the first 53 bits, even when they start in the low limb.
+            let tail = ((aligned << 53) >> 64) as u64;
+            let l = if tail == 0 {
+                0.0
+            } else {
+                let g = tail.leading_zeros();
+                let exponent = f - 53 - u64::from(g);
+                from_bits((exponent << 52) | (((tail << g) << 1) >> 12))
+            };
+            (h, l)
         }
 
         /// floor for 0 <= x < 2^52 (here x < 2^11).
@@ -381,6 +330,60 @@ macro_rules! kernel {
         $(#[$feature])*
         pub(crate) fn floor_nonnegative(x: f64) -> f64 {
             (x as u64) as f64
+        }
+
+        #[cfg($test_cfg)]
+        mod kernel_unit_tests {
+            use super::*;
+
+            #[test]
+            fn tangent_rounding_boundaries() {
+                let top = 1u64 << 63;
+                let inf = f64::INFINITY.to_bits();
+                for (ex, hi, lo, expected) in [
+                    (i64::MIN, top, 0, 0),
+                    (-1075, u64::MAX, u64::MAX, 0),
+                    (-1074, top, 0, 0),
+                    (-1074, top, 1, 1),
+                    (-1073, top + (top >> 1), 0, 2),
+                    (-1072, 0xa000000000000000, 0, 2),
+                    (-1072, 0xb000000000000000, 0, 3),
+                    (-1022, top + 0x800, 0, 1 << 51),
+                    (-1022, top + 0x801, 0, (1 << 51) + 1),
+                    (-1022, top + 0x800, 1, (1 << 51) + 1),
+                    (-1022, u64::MAX - 0x7ff, 0, 1 << 52),
+                    (-1021, top, 0, 1 << 52),
+                    (1, top + 0x400, 0, 1.0f64.to_bits()),
+                    (1, top + 0xc00, 0, 1.0f64.to_bits() + 2),
+                    (1024, u64::MAX - 0x400, u64::MAX, inf - 1),
+                    (1024, u64::MAX - 0x3ff, 0, inf),
+                    (1026, top, 0, inf),
+                ] {
+                    for sgn in [0, 1] {
+                        let a = Dint { hi, lo, ex, sgn };
+                        assert_eq!(dint_tod(&a).to_bits(), expected | (sgn << 63), "{a:?}");
+                    }
+                }
+            }
+
+            #[test]
+            fn truncated_fraction_split() {
+                let top = 1u64 << 63;
+                for (hi, lo, high, low) in [
+                    (0, 0, 0.0, 0.0),
+                    (0, 1, h!("0x1p-128"), 0.0),
+                    (0, top + 1, h!("0x1p-65"), h!("0x1p-128")),
+                    (0, top + 0x401, h!("0x1p-65"), h!("0x1.004p-118")),
+                    (1, 1, h!("0x1p-64"), h!("0x1p-128")),
+                    (top + 1, top, 0.5, h!("0x1.8p-64")),
+                    (top, 1 << 11, 0.5, h!("0x1p-117")),
+                    (top, 1 << 10, 0.5, 0.0),
+                ] {
+                    let (h, l) = set_dd(hi, lo);
+                    assert_eq!(h.to_bits(), high.to_bits(), "{hi:x}:{lo:x}");
+                    assert_eq!(l.to_bits(), low.to_bits(), "{hi:x}:{lo:x}");
+                }
+            }
         }
     };
 }

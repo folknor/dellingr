@@ -57,6 +57,10 @@
 //!   and its argument rendered (the literal bytes between them are one pass
 //!   over the format string, a string capped by `MAX_STRING_BYTES`).
 //!
+//! Raw insert and removal need no inner poll. Even a partially paid shift
+//! visits only the stored window and its edge (`TableEditor::shift_prefix`),
+//! since the meter admits the logical prefix arithmetically.
+//!
 //! Between two polls the work is bounded by the VM's fixed limits, never by
 //! the script: a run of instructions with no backward jump and no call
 //! (bounded by code length and call depth, since returns do not poll), where

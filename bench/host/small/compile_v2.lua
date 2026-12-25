@@ -1,4 +1,4 @@
--- Harness scenario: compile
+-- Harness scenario: compile_v2
 -- `Program::compile` of one generated source, dropping each Program: parse,
 -- codegen and verification without `State::load`. The source is built below
 -- (240 global functions of mixed statements, under the nested-function cap),

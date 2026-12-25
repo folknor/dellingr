@@ -26,9 +26,9 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        let line = self.input.last_line();
+        let origin = self.input.last_origin();
         self.input.try_pop(TokenKind::Semi)?;
-        Ok(Stmt::Return { values, line })
+        Ok(Stmt::Return { values, origin })
     }
 
     /// Parses a statement which could be a variable assignment or a function call.
@@ -90,7 +90,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Assign {
             targets,
             values,
-            line: self.input.last_line(),
+            origin: self.input.last_origin(),
         })
     }
 
@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
 
     /// Parses a `local` declaration.
     pub(super) fn parse_locals(&mut self) -> Result<Stmt> {
-        let line = self.input.next()?.line; // `local` keyword
+        let origin = self.input.next()?.origin(); // `local` keyword
 
         // Check for `local function name(...) ... end`
         if self.input.check_type(TokenKind::Function)? {
@@ -146,7 +146,7 @@ impl<'a> Parser<'a> {
             first,
             count,
             values,
-            line,
+            origin,
         })
     }
 
@@ -154,7 +154,7 @@ impl<'a> Parser<'a> {
     /// This is equivalent to `local name; name = function(...) ... end`
     /// The name is in scope within the function body, allowing direct recursion.
     fn parse_local_function(&mut self) -> Result<Stmt> {
-        let line = self.input.next()?.line; // `function` keyword
+        let origin = self.input.next()?.origin(); // `function` keyword
         let name = self.expect_variable_identifier()?;
         let reg = self.local_slot_count()?;
 
@@ -162,8 +162,12 @@ impl<'a> Parser<'a> {
         // (this allows recursive calls like `local function fib(n) ... fib(n-1) ... end`)
         self.add_local(name)?;
 
-        let nested = self.parse_fndef(Some(name.to_string()), false, line)?;
-        Ok(Stmt::LocalFunction { reg, nested, line })
+        let nested = self.parse_fndef(Some(name.to_string()), false, origin)?;
+        Ok(Stmt::LocalFunction {
+            reg,
+            nested,
+            origin,
+        })
     }
 
     /// Parse a comma-separated list of identifiers.
@@ -222,7 +226,7 @@ impl<'a> Parser<'a> {
         let step = self.parse_numeric_for_step()?;
         // Both step forms have consumed `do`, so control validation errors
         // are attributed to that line. The choice affects diagnostics only.
-        let prep_line = self.input.last_line();
+        let prep_origin = self.input.last_origin();
 
         self.add_local("")?;
         self.add_local("")?;
@@ -239,7 +243,7 @@ impl<'a> Parser<'a> {
         // reused, giving a captured loop variable a fresh upvalue per iteration.
         // Omitted when nothing in the loop scope was captured.
         let body_close = self.loop_body_captured();
-        let loop_line = self.input.last_line();
+        let loop_origin = self.input.last_origin();
         let break_close = self.exit_loop()?;
         Ok(Stmt::NumericFor {
             base,
@@ -247,8 +251,8 @@ impl<'a> Parser<'a> {
             limit,
             step,
             body,
-            prep_line,
-            loop_line,
+            prep_origin,
+            loop_origin,
             body_close,
             break_close,
         })
@@ -270,7 +274,7 @@ impl<'a> Parser<'a> {
                 // would charge extra cost and make a full pool change loop
                 // setup semantics.
                 let i = self.find_or_add_number(1.0)?;
-                Ok(Expr::new(ExprKind::Num(i)))
+                Ok(Expr::new(next_token.origin(), ExprKind::Num(i)))
             }
             _ => Err(self.err_unexpected(next_token, TokenKind::Do)),
         }
@@ -318,7 +322,7 @@ impl<'a> Parser<'a> {
         // The implicit iterator call and loop test belong to the completed
         // header at `do`, rather than the first iterator expression. Keep this
         // consumed-token attribution even when the header spans several lines.
-        let call_line = self.input.last_line();
+        let call_origin = self.input.last_origin();
 
         self.enter_loop(base);
         let body = self.parse_statements()?;
@@ -333,7 +337,7 @@ impl<'a> Parser<'a> {
             vars: num_vars,
             exprs,
             body,
-            call_line,
+            call_origin,
             body_close,
             break_close,
         })
@@ -360,9 +364,9 @@ impl<'a> Parser<'a> {
         self.input.next()?; // `do` keyword
         self.level_up();
         let stmts = self.parse_statements()?;
-        self.expect(TokenKind::End)?;
+        let end = self.expect(TokenKind::End)?.origin();
         let close = self.level_down()?;
-        Ok(Stmt::Do(Block { stmts, close }))
+        Ok(Stmt::Do(Block { stmts, close, end }))
     }
 
     /// Parses a `repeat ... until` statement.
@@ -408,7 +412,11 @@ impl<'a> Parser<'a> {
 
         self.enter_loop(body_locals_start);
         let body = self.parse_statements()?;
-        self.expect(TokenKind::End)?;
+        // The back edge belongs to the last body token. An empty body
+        // has no such token, so use its closing delimiter.
+        let last = self.input.last_origin();
+        let end = self.expect(TokenKind::End)?;
+        let latch = if body.is_empty() { end.origin() } else { last };
 
         // Close upvalues for any captured locals declared inside the loop body
         let body_close = (self.local_slot_count()? > body_locals_start
@@ -420,6 +428,7 @@ impl<'a> Parser<'a> {
         self.level_down()?;
 
         Ok(Stmt::While {
+            latch,
             cond,
             body,
             body_close,
@@ -445,9 +454,10 @@ impl<'a> Parser<'a> {
             self.level_up();
             let stmts = self.parse_statements()?;
             let close = self.level_down()?;
+            let end = self.input.peek()?.origin();
             arms.push(IfArm {
                 cond,
-                block: Block { stmts, close },
+                block: Block { stmts, close, end },
             });
 
             match self.input.peek_type()? {
@@ -467,8 +477,8 @@ impl<'a> Parser<'a> {
         self.level_up();
         self.input.next()?; // `else` keyword
         let stmts = self.parse_statements()?;
-        self.expect(TokenKind::End)?;
+        let end = self.expect(TokenKind::End)?.origin();
         let close = self.level_down()?;
-        Ok(Block { stmts, close })
+        Ok(Block { stmts, close, end })
     }
 }

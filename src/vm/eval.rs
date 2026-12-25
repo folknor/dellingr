@@ -14,6 +14,7 @@ use super::{
     Bytecode, CallInfo, ChainUnits, Error, ErrorKind, MAX_CALL_DEPTH, Result, State, TypeError,
 };
 use crate::cost_model::Charge;
+use crate::error::ArgumentOrigin;
 use crate::instr::{ArgCount, Instr, RetCount};
 use crate::limits::{MAX_ARGUMENTS, MAX_METAMETHOD_DEPTH, MAX_NATIVE_CALL_DEPTH};
 
@@ -185,8 +186,10 @@ impl State {
     ///
     /// A poisoned State (see [`State::is_poisoned`]) is refused with
     /// `StatePoisoned`. A panic out of the callee poisons the State and
-    /// propagates; a callback that catches a panic and returns normally gets
-    /// its execution abandoned, and this call returns `StatePoisoned`.
+    /// propagates. If a callback catches a nested panic that poisoned the
+    /// State, the VM drops its result and abandons execution. A panic while
+    /// dropping the result propagates. Otherwise this call returns
+    /// `StatePoisoned`.
     pub fn call(&mut self, num_args: ArgCount, num_ret_expected: RetCount) -> Result<()> {
         self.guarded(|state| {
             crate::native_call!(
@@ -580,7 +583,12 @@ impl State {
         };
         crate::native_call!(
             "begin_call->invoke_rust_fn",
-            self.invoke_rust_fn(rust_fn, idx, shape.method(), entered)
+            self.invoke_rust_fn(
+                rust_fn,
+                idx,
+                ArgumentOrigin::direct(shape.method()),
+                entered
+            )
         )
         .map(Some)
     }
@@ -605,14 +613,20 @@ impl State {
         old_stack_bottom: usize,
         shape: CallShape,
     ) -> Result<Option<u8>> {
-        let (rust_handler, charges) =
+        let (rust_handler, charges, resolved_args) =
             match self.resolve_callable(idx, num_args, old_stack_bottom, shape)? {
                 Some(resolved) => resolved,
                 None => return Ok(None),
             };
+        let origin = ArgumentOrigin {
+            // The final receiver stays at idx and costs no depth unit.
+            // The argument count includes it even on that fast path.
+            callables: resolved_args - num_args,
+            method: shape.method(),
+        };
         let result = crate::native_call!(
             "begin_callable_call->invoke_rust_fn",
-            self.invoke_rust_fn(rust_handler, idx, shape.method(), ())
+            self.invoke_rust_fn(rust_handler, idx, origin, ())
         )
         .map(Some);
         self.release_chain_charges(charges);
@@ -622,9 +636,9 @@ impl State {
     /// The resolution loop of `begin_callable_call`. A Lua function it
     /// reaches is admitted, the chain units acquired on the way handed to its
     /// record, and `None` is returned. A Rust function is returned with
-    /// those units, for the caller to call with the receiver and arguments
-    /// from `idx` and release them after. On error the units are released
-    /// here.
+    /// those units and the argument count including callable receivers.
+    /// The caller runs it on the window from `idx` and releases the units
+    /// afterwards. On error the units are released here.
     ///
     /// Each non-function step puts the `__call` handler in the callee's slot
     /// and inserts the receiver after it, shifting the arguments once per
@@ -642,7 +656,7 @@ impl State {
         num_args: u8,
         old_stack_bottom: usize,
         shape: CallShape,
-    ) -> Result<Option<(RustFnId, u32)>> {
+    ) -> Result<Option<(RustFnId, u32, u8)>> {
         let mut num_args = num_args;
         let mut charges: u32 = 0;
         let error = loop {
@@ -675,7 +689,7 @@ impl State {
             // step on the window as it stands: the iterator at `idx`, then
             // the receiver and the arguments, which the step ignores.
             if let CalleeKind::Gmatch = kind {
-                return Ok(Some((crate::lua_std::GMATCH_STEP, charges)));
+                return Ok(Some((crate::lua_std::GMATCH_STEP, charges, num_args)));
             }
             // Check for a __call metamethod: a table's own metatable, or the
             // metatable all strings share (reference Lua makes `("x")(...)`
@@ -719,7 +733,7 @@ impl State {
             // grew by the receiver. A function handler takes no metamethod
             // unit, so nothing below is skipped.
             if let ValKind::RustFn(f) = call_handler.kind() {
-                return Ok(Some((f, charges)));
+                return Ok(Some((f, charges, combined)));
             }
             // Stack is currently: [callable, arg1, ..., argN]
             // We need: [handler, receiver, arg1, ..., argN]
@@ -813,7 +827,7 @@ impl State {
         &mut self,
         function: RustFnId,
         call_base: usize,
-        method: bool,
+        origin: ArgumentOrigin,
         entered: impl CallEntry,
     ) -> Result<u8> {
         // Every Rust callee passes here, including library functions and
@@ -842,6 +856,10 @@ impl State {
             }
         };
         if self.poisoned {
+            // A boxed host error can run arbitrary Drop code. Let a fresh
+            // panic propagate before the marker starts unwinding, or a
+            // panicking destructor would abort the process.
+            drop(result);
             Self::abandon_poisoned();
         }
         // A callback is host code (and `print` runs `on_print`), so it may
@@ -868,7 +886,7 @@ impl State {
                 self.in_flight.stack_bottom = old_stack_bottom;
                 // The argument numbering of an argument error is settled
                 // here, by the call that directly invoked the callback.
-                return Err(e.settle_method_call(method));
+                return Err(e.settle_arguments(origin));
             }
         };
 

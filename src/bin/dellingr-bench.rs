@@ -529,7 +529,8 @@ enum ScenarioKind {
     /// The stack sequence for the same call: push two numbers,
     /// `call_anchor`, `to_number`, `pop`.
     InvokeStack,
-    /// `State::save_state` of the graph the file built.
+    /// `State::save_state` of the graph the file built, retaining the
+    /// outputs in batches for comparison and disposal outside WARM.
     SnapshotSave,
     /// `State::load_state` of this build's own save of the file's graph,
     /// dropping each restored State (teardown included).
@@ -537,13 +538,13 @@ enum ScenarioKind {
 }
 
 const SCENARIO_KINDS: &[(&str, ScenarioKind)] = &[
-    ("state_new", ScenarioKind::StateNew),
-    ("compile", ScenarioKind::Compile),
-    ("many_chunks", ScenarioKind::ManyChunks),
-    ("invoke_typed", ScenarioKind::InvokeTyped),
-    ("invoke_stack", ScenarioKind::InvokeStack),
-    ("snapshot_save", ScenarioKind::SnapshotSave),
-    ("snapshot_load", ScenarioKind::SnapshotLoad),
+    ("state_new_v2", ScenarioKind::StateNew),
+    ("compile_v2", ScenarioKind::Compile),
+    ("many_chunks_v2", ScenarioKind::ManyChunks),
+    ("invoke_typed_v2", ScenarioKind::InvokeTyped),
+    ("invoke_stack_v2", ScenarioKind::InvokeStack),
+    ("snapshot_save_v2", ScenarioKind::SnapshotSave),
+    ("snapshot_load_v2", ScenarioKind::SnapshotLoad),
 ];
 
 impl ScenarioKind {
@@ -635,8 +636,9 @@ fn anchored_function(state: &mut State, name: &str) -> Result<dellingr::Anchor, 
 
 /// Calls the file's `verify` function when it defines one, after setting
 /// the global `result` the driver computed (nil when it computed none). A
-/// verify that errors fails the run.
-fn run_verify(state: &mut State, result: Option<f64>) -> Result<(), String> {
+/// verify that errors fails the run. A restore must retain a verifier
+/// that was present on the original fixture.
+fn run_verify(state: &mut State, result: Option<f64>, required: bool) -> Result<(), String> {
     match result {
         Some(value) => state.push_number(value),
         None => state.push_nil(),
@@ -645,7 +647,11 @@ fn run_verify(state: &mut State, result: Option<f64>) -> Result<(), String> {
     state.set_global("result").map_err(|e| e.to_string())?;
     state.get_global("verify").map_err(|e| e.to_string())?;
     if state.typ(-1) == LuaType::Nil {
-        return state.pop(1).map_err(|e| e.to_string());
+        state.pop(1).map_err(|e| e.to_string())?;
+        if required {
+            return Err("missing fixture verifier".to_owned());
+        }
+        return Ok(());
     }
     state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
@@ -662,99 +668,45 @@ fn run_scenario_setup(state: &mut State, source: &[u8], script_path: &Path) -> R
         .map_err(|e| format!("setup error: {e}"))
 }
 
-/// What a scenario's measured loop reports beside its time.
-struct ScenarioOutcome {
-    measured: Duration,
-    extra: Vec<Metric>,
+/// Both clocks bracket the same work. FIFO writes can stall, so only
+/// sidecar timestamps can include the cost of writing the START marker.
+fn timed_phase<T>(
+    marker: &mut impl FnMut(&'static str),
+    (start, end): (&'static str, &'static str),
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<(Duration, T), String> {
+    marker(start);
+    let clock = Instant::now();
+    let result = work();
+    let elapsed = clock.elapsed();
+    marker(end);
+    result.map(|value| (elapsed, value))
 }
 
-#[cfg(feature = "snapshot")]
-fn snapshot_save_loop(state: &mut State, count: u32) -> Result<ScenarioOutcome, String> {
-    state.gc_collect();
-    let start = Instant::now();
-    let mut first: Option<Vec<u8>> = None;
-    let mut last = Vec::new();
-    for _ in 0..count {
-        let save = state
-            .save_state()
-            .map_err(|e| format!("save failed: {e}"))?;
-        if first.is_none() {
-            first = Some(save.bytes.clone());
-        }
-        last = save.bytes;
-    }
-    let measured = start.elapsed();
-    if first.as_deref() != Some(last.as_slice()) || last.is_empty() {
-        return Err("repeated saves of an unchanged State differ".to_owned());
-    }
-    Ok(ScenarioOutcome {
-        measured,
-        extra: vec![integer_metric("save_bytes", last.len() as u128, None)],
-    })
+const SETUP: (&str, &str) = ("SETUP_START", "SETUP_END");
+const WARM: (&str, &str) = ("WARM_START", "WARM_END");
+
+enum Prepared {
+    StateNew,
+    Compile(Vec<u8>),
+    ManyChunks(u32),
+    Invoke {
+        step: dellingr::Anchor,
+        height: usize,
+        typed: bool,
+    },
+    #[cfg(feature = "snapshot")]
+    Snapshot {
+        bytes: Vec<u8>,
+        verify: bool,
+        save: bool,
+    },
 }
 
-#[cfg(feature = "snapshot")]
-fn snapshot_load_loop(state: &mut State, count: u32) -> Result<ScenarioOutcome, String> {
-    state.gc_collect();
-    let bytes = state
-        .save_state()
-        .map_err(|e| format!("save failed: {e}"))?
-        .bytes;
-    let start = Instant::now();
-    let mut restored = None;
-    for _ in 0..count {
-        let loaded = State::load_state(
-            &bytes,
-            Box::new(dellingr::DefaultCallbacks),
-            |_: &mut State| Ok::<(), std::convert::Infallible>(()),
-        )
-        .map_err(|e| format!("load failed: {e}"))?;
-        // Dropping the previous State here keeps teardown inside the loop.
-        restored = Some(loaded);
-    }
-    let measured = start.elapsed();
-    let mut restored = restored.expect("count is at least 1");
-    run_verify(&mut restored, None).map_err(|e| format!("restored State: {e}"))?;
-    Ok(ScenarioOutcome {
-        measured,
-        extra: vec![integer_metric("save_bytes", bytes.len() as u128, None)],
-    })
-}
-
-fn scenario_loop(
-    kind: ScenarioKind,
-    state: &mut State,
-    count: u32,
-) -> Result<ScenarioOutcome, String> {
-    let plain = |measured| ScenarioOutcome {
-        measured,
-        extra: Vec::new(),
-    };
+fn prepare(kind: ScenarioKind, state: &mut State) -> Result<Prepared, String> {
     match kind {
-        ScenarioKind::StateNew => {
-            let start = Instant::now();
-            for _ in 0..count {
-                drop(std::hint::black_box(State::new()));
-            }
-            let measured = start.elapsed();
-            run_verify(state, None)?;
-            Ok(plain(measured))
-        }
-        ScenarioKind::Compile => {
-            let source = global_bytes(state, "source")?;
-            let start = Instant::now();
-            for _ in 0..count {
-                let program = Program::compile(&source, Some(b"scenario source"))
-                    .map_err(|e| format!("the scenario source does not compile: {e}"))?;
-                drop(std::hint::black_box(program));
-            }
-            let measured = start.elapsed();
-            run_verify(state, None)?;
-            Ok(ScenarioOutcome {
-                measured,
-                extra: vec![integer_metric("source_bytes", source.len() as u128, None)],
-            })
-        }
+        ScenarioKind::StateNew => Ok(Prepared::StateNew),
+        ScenarioKind::Compile => Ok(Prepared::Compile(global_bytes(state, "source")?)),
         ScenarioKind::ManyChunks => {
             let chunk_source = global_bytes(state, "chunk_source")?;
             let chunks = global_count(state, "chunks")?;
@@ -769,61 +721,215 @@ fn scenario_loop(
             }
             // Settle: free the setup's garbage before the measured loop.
             state.gc_collect();
-            let start = Instant::now();
-            for _ in 0..count {
-                state.gc_collect();
+            Ok(Prepared::ManyChunks(chunks))
+        }
+        ScenarioKind::InvokeTyped | ScenarioKind::InvokeStack => Ok(Prepared::Invoke {
+            step: anchored_function(state, "step")?,
+            height: state.get_top(),
+            typed: kind == ScenarioKind::InvokeTyped,
+        }),
+        #[cfg(feature = "snapshot")]
+        ScenarioKind::SnapshotSave | ScenarioKind::SnapshotLoad => {
+            state.get_global("verify").map_err(|e| e.to_string())?;
+            let verify = state.typ(-1) != LuaType::Nil;
+            state.pop(1).map_err(|e| e.to_string())?;
+            state.gc_collect();
+            let bytes = save_bytes(state)?;
+            if bytes.is_empty() {
+                return Err("empty reference save".to_owned());
             }
-            let measured = start.elapsed();
-            run_verify(state, None)?;
-            Ok(ScenarioOutcome {
-                measured,
-                extra: vec![
-                    integer_metric("chunks", u128::from(chunks), None),
-                    integer_metric("final_object_count", state.object_count() as u128, None),
-                ],
+            Ok(Prepared::Snapshot {
+                bytes,
+                verify,
+                save: kind == ScenarioKind::SnapshotSave,
             })
         }
-        ScenarioKind::InvokeTyped | ScenarioKind::InvokeStack => {
-            let step = anchored_function(state, "step")?;
-            let height = state.get_top();
-            let mut sum = 0.0;
-            let start = Instant::now();
-            if kind == ScenarioKind::InvokeTyped {
-                for i in 0..count {
-                    let (r,): (f64,) = state
-                        .invoke(&step, (f64::from(i), 0.5))
-                        .map_err(|e| format!("step failed: {e}"))?;
-                    sum += r;
-                }
-            } else {
-                for i in 0..count {
-                    let call = |state: &mut State| -> dellingr::Result<f64> {
-                        state.push_number(f64::from(i))?;
-                        state.push_number(0.5)?;
-                        state.call_anchor(&step, ArgCount::Fixed(2), RetCount::Fixed(1))?;
-                        let r = state.to_number(-1)?;
-                        state.pop(1)?;
-                        Ok(r)
-                    };
-                    sum += call(state).map_err(|e| format!("step failed: {e}"))?;
-                }
-            }
-            let measured = start.elapsed();
-            if state.get_top() != height {
-                return Err("the call sequence left the stack at a different height".to_owned());
-            }
-            run_verify(state, Some(sum))?;
-            Ok(plain(measured))
-        }
-        #[cfg(feature = "snapshot")]
-        ScenarioKind::SnapshotSave => snapshot_save_loop(state, count),
-        #[cfg(feature = "snapshot")]
-        ScenarioKind::SnapshotLoad => snapshot_load_loop(state, count),
         #[cfg(not(feature = "snapshot"))]
         ScenarioKind::SnapshotSave | ScenarioKind::SnapshotLoad => {
             unreachable!("run_scenario refuses snapshot kinds without the snapshot feature")
         }
     }
+}
+
+#[cfg(feature = "snapshot")]
+fn save_bytes(state: &State) -> Result<Vec<u8>, String> {
+    state
+        .save_state()
+        .map(|save| save.bytes)
+        .map_err(|e| format!("save failed: {e}"))
+}
+
+#[cfg(feature = "snapshot")]
+fn restore(bytes: &[u8]) -> Result<Box<State>, String> {
+    State::load_state(
+        bytes,
+        Box::new(dellingr::DefaultCallbacks),
+        |_: &mut State| Ok::<(), std::convert::Infallible>(()),
+    )
+    .map_err(|e| format!("load failed: {e}"))
+}
+
+/// Bound the number of live outputs independently of count. Compare and
+/// release each batch outside WARM, always against the same setup save.
+#[cfg(feature = "snapshot")]
+fn measure_saves(
+    marker: &mut impl FnMut(&'static str),
+    reference: &[u8],
+    mut count: u32,
+    mut save: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<Duration, String> {
+    const BATCH: u32 = 32;
+    let mut outputs = Vec::with_capacity(BATCH as usize);
+    let mut measured = Duration::ZERO;
+    while count > 0 {
+        let n = count.min(BATCH);
+        let (elapsed, ()) = timed_phase(marker, WARM, || {
+            for _ in 0..n {
+                outputs.push(save()?);
+            }
+            Ok(())
+        })?;
+        measured += elapsed;
+        if outputs.iter().any(|bytes| bytes != reference) {
+            return Err("repeated saves of an unchanged State differ".to_owned());
+        }
+        outputs.clear();
+        count -= n;
+    }
+    Ok(measured)
+}
+
+/// Operations with disposable results include teardown, even at count one.
+/// Never keep a predecessor alive while constructing the next result.
+fn measure_repeated<T>(
+    marker: &mut impl FnMut(&'static str),
+    count: u32,
+    mut operation: impl FnMut() -> Result<T, String>,
+) -> Result<Duration, String> {
+    let (elapsed, ()) = timed_phase(marker, WARM, || {
+        for _ in 0..count {
+            drop(operation()?);
+        }
+        Ok(())
+    })?;
+    Ok(elapsed)
+}
+
+struct ScenarioOutcome {
+    measured: Duration,
+    extra: Vec<Metric>,
+}
+
+fn scenario_loop(
+    prepared: &Prepared,
+    state: &mut State,
+    count: u32,
+    marker: &mut impl FnMut(&'static str),
+) -> Result<ScenarioOutcome, String> {
+    let mut extra = Vec::new();
+    let mut result = None;
+    let measured = match prepared {
+        Prepared::StateNew => {
+            measure_repeated(marker, count, || Ok(std::hint::black_box(State::new())))?
+        }
+        Prepared::Compile(source) => {
+            extra.push(integer_metric("source_bytes", source.len() as u128, None));
+            measure_repeated(marker, count, || {
+                Program::compile(source, Some(b"scenario source"))
+                    .map(std::hint::black_box)
+                    .map_err(|e| format!("the scenario source does not compile: {e}"))
+            })?
+        }
+        Prepared::ManyChunks(chunks) => {
+            extra.push(integer_metric("chunks", u128::from(*chunks), None));
+            measure_repeated(marker, count, || {
+                state.gc_collect();
+                Ok(())
+            })?
+        }
+        Prepared::Invoke {
+            step,
+            height,
+            typed,
+        } => {
+            let (elapsed, sum) = timed_phase(marker, WARM, || {
+                let mut sum = 0.0;
+                if *typed {
+                    for i in 0..count {
+                        let (r,): (f64,) = state
+                            .invoke(step, (f64::from(i), 0.5))
+                            .map_err(|e| format!("step failed: {e}"))?;
+                        sum += r;
+                    }
+                } else {
+                    for i in 0..count {
+                        let call = |state: &mut State| -> dellingr::Result<f64> {
+                            state.push_number(f64::from(i))?;
+                            state.push_number(0.5)?;
+                            state.call_anchor(step, ArgCount::Fixed(2), RetCount::Fixed(1))?;
+                            let r = state.to_number(-1)?;
+                            state.pop(1)?;
+                            Ok(r)
+                        };
+                        sum += call(state).map_err(|e| format!("step failed: {e}"))?;
+                    }
+                }
+                Ok(sum)
+            })?;
+            if state.get_top() != *height {
+                return Err("the call sequence left the stack at a different height".to_owned());
+            }
+            result = Some(sum);
+            elapsed
+        }
+        #[cfg(feature = "snapshot")]
+        Prepared::Snapshot {
+            bytes,
+            verify,
+            save,
+        } => {
+            let measured = if *save {
+                measure_saves(marker, bytes, count, || save_bytes(state))?
+            } else {
+                measure_repeated(marker, count, || restore(bytes))?
+            };
+            // Independent validation keeps every measured load's teardown
+            // in WARM and checks the save fixture on an actual round trip.
+            let mut restored = restore(bytes)?;
+            run_verify(&mut restored, None, *verify).map_err(|e| format!("restored State: {e}"))?;
+            extra.push(integer_metric("save_bytes", bytes.len() as u128, None));
+            return Ok(ScenarioOutcome { measured, extra });
+        }
+    };
+    run_verify(state, result, false)?;
+    if matches!(prepared, Prepared::ManyChunks(_)) {
+        extra.push(integer_metric(
+            "final_object_count",
+            state.object_count() as u128,
+            None,
+        ));
+    }
+    Ok(ScenarioOutcome { measured, extra })
+}
+
+fn scenario_phases(
+    kind: ScenarioKind,
+    state: &mut State,
+    source: &[u8],
+    path: &Path,
+    marker: &mut impl FnMut(&'static str),
+) -> Result<(Duration, u32, ScenarioOutcome), String> {
+    let (setup, (count, prepared)) = timed_phase(marker, SETUP, || {
+        if kind == ScenarioKind::ManyChunks {
+            // Keep the cache prune cadence independent of automatic GC.
+            state.gc_disable_auto();
+        }
+        run_scenario_setup(state, source, path)?;
+        let count = take_count(state)?;
+        Ok((count, prepare(kind, state)?))
+    })?;
+    let outcome = scenario_loop(&prepared, state, count, marker)?;
+    Ok((setup, count, outcome))
 }
 
 /// The scenario's success line: `host/<file stem>: <count>: true`.
@@ -834,7 +940,7 @@ fn scenario_verdict(script_path: &Path, count: u32) -> String {
     format!("host/{stem}: {count}: true")
 }
 
-/// Runs a Rust-driven scenario file: its top level (SETUP), then the kind's
+/// Runs the fixture and driver preparation (SETUP), then the kind's
 /// driver for `count` operations (WARM), then the file's `verify`. Writes
 /// its KVs to stderr and its success line to stdout.
 fn run_scenario(kind: ScenarioKind, args: &Args, source: &[u8]) -> Result<(), String> {
@@ -847,26 +953,18 @@ fn run_scenario(kind: ScenarioKind, args: &Args, source: &[u8]) -> Result<(), St
     let mut state = State::new();
     // The meter of the fixture State, set before setup. A driver that runs
     // Lua on it (the invoke kinds) runs under that meter; one that builds
-    // States of its own (`state_new`) or compiles or collects keeps its
+    // States of its own (`state_new_v2`) or compiles or collects keeps its
     // timed operation unchanged; the snapshot kinds save and restore a
     // State carrying that budget.
     args.meter.configure(&mut state)?;
-    if kind == ScenarioKind::ManyChunks {
-        // Only the measured explicit collections run, so the cadence of the
-        // runtime-cache prune inside the loop follows from `count` alone.
-        state.gc_disable_auto();
-    }
-    emit_marker("SETUP_START");
-    let setup_start = Instant::now();
-    run_scenario_setup(&mut state, source, &args.script_path)?;
-    let count = take_count(&mut state)?;
-    let setup_us = setup_start.elapsed().as_micros();
-    emit_marker("SETUP_END");
-
-    emit_marker("WARM_START");
-    let outcome = scenario_loop(kind, &mut state, count)?;
-    emit_marker("WARM_END");
-
+    let (setup, count, outcome) = scenario_phases(
+        kind,
+        &mut state,
+        source,
+        &args.script_path,
+        &mut emit_marker,
+    )?;
+    let setup_us = setup.as_micros();
     let measured_us = outcome.measured.as_micros();
     let per_op_ns = outcome.measured.as_secs_f64() * 1e9 / f64::from(count);
     let mut metrics = vec![
@@ -1058,8 +1156,8 @@ fn main() {
 mod tests {
     use super::{
         Meter, RunMetrics, SCENARIO_KINDS, ScenarioKind, chunk_name, find_bench,
-        install_host_records, parse_args_from, run_metrics, run_scenario_setup, scenario_kind,
-        scenario_loop, take_count, wants_host_records, write_kvs,
+        install_host_records, parse_args_from, run_metrics, scenario_kind, scenario_phases,
+        wants_host_records, write_kvs,
     };
     use dellingr::State;
     use std::path::PathBuf;
@@ -1160,13 +1258,14 @@ mod tests {
     fn scenario_directive_names_one_known_kind_exactly() {
         assert_eq!(scenario_kind(b"-- Probe: x\nlocal a = 1\n"), Ok(None));
         assert_eq!(
-            scenario_kind(b"-- Harness scenario: compile\r\ncount = 1\n"),
+            scenario_kind(b"-- Harness scenario: compile_v2\r\ncount = 1\n"),
             Ok(Some(ScenarioKind::Compile))
         );
-        assert!(scenario_kind(b"-- Harness scenario: compile2\n").is_err());
-        assert!(scenario_kind(b"-- Harness scenario: compile \n").is_ok());
+        assert!(scenario_kind(b"-- Harness scenario: compile\n").is_err());
+        assert!(scenario_kind(b"-- Harness scenario: compile_v2 \n").is_ok());
         assert!(
-            scenario_kind(b"-- Harness scenario: compile\n-- Harness scenario: compile\n").is_err()
+            scenario_kind(b"-- Harness scenario: compile_v2\n-- Harness scenario: compile_v2\n")
+                .is_err()
         );
         for (name, kind) in SCENARIO_KINDS {
             assert_eq!(kind.name(), *name);
@@ -1175,22 +1274,88 @@ mod tests {
 
     fn run_tiny(kind: ScenarioKind, source: &str) -> Result<(), String> {
         let mut state = State::new();
-        if kind == ScenarioKind::ManyChunks {
-            state.gc_disable_auto();
-        }
-        run_scenario_setup(
+        let height = state.get_top();
+        scenario_phases(
+            kind,
             &mut state,
             source.as_bytes(),
             std::path::Path::new("tiny.lua"),
+            &mut |_| {},
         )?;
-        let count = take_count(&mut state)?;
         state.get_global("count").map_err(|e| e.to_string())?;
         assert_eq!(state.typ(-1), dellingr::LuaType::Nil, "count is cleared");
         state.pop(1).map_err(|e| e.to_string())?;
-        let height = state.get_top();
-        scenario_loop(kind, &mut state, count)?;
         assert_eq!(state.get_top(), height, "the driver keeps the stack height");
         Ok(())
+    }
+
+    #[test]
+    fn scenario_markers_bracket_preparation_work_and_verification() {
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        type Events = Arc<Mutex<Vec<&'static str>>>;
+        fn note(state: &mut State) -> dellingr::Result<u8> {
+            let events = state
+                .user_data::<Events>()
+                .expect("fixture has an event log");
+            let event = match state.to_number(1)? as i32 {
+                1 => "fixture",
+                2 => "prepare",
+                3 => "step",
+                _ => "verify",
+            };
+            events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(event);
+            Ok(0)
+        }
+
+        for (kind, source, expected) in [
+            (
+                ScenarioKind::ManyChunks,
+                "note(1) count = 1 chunks = 1 chunk_source = 'note(2)'",
+                [
+                    "SETUP_START",
+                    "fixture",
+                    "prepare",
+                    "SETUP_END",
+                    "WARM_START",
+                    "WARM_END",
+                    "verify",
+                ],
+            ),
+            (
+                ScenarioKind::InvokeStack,
+                "note(1) count = 1 function step() note(3) return 1 end",
+                [
+                    "SETUP_START",
+                    "fixture",
+                    "SETUP_END",
+                    "WARM_START",
+                    "step",
+                    "WARM_END",
+                    "verify",
+                ],
+            ),
+        ] {
+            let mut state = State::new();
+            let events = Events::default();
+            state.set_user_data(Arc::clone(&events));
+            let handle = state.add_rust_fn("note", note).expect("fresh registry");
+            state.push_rust_fn(handle).expect("empty stack");
+            state.set_global("note").expect("note is on the stack");
+            let source = format!("{source} function verify() note(4) end");
+            scenario_phases(
+                kind,
+                &mut state,
+                source.as_bytes(),
+                std::path::Path::new("events.lua"),
+                &mut |name| events.lock().expect("single writer").push(name),
+            )
+            .expect("the fixture and verifier succeed");
+            assert_eq!(*events.lock().expect("single writer"), expected);
+        }
     }
 
     const VERIFY_INVOKE: &str = "count = 3
@@ -1231,12 +1396,84 @@ function verify() if result ~= 7.5 then error(\"sum \" .. tostring(result)) end 
     fn snapshot_scenario_drivers_run_and_verify() {
         let graph = "count = 2 world = {name = \"w\", list = {1, 2, 3}}
             function verify() if world.list[3] ~= 3 then error(\"lost the graph\") end end";
-        run_tiny(ScenarioKind::SnapshotSave, graph).expect("snapshot_save");
-        run_tiny(ScenarioKind::SnapshotLoad, graph).expect("snapshot_load");
-        assert!(
-            run_tiny(ScenarioKind::SnapshotLoad, &graph.replace("~= 3", "~= 4")).is_err(),
-            "verify runs on the restored State"
+        for kind in [ScenarioKind::SnapshotSave, ScenarioKind::SnapshotLoad] {
+            run_tiny(kind, graph).expect("the graph survives a round trip");
+            run_tiny(kind, "count = 1").expect("the verifier is optional");
+            let error = run_tiny(kind, &graph.replace("~= 3", "~= 4"))
+                .expect_err("the restored graph fails verification");
+            assert!(error.contains("lost the graph"), "{error}");
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn restore_cannot_lose_a_required_verifier() {
+        let mut state = State::new();
+        super::run_scenario_setup(
+            &mut state,
+            b"function verify() end",
+            std::path::Path::new("verify.lua"),
+        )
+        .expect("the fixture supplies a verifier");
+        let mut prepared = super::prepare(ScenarioKind::SnapshotLoad, &mut state)
+            .expect("a Lua function can be saved");
+        let super::Prepared::Snapshot { bytes, .. } = &mut prepared else {
+            panic!("snapshot load prepares a save");
+        };
+        *bytes = super::save_bytes(&State::new()).expect("a fresh State has no verifier");
+        let result = super::scenario_loop(&prepared, &mut state, 1, &mut |_| {});
+        assert!(matches!(result, Err(e) if e.contains("missing fixture verifier")));
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn every_save_must_match_even_between_equal_endpoints() {
+        for middle in [b"B".as_slice(), b""] {
+            let mut outputs = [b"A".as_slice(), middle, b"A"].into_iter();
+            let result = super::measure_saves(&mut |_| {}, b"A", 3, || {
+                Ok(outputs.next().expect("three outputs").to_vec())
+            });
+            assert!(matches!(result, Err(e) if e.contains("differ")));
+        }
+        let mut markers = Vec::new();
+        let mut calls = 0;
+        super::measure_saves(&mut |name| markers.push(name), b"A", 33, || {
+            calls += 1;
+            Ok(vec![b'A'])
+        })
+        .expect("the partial last batch matches too");
+        assert_eq!(calls, 33);
+        assert_eq!(
+            markers,
+            ["WARM_START", "WARM_END", "WARM_START", "WARM_END"]
         );
+    }
+
+    #[test]
+    fn every_load_drops_before_the_next_load_and_warm_end() {
+        use std::cell::RefCell;
+
+        struct Loaded<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Loaded<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("drop");
+            }
+        }
+
+        for count in [1, 20] {
+            let events = RefCell::new(Vec::new());
+            super::measure_repeated(&mut |name| events.borrow_mut().push(name), count, || {
+                events.borrow_mut().push("load");
+                Ok(Loaded(&events))
+            })
+            .expect("all loads succeed");
+            let mut expected = vec!["WARM_START"];
+            for _ in 0..count {
+                expected.extend(["load", "drop"]);
+            }
+            expected.push("WARM_END");
+            assert_eq!(events.into_inner(), expected);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
--- Harness scenario: invoke_typed
+-- Harness scenario: invoke_typed_v2
 -- Rust-to-Lua calls with arguments and a result through `State::invoke`
 -- (`(f64, f64)` in, one `f64` out), the host-boundary cost a host pays per
--- entity per tick. Pairs with invoke_stack: same `step`, same count.
+-- entity per tick. Pairs with invoke_stack_v2: same `step`, same count.
 
 count = 60000000
 

@@ -23,7 +23,8 @@ use super::super::table::{InvalidTableKey, TableError};
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SaveError {
-    /// The VM has an active stack/call frame/open upvalue and cannot be snapshotted.
+    /// The value stack is nonempty, an environment is suspended, or
+    /// execution is still in flight.
     NotQuiescent,
     /// A panic unwound through the State, so its contents no longer
     /// describe a consistent VM and are not snapshotted.
@@ -562,7 +563,7 @@ pub enum CorruptionReason {
     /// A saved table object is malformed.
     Table(TableCorruption),
     /// A pin of the global table or an environment table is not a string,
-    /// or an unsealed save carries pins.
+    /// or an unsealed save carries global table pins.
     InvalidPin,
     /// The chunk runtime list is not in strictly ascending chunk order.
     ChunkRuntimesNotAscending,

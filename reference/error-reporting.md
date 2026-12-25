@@ -73,12 +73,17 @@ locationless refusal such as an oversized source name has no prefix.
 `<anonymous>`. An argument check made while no Rust function is running (from
 the host, outside any callback) has no name.
 
-When the failing callback was invoked by a method call (`obj:name()`, marked in
-the call instruction), the display counts arguments without the receiver and
-calls a bad first argument `calling 'name' on bad self (...)`, as reference Lua
-does. `ArgError::arg_number` keeps the callee's own position. The innermost
-callback that returns the error decides, so an outer method call that merely
-propagates an error from a nested callback does not renumber it.
+For positive positions the display counts from the first explicit argument.
+A call through `__call` supplies one callable value per step, innermost first.
+A failure on one of these values reads `bad __call receiver #N to 'name' (...)`,
+numbered in that order. For a method call (`obj:name()`, marked in the call
+instruction), the method receiver follows those values. A failure there reads
+`calling 'name' on bad self (...)`. For example, if `obj.name` is a table
+whose `__call` is a Rust callback, `obj:name(x)` passes the table, `obj` and
+`x`. The display calls `x` argument #1. `ArgError::arg_number` keeps the
+callee's own position (3 for `x`). Negative indices retain their stack-relative
+numbering. The innermost callback that returns the error decides, so an outer
+callback that merely propagates it cannot renumber it.
 
 An error raised by `State::raw_field` is an `ArgError` on the table argument
 whose `ArgError::field` is the failing field name. The display prefixes the
@@ -180,9 +185,11 @@ State marks itself poisoned instead of trying to make each site unwind-safe:
   `AsRef` arguments or `user_data` destructors touch no VM bookkeeping and do
   not poison.
 - A callback that catches a panic and returns normally does not get its
-  result processed. `invoke_rust_fn` unwinds with a private marker payload so
-  that the still-live outer frames run none of their ordinary error cleanup
-  against the abandoned bookkeeping; `State::guarded` turns the marker into
+  result processed. `invoke_rust_fn` drops the result before starting the
+  private unwind. A panic from a boxed host error's destructor therefore
+  propagates as a fresh panic. If the drop succeeds, the VM unwinds with a
+  private marker payload so the outer frames skip ordinary error cleanup
+  against the abandoned bookkeeping. `State::guarded` turns the marker into
   `StatePoisoned` for the host. That translation is only correct because the
   guard returns straight to host code, so VM-internal callers use the
   unguarded bodies (`call_unguarded` and kin), never the public entry points.
@@ -202,6 +209,12 @@ State marks itself poisoned instead of trying to make each site unwind-safe:
   library callbacks, all inside the crate, so a token that only `guarded`
   and `invoke_rust_fn` could mint would have to cross the public `RustFunc`
   signature, and a crate-visible one would constrain nothing.
+- The same script reviews every public trait in `src/` whose declaration
+  names `State`, directly or through a type alias. A sealed trait in a private
+  module is not hidden: a generic bound on a public subtrait can call its
+  methods, which would skip the entry checks above. Such a trait takes a value
+  only the VM can construct (the argument and result windows of
+  `State::invoke`), or its exact declaration is on the script's reviewed list.
 - Under `panic = "abort"` there is no unwind and nothing to mark.
 
 `State::check_usable` (`check_save_usable` for the snapshot methods, which

@@ -196,7 +196,7 @@ impl Val {
         self.as_closure_ptr().map(|ptr| heap.closure(ptr).clone())
     }
 
-    pub(super) fn as_num(&self) -> Option<f64> {
+    pub(crate) fn as_num(&self) -> Option<f64> {
         (self.0 < NIL_TAG).then(|| f64::from_bits(self.0))
     }
 

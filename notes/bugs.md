@@ -17,14 +17,6 @@ Defects, test gaps and hazards the performance hunters met on the way, where no
 other document in `notes/` already had the mechanism. Read from the code at
 52be0dd; nothing was built or run.
 
-## BUG-001 - Damaged save bytes can load as a different valid world
-
-Scope: `snapshot`.
-
-**Damage detection gap.** The envelope checks magic, versions, field limits, consistency and trailing data. SavePayload::decode accepts every u64 RNG state and VmRng::from_state installs it directly. Flip one bit there and a structurally valid load succeeds with a different future random stream. A valid numeric value can change similarly. The corruption sweep in save_state/integrity_tests.rs explicitly allows some mutations to load. This is a real gap against a literal requirement that damaged bytes fail. A structural verifier alone cannot distinguish two valid worlds. Include a deterministic integrity check in the next format, and use an independent trusted expected identity if the host requires detection of replacement by another valid save. Current saves cannot supply that guarantee on their own.
-
-The literal requirement it cites came from the hunt's brief; it was not checked against `docs/save-state.md`.
-
 ## BUG-002 - Load admits states and encodings the writer never produces
 
 Scope: `snapshot`.

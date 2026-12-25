@@ -1,4 +1,4 @@
--- Harness scenario: many_chunks
+-- Harness scenario: many_chunks_v2
 -- One State holding many loaded chunks and a small live heap. The driver
 -- compiles `chunk_source` `chunks` times as distinct Programs and runs each
 -- (each roots a closure and fills its field caches once), settles, then runs

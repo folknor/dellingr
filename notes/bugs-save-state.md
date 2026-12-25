@@ -81,40 +81,6 @@ The chain is `Program::bytecode` and `State::load` in src/lib.rs, `push_chunk` i
 
 I would change the model of immutable code identity. Intern bytecode trees structurally within a State, including source and diagnostic metadata, nested structure and literal bits under the codec's normalization. Route host loads and decoded code through the same interner, with equality checked on any fingerprint match. Keep Lua closures and upvalue cells distinct. Define runtime membership and literal retention in terms of that identity too. Just deduplicating at encode time fixes only the first symptom. Structural sharing changes the treatment of separately compiled identical programs, so review that replay-visible change explicitly. If that distinction matters, use stable host program identities with a restore binding instead. An address cannot recover it.
 
-## SNAP-002 - Reopening libraries drops sealed pins and brings removed fields back on load
-
-Scopes: `heap`, `snapshot`, `host-api`.
-
-### Account from `heap`
-
-**Broken claims.** `docs/limits.md` lists initialization pins as never reclaimed. `docs/save-state.md` says replaying initialization on a sealed load gives equal pins and later identical saves. A successful `open_libs` after sealing can invalidate both. The field merge itself follows the documented rule for keys absent from the save. The problem is that the State lost the evidence that initialization installed this key.
-
-**Reproduction with the snapshot feature.**
-
-1. Start with `State::new()`. Run `math.host_extra_7281 = 17` and call `seal_globals()`. Use exactly those two operations as the setup helper on load.
-2. After initialization call `open_libs()` again. It succeeds and creates a fresh math table. Check that `math.host_extra_7281` is nil. Run two explicit collections with no copy of the old table or setup closure retained. Save.
-3. Load with the same setup helper. The restored `math.host_extra_7281` is 17. Its key also appears in the loaded pin list and a resave differs. The two collections make the lost string root clear but are unnecessary for the field to return.
-
-**Trace.** `GlobalEnv::seal` in `src/vm/global_env.rs` records the name on the old math table. `open_math` creates a new table. `State::capture_env_tables` then calls `adopt_env_tables`, which carries pins over by table pointer. It retires the old object and drops its pin vector. The replacement gets only its own current string keys. `GlobalEnv::mark_reachable` now has no pin for the custom name. Neither the new math table's saved slots nor its pins mention the field. On load, `restore_environment_table` builds `mentioned` from exactly those two sources and appends the setup value. The same loss applies to other replaced library tables. Keeping an alias to the retired table can keep its key alive but cannot restore the missing pin on the active role.
-
-**Recommendation.** Preserve the ordered exclusion history per environment role across sealed replacements. Union the old role's pins with the replacement's keys in stable order, leaving the retired object an ordinary table. Test an alias to the old table, a missing alias, a repeated reopen, and resave after identical setup. This affects string lifetime, rendered ids, load results and saved bytes. If reopening is meant to forget the initialization history for that role, document this exception explicitly in both contracts.
-
-### Account from `snapshot`
-
-**High.** docs/save-state.md promises that setup replaying initialization preserves sealed pins, compaction and later bytes. It also specifies that a replaced library becomes an ordinary table. These promises conflict under the current merge.
-
-1. Initialize a standard State with `math.host_field = 123`, then seal. Use that same initializer for load setup.
-2. During the State's lifetime call `open_libs()` again. The new math table has no host_field. Check `math.host_field == nil`. Save.
-3. Load with the original initializer. The loaded math table contains 123. Its pin list now also includes host_field. The immediate resave differs. Keep `old_math = math` before reopening for a variant where the old table correctly survives with the field but the fresh table incorrectly gains it too.
-
-`open_math` allocates a new table. `capture_env_tables` and `GlobalEnv::adopt_env_tables` retire the old object and pin just the fresh table's keys when sealed. `encode_env_tables` writes the new object under the same role token. `restore_environment_table` sees neither a slot nor a pin for host_field, so it appends the setup value and pins the key. Each local merge follows the documented rule. The save has lost the distinction between a genuinely new setup field and one deliberately removed by replacing the entire table. Reopening before a save while still unsealed has the same issue with no pins at all.
-
-Preserve initialization history by environment role independently of current table object lifetime. For sealed replacements, carry forward the suppression set even when the old table becomes ordinary. For unsealed replacements, preserving both exact slots and suppression requires separate data or an explicit change to the setup contract. Adding physical tombstones would itself change iteration controls and compaction. Test repeated reopen, deleted fields, a surviving alias, a genuine new setup key and a second round trip.
-
-### Account from `host-api`
-
-**Repeated library setup retires pins.** docs/limits.md says pins are never reclaimed. adopt_env_tables drops retired EnvTable records on reopening the libraries. A custom string key pinned only by an old library table can therefore die after the table is replaced and no reference survives. This is consistent with the retired table becoming ordinary. Qualify the lifetime of library pins by the lifetime of the role. Likewise docs/save-state.md says every save names every stock function. A raw save alone disproves this. A standard save can also lose a stock entry when all its bindings are deleted and it has no saved rendered identity. Binding the catalog does not serialize its entire registry.
-
 ## SNAP-003 - Identical setup can consume an extra rendered identity
 
 Scope: `snapshot`.
@@ -218,20 +184,8 @@ Scope: `snapshot`.
 
 The same function passes the owner index with the entries location for `ArrayLengthExceedsLimit`. Object 7 with zero entries then reports entry 7 of object 7. In `validate_nested_graph`, a cycle in chunks 1 and 2 with independent chunk 0 always reports `InvalidBytecode { chunk: 0, ... }`. Use an actual cycle member or a graph-level diagnostic. A typed owner plus field or element location would avoid mixing arena ids, counts and entry indices.
 
-## SNAP-009 - The save guide says every save names every stock function
-
-Scope: `snapshot`.
-
-docs/save-state.md says every save names every stock function. Raw saves already contradict this. Even a standard save does not enumerate the catalog. Overwrite `math.sin` with a number before ever rendering or aliasing the function. No function token for it remains. Hidden iterator callbacks also need not occur. A missing registration fails resolution for a referenced function, while a pointer-only record can be skipped. The compatibility statement should describe those cases.
-
 ## SNAP-010 - The released fixture gate conflicts with the migration rule for new library keys
 
 Scope: `snapshot`.
 
 The released fixture test in tests/integration/snapshot/save_golden.rs says registration changes leave archived saves alone. Adding a new library key to an otherwise compatible build contributes it to the loaded table, so the archived payload cannot resave identically. This is a tension between the migration rule and the release gate, even when decoding succeeds. Separate a frozen-environment codec check from an explicit environment migration comparison. This is a gate design observation, not evidence that the current fixture fails.
-
-## SNAP-011 - The save guide leaves the empty-stack precondition implicit
-
-Scope: `snapshot`.
-
-The quiescence check includes a nonempty host value stack and suspended environments, beyond the short "no Lua/Rust call" description. The error type and tests cover this. The save guide could make the empty-stack precondition as explicit as the empty-stack postcondition on load.

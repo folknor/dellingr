@@ -156,9 +156,9 @@ pub(super) const LIBRARY_BUILTINS: [(Builtin, EnvRole); 3] = [
 pub(super) struct EnvTable {
     pub(super) table: TablePtr,
     pub(super) role: EnvRole,
-    /// Every string key with a slot when the State sealed (or when this
-    /// table was adopted after sealing), then those load setup added; empty
-    /// while initializing.
+    /// Ordered history of string keys for this role. Until sealing, only
+    /// retired tables need pins because the current table keeps its slots.
+    /// Sealing, sealed replacements and load setup append new names.
     #[cfg(feature = "snapshot")]
     pub(super) pins: Vec<StringPtr>,
 }
@@ -238,10 +238,10 @@ impl GlobalEnv {
     }
 
     /// Make `tables` the environment tables, after a successful `open_libs`.
-    /// A table that keeps a role keeps its policy and pins; a table no longer
-    /// in the set goes back to the default policy. A new one takes the
-    /// current phase's policy, and when the State is already sealed it is
-    /// pinned at once, as sealing would have done.
+    /// Slot policy follows the object. Pins follow the role because load
+    /// setup installs fields by role, even if the old object is still live
+    /// through an alias. Never manufacture slots in the replacement to
+    /// remember deleted names: that would change iteration and compaction.
     pub(super) fn adopt_env_tables(&mut self, heap: &mut GcHeap, tables: Vec<(TablePtr, EnvRole)>) {
         let mut previous = std::mem::take(&mut self.env_tables);
         for retired in previous
@@ -252,23 +252,37 @@ impl GlobalEnv {
                 .set_slot_policy(SlotPolicy::default());
         }
         for (ptr, role) in tables {
-            if let Some(index) = previous.iter().position(|old| old.table == ptr) {
-                let mut kept = previous.swap_remove(index);
-                kept.role = role;
-                self.env_tables.push(kept);
+            let old = previous.iter().position(|old| old.role == role);
+            if let Some(index) = old
+                && previous[index].table == ptr
+            {
+                self.env_tables.push(previous.swap_remove(index));
                 continue;
             }
-            let mut table = heap.edit_table(ptr);
-            table.set_slot_policy(slot_policy(self.phase));
+            #[cfg(feature = "snapshot")]
+            let pins = {
+                let mut pins = Vec::new();
+                if let Some(index) = old {
+                    let retired = previous.swap_remove(index);
+                    pins = retired.pins;
+                    // Before sealing, the retiring table still holds the
+                    // only record of names written during initialization.
+                    if self.phase != Phase::Sealed {
+                        extend_pins(&mut pins, string_slot_keys(heap.table(retired.table)));
+                    }
+                }
+                if self.phase == Phase::Sealed {
+                    extend_pins(&mut pins, string_slot_keys(heap.table(ptr)));
+                }
+                pins
+            };
+            heap.edit_table(ptr)
+                .set_slot_policy(slot_policy(self.phase));
             self.env_tables.push(EnvTable {
                 table: ptr,
                 role,
                 #[cfg(feature = "snapshot")]
-                pins: if self.phase == Phase::Sealed {
-                    string_slot_keys(&table).collect()
-                } else {
-                    Vec::new()
-                },
+                pins,
             });
         }
     }
@@ -319,7 +333,7 @@ impl GlobalEnv {
             let mut table = heap.edit_table(env.table);
             #[cfg(feature = "snapshot")]
             {
-                env.pins = string_slot_keys(&table).collect();
+                extend_pins(&mut env.pins, string_slot_keys(&table));
             }
             table.set_slot_policy(slot_policy(Phase::Sealed));
         }
@@ -633,16 +647,24 @@ impl GlobalEnv {
     }
 }
 
+/// Keep the first occurrence of each name, in replay order. The save
+/// verifier already checked saved pins for duplicates.
+#[cfg(feature = "snapshot")]
+fn extend_pins(pins: &mut Vec<StringPtr>, names: impl IntoIterator<Item = StringPtr>) {
+    use crate::det_hash::{FixedState, IndexSet};
+
+    let mut seen = IndexSet::with_capacity_and_hasher(pins.len(), FixedState::default());
+    seen.extend(pins.iter().copied());
+    pins.extend(names.into_iter().filter(|name| seen.insert(*name)));
+}
+
 /// The string keys of every hash slot, live or dead, in slot order.
 #[cfg(feature = "snapshot")]
 fn string_slot_keys(table: &Table) -> impl Iterator<Item = StringPtr> + '_ {
     table
         .snapshot_hash_slots()
         .into_iter()
-        .filter_map(|(key, _)| match key.kind() {
-            ValKind::Str(ptr) => Some(ptr),
-            _ => None,
-        })
+        .filter_map(|(key, _)| key.as_string_ptr())
 }
 
 #[cfg(feature = "snapshot")]
@@ -673,29 +695,27 @@ impl GlobalEnv {
         };
         for env_table in &mut self.env_tables {
             let mut table = heap.edit_table(env_table.table);
-            env_table.pins = match env.iter().position(|(ptr, _)| *ptr == env_table.table) {
+            match env.iter().position(|(ptr, _)| *ptr == env_table.table) {
                 Some(index) => {
                     let (_, saved) = env.swap_remove(index);
-                    restore_environment_table(table, saved, phase)
-                        .map_err(|error| (Some(env_table.table), error))?
+                    restore_environment_table(table, saved, phase, &mut env_table.pins)
+                        .map_err(|error| (Some(env_table.table), error))?;
                 }
                 None => {
                     table.set_slot_policy(slot_policy(phase));
                     if sealed {
-                        string_slot_keys(&table).collect()
-                    } else {
-                        Vec::new()
+                        extend_pins(&mut env_table.pins, string_slot_keys(&table));
                     }
                 }
-            };
+            }
         }
         debug_assert!(
             env.is_empty(),
             "the loader resolves every record to an environment table"
         );
         let table = self.contents_mut(heap);
-        self.pins =
-            restore_environment_table(table, globals, phase).map_err(|error| (None, error))?;
+        restore_environment_table(table, globals, phase, &mut self.pins)
+            .map_err(|error| (None, error))?;
         self.phase = phase;
         Ok(())
     }
@@ -711,7 +731,7 @@ pub(super) struct SavedEnvTable {
 }
 
 /// Replace load setup's contents of one environment table (the global table
-/// or a library one) with saved ones, returning the loaded pins.
+/// or a library one) with saved ones, merging pins in place.
 ///
 /// The saved entries are authoritative for the array part and every key they
 /// hold, tombstones included, and the saved metatable replaces setup's.
@@ -732,7 +752,8 @@ fn restore_environment_table(
     mut table: TableEditor<'_>,
     saved: SavedEnvTable,
     phase: Phase,
-) -> Result<Vec<StringPtr>, super::table::TableError> {
+    pins: &mut Vec<StringPtr>,
+) -> Result<(), super::table::TableError> {
     use super::table::TableKey;
     use crate::det_hash::{FixedState, IndexSet};
 
@@ -741,7 +762,6 @@ fn restore_environment_table(
         metatable,
         pins: saved_pins,
     } = saved;
-    let setup: Vec<StringPtr> = string_slot_keys(&table).collect();
     let setup_slots = table.snapshot_hash_slots();
     let mut mentioned: IndexSet<TableKey> =
         IndexSet::with_capacity_and_hasher(entries.len() + saved_pins.len(), FixedState::default());
@@ -753,6 +773,17 @@ fn restore_environment_table(
     for pin in &saved_pins {
         mentioned.insert(TableKey::from_prevalidated(Val::str(*pin)));
     }
+    // Setup itself may have replaced libraries before restore. Preserve
+    // those retired names even for an unsealed load. The current table's
+    // slots remember the rest until sealing.
+    let retired = std::mem::replace(pins, saved_pins);
+    if !retired.is_empty() || phase == Phase::Sealed {
+        let current = setup_slots
+            .iter()
+            .filter(|_| phase == Phase::Sealed)
+            .filter_map(|(key, _)| key.as_string_ptr());
+        extend_pins(pins, retired.into_iter().chain(current));
+    }
     entries.extend(setup_slots.into_iter().filter(|(key, _)| {
         matches!(key.kind(), ValKind::Str(_))
             && !mentioned.contains(&TableKey::from_prevalidated(*key))
@@ -760,19 +791,7 @@ fn restore_environment_table(
     table.rebuild_from_snapshot(array_len, array_slots, entries)?;
     table.set_metatable(metatable);
     table.set_slot_policy(slot_policy(phase));
-    // Setup can reinstall a saved pin; keep one interned key in the list.
-    // The save verifier has already rejected duplicate saved pin contents.
-    Ok(if phase == Phase::Sealed {
-        let mut pins: IndexSet<StringPtr> = IndexSet::with_capacity_and_hasher(
-            saved_pins.len() + setup.len(),
-            FixedState::default(),
-        );
-        pins.extend(saved_pins);
-        pins.extend(setup);
-        pins.into_iter().collect()
-    } else {
-        Vec::new()
-    })
+    Ok(())
 }
 
 impl Markable for GlobalEnv {

@@ -795,27 +795,25 @@ impl State {
             .saturating_add(self.cost.cost(Charge::ArrayElement, count))
     }
 
-    /// One raw write of a sequence shift: `t[to] = t[from]` on the plain
-    /// table at stack index `table_idx`, which the library has checked has
-    /// no sequence metamethods. Used for the admitted prefix of a shift a
-    /// budget refuses partway (`table.insert`, `table.remove`).
-    pub(crate) fn raw_sequence_move(
+    /// Apply the paid prefix of a refused raw insert or removal. The first
+    /// copy names the direction. The final insert or clear was never admitted.
+    pub(crate) fn raw_sequence_shift(
         &mut self,
         table_idx: isize,
         from: usize,
         to: usize,
+        paid: u64,
     ) -> Result<()> {
+        if paid == 0 {
+            return Ok(());
+        }
+        // Fewer copies than the sequence has keys, so this never saturates.
+        let count: usize = crate::saturate::saturating_cast(paid);
         let idx = self.convert_idx(table_idx)?;
         let ptr = self.stack[idx]
             .as_table_ptr()
             .expect("the caller validated the table");
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "sequence keys are array positions, far below 2^53"
-        )]
-        let (from, to) = (Val::num(from as f64), Val::num(to as f64));
-        let value = self.heap.table(ptr).get(&from);
-        self.heap.edit_table(ptr).insert(to, value)?;
+        self.heap.edit_table(ptr).shift_prefix(from, to, count)?;
         Ok(())
     }
 

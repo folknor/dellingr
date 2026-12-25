@@ -114,6 +114,12 @@ Scope: `frontend`.
 
 **Small maintenance issues.** `parse_locals` loops backward over every new slot checking u8 addition before `add_local` checks the actual count. Index 255 fits u8 but would require 256 slots, so the former check alone is insufficient. The existing `ensure_local_capacity` expresses the whole count condition directly. `decode_string_escape` peeks ahead at numeric digits and then processes them again through `decoded_until`. A single advancing cursor could remove the second accounting path while retaining deferred closed-string errors. The fallback after the normal-exponent assertion in `scale_finite_by_power_of_two` is unreachable from the current hex parser. Its claim to be correct anyway has limits, since the second exponent clamps to 1 for very negative scales. A normal-only helper could state its actual domain.
 
+## LAT-019 - The shared math evaluation has not been measured
+
+Scope: `math`, `fast-paths`.
+
+The math library's callbacks and its library leaves now share one validate, price and evaluate definition (`Operation::evaluate` in `src/lua_std/math.rs`). Each leaf used to be a direct, force-inlined call; it now goes through a second dispatch, and through a function pointer for the one-argument functions. Two readers flagged this as a possible slowdown and neither measured it. A matched A/B between the commit that introduced the shared definition and its parent, on a registered workload heavy in `math.floor` or `math.sqrt` and with `--meter finite` as well, settles it. If it costs, keep the one definition and make the leaf resolve its operation at compile time.
+
 ## LAT-018 - Two recipes build the same bytecode runtime
 
 Scope: `host-api`.

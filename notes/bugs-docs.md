@@ -206,12 +206,6 @@ Scope: `tooling`.
 
 The docs/compatibility.md introduction calls every unlisted Lua difference a bug. That is broader than the project's actual defect criterion. The corpus's either-reference oracle in particular cannot establish that statement.
 
-## DOC-013 - The invoke performance rationale is stale
-
-Scope: `host-api`.
-
-**The invoke performance rationale is stale.** The module introduction says every operation in the equivalent stack sequence reads the floating-point control register. push_number, to_number and pop use check_poisoned alone. call_anchor still goes through guarded. The real remaining benefits include ownership of result cleanup and placing the callee before its arguments. No performance measurement was made here.
-
 ## DOC-014 - The verifier comment omits the shared global-read cache slot
 
 Scope: `bytecode`.

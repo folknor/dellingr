@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Check the poison contract of the public State methods.
 
-Two rules, both lexical, read with native_calls' Rust lexer over every
-feature configuration (reference/error-reporting.md, "Panics and poisoning",
-states them):
+Three lexical rules, read with native_calls' Rust lexer over every
+feature configuration (see reference/error-reporting.md, "Panics and poisoning"):
 
 1. Entry refusal. Every public fallible State method starts with a check
    that refuses a poisoned State and an unsupported floating-point
@@ -23,6 +22,10 @@ states them):
    the unguarded bodies. The guard turns the swallowed-panic marker into an
    error, which is only correct with no interrupted VM frame between it and
    host code.
+
+3. Review public traits that name State, including through type aliases.
+   Even in a private module their methods can be called through a public
+   subtrait bound, bypassing the State receiver checks.
 
 This is not a type: a token minted by `guarded` and `invoke_rust_fn` would
 have to reach the dispatch loop and every library callback through the
@@ -97,7 +100,18 @@ MUT_STATE = r"&\s*(?:'\w+\s+)?mut\s+(?:Self|State)\b"
 # A closure bound or fn pointer whose parameters take the State.
 STATE_CALLABLE = re.compile(r"(?:\bFn(?:Once|Mut)?|\bfn)\s*\([^()]*" + MUT_STATE)
 ALIAS = re.compile(r"\btype\s+([A-Za-z_]\w*)\b[^=;]*=([^;]*);")
-TRAIT = re.compile(r"\btrait\s+([A-Za-z_]\w*)\b")
+TRAIT = re.compile(r"\b(?P<public>pub\s+)?(?:unsafe\s+)?trait\s+(?P<name>[A-Za-z_]\w*)\b")
+
+# The caller must supply a Lookup for a resolved table. Only the VM can
+# construct one. Review the whole declaration so a second method, or a
+# change making the lookup optional, cannot inherit this exemption.
+REVIEWED_TRAIT = {
+    ("src/vm/raw_field.rs", "ReadFields"): """
+        pub trait ReadFields<'s, K>: Sized {
+            fn read(state: &'s State, table_arg: isize, at: Lookup<'s>, keys: K) -> Result<Self>;
+        }
+    """,
+}
 
 
 def public_receiver(fn):
@@ -151,14 +165,15 @@ def whole_body_guarded(fn):
     return close is not None and not text[close + 1:].strip()
 
 
-def executing_types(sources):
-    """Names of src type aliases and traits that name State-executing code,
-    to a fixpoint so an alias of an alias counts."""
-    items = []
+def type_inventory(sources):
+    """Collect aliases and trait declarations, including required methods
+    with no body, which are absent from the function inventory."""
+    aliases = []
+    traits = []
     for s in sources:
         for m in ALIAS.finditer(s.code):
             if not s.in_test(m.start()):
-                items.append((m.group(1), m.group(2)))
+                aliases.append((m.group(1), m.group(2)))
         for m in TRAIT.finditer(s.code):
             if s.in_test(m.start()):
                 continue
@@ -166,7 +181,13 @@ def executing_types(sources):
             while j < len(s.code) and s.code[j] not in "{;":
                 j += 1
             if j < len(s.code) and s.code[j] == "{":
-                items.append((m.group(1), s.code[m.end():rust.match_brace(s.code, j)]))
+                end = rust.match_brace(s.code, j) + 1
+                traits.append((s, m, s.code[m.start():end]))
+    return aliases, traits
+
+
+def referring_types(items, pattern):
+    """Follow references to a fixpoint so an alias of an alias counts."""
     names = set()
     changed = True
     while changed:
@@ -174,7 +195,7 @@ def executing_types(sources):
         for name, text in items:
             if name in names:
                 continue
-            if re.search(MUT_STATE, text) or any(
+            if re.search(pattern, text) or any(
                     re.search(rf"\b{re.escape(n)}\b", text) for n in names):
                 names.add(name)
                 changed = True
@@ -225,7 +246,8 @@ def check_sources(sources, safe_infallible=SAFE_INFALLIBLE, non_executing=NON_EX
 
     # Rule 2: the execution boundary.
     reached, _, _ = rust.closure(sources)
-    types = executing_types(sources)
+    aliases, traits = type_inventory(sources)
+    types = referring_types(aliases + [(m["name"], text) for _, m, text in traits], MUT_STATE)
     guarded = {fn.key for fn in methods if whole_body_guarded(fn)}
     hosting = {fn.name for fn in methods if takes_state_code(fn, types)}
     for fn in methods:
@@ -276,6 +298,15 @@ def check_sources(sources, safe_infallible=SAFE_INFALLIBLE, non_executing=NON_EX
                 if not s.in_test(m.start()):
                     problems.append(f"{s.rel}:{s.line_of(m.start())}: guarded entry "
                                     f"State::{key[1]} used as a value")
+    # Rule 3: a public supertrait may expose a non-receiver entry point.
+    state_names = referring_types(aliases, r"\bState\b") | {"State"}
+    for src, m, text in traits:
+        if not m["public"] or not state_names.intersection(re.findall(r"\w+", text)):
+            continue
+        reviewed = REVIEWED_TRAIT.get((src.rel, m["name"]), "")
+        if "".join(text.split()) != "".join(reviewed.split()):
+            problems.append(f'{src.rel}:{src.line_of(m.start())}: {m["name"]}: '
+                            'review State access through this public trait')
     return problems
 
 

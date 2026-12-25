@@ -410,6 +410,12 @@ this size unable to attribute the `patterns` cost.
 
 ## Host call forms, 2026-11-24
 
+The host call and retained-runtime figures below predate the v2 scenario
+names. Their per-operation figures divide whole-process walls by count,
+including setup and validation. The original WARM spans also included
+driver preparation and validation. In v2, `measured_us` and WARM cover
+the loop alone.
+
 The `invoke_typed` and `invoke_stack` scenarios (60 million calls of
 `step(i, 0.5)`) split, release wall on bygg, six interleaved `--commit`
 rounds per comparison, every round sign-consistent. At 310e646, `invoke`
@@ -1054,10 +1060,10 @@ once, at the region's entry or the method's admission, into a seed of
 its own (`State::capture_seed`), declining on a non-number or on a cell
 open on the region's frame. A body with calls writes no upvalue, so no
 cell can change during the run. A leaf may also mix number captures with
-field receivers (`return t.x * k`, `s.c = k * y`): the number scan of
-`NumericLeaf::recognize` retries with each upvalue load that a receiver
-use asked for bound as a receiver. No registered workload has either
-shape, so neither is measured.
+field receivers (`return t.x * k`, `s.c = k * y`): `NumericLeaf::recognize` marks
+the upvalue loads used as receivers in one pass before lowering a
+mixed body. No registered workload has either shape, so neither is
+measured.
 
 A value capture still takes a pool cell. Storing it inline in the
 capture list was refused unmeasured: a `Value` descriptor carries no

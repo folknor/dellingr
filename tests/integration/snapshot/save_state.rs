@@ -1174,6 +1174,125 @@ fn replayed_initialization_continues_library_tables_exactly() {
 }
 
 #[test]
+fn reopened_libraries_keep_removed_setup_keys_deleted() {
+    const INIT: &str = "
+        math.host_extra_7281 = 17
+        math.cleared = 18
+        string.custom = 19
+        table.custom = 20
+        getmetatable('').custom = 21
+        env_child.custom = 22
+        env_child = nil
+        original_id = string.format('%p', 'host_extra_7281')
+    ";
+    const CHECK: &str = "
+        if math.host_extra_7281 ~= nil or math.cleared ~= nil
+            or string.custom ~= nil or table.custom ~= nil
+            or getmetatable('').custom ~= nil or env_child.custom ~= nil then
+            error('setup restored a retired field')
+        end
+        env_child = nil
+        if original_id ~= string.format('%p', 'host_extra_7281') then
+            error('retired key lost its identity')
+        end
+        if old_math and (old_math == math or old_math.host_extra_7281 ~= 17
+            or old_math.cleared ~= nil) then error('retired alias changed') end
+    ";
+    for sealed in [false, true] {
+        for alias in [false, true] {
+            let setup = |state: &mut State| {
+                expose_global_env_metatable(state);
+                support::run(state, INIT);
+                if sealed {
+                    state.seal_globals();
+                }
+                Ok::<(), std::convert::Infallible>(())
+            };
+            let check = |state: &mut State| {
+                expose_global_env_metatable(state);
+                support::run(state, CHECK);
+                if alias {
+                    support::run(state, "if not old_math then error('lost alias') end");
+                }
+            };
+            let mut state = State::new();
+            setup(&mut state).unwrap();
+            if alias {
+                support::run(&mut state, "old_math = math");
+            }
+            support::run(&mut state, "math.cleared = nil");
+            state.open_libs().unwrap();
+            state.open_libs().unwrap();
+            state.gc_collect();
+            state.gc_collect();
+            check(&mut state);
+            for _ in 0..2 {
+                let save = state.save_state().unwrap();
+                state = State::load_state(&save.bytes, Box::new(DefaultCallbacks), setup).unwrap();
+                assert_eq!(state.globals_sealed(), sealed);
+                assert_eq!(state.save_state().unwrap().bytes, save.bytes);
+                check(&mut state);
+            }
+            // Sealing after an unsealed restore must keep earlier pins too.
+            state.seal_globals();
+            let save = state.save_state().unwrap();
+            let mut migrated =
+                State::load_state(&save.bytes, Box::new(DefaultCallbacks), |state| {
+                    setup(state)?;
+                    support::run(state, "math.new_field = 21");
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .unwrap();
+            check(&mut migrated);
+            support::run(
+                &mut migrated,
+                "if math.new_field ~= 21 then error('new setup key missing') end",
+            );
+        }
+    }
+}
+
+#[test]
+fn load_setup_can_retire_a_new_library_key_before_sealing() {
+    let save = State::new().save_state().unwrap();
+    let setup = |state: &mut State| {
+        support::run(state, "math.transient = 1");
+        state.open_libs()
+    };
+    let loaded = State::load_state(&save.bytes, Box::new(DefaultCallbacks), setup).unwrap();
+    let resave = loaded.save_state().unwrap();
+    let mut replay = State::load_state(&resave.bytes, Box::new(DefaultCallbacks), |state| {
+        support::try_run(state, "math.transient = 1")
+    })
+    .unwrap();
+    assert_eq!(replay.save_state().unwrap().bytes, resave.bytes);
+    support::run(
+        &mut replay,
+        "if math.transient ~= nil then error('lost setup deletion') end",
+    );
+}
+
+#[test]
+fn stock_function_ids_follow_saved_values_and_rendered_identities() {
+    // Function ids are literal strings in the codec. Neither the field key
+    // "sin" nor a compiled field access contains the dotted catalog id.
+    let names_sin = |state: &State| {
+        let save = state.save_state().unwrap();
+        save.bytes
+            .windows(b"math.sin".len())
+            .any(|id| id == b"math.sin")
+    };
+    assert!(!names_sin(&State::raw()));
+    let mut state = State::new();
+    assert!(names_sin(&state));
+    support::run(&mut state, "math.sin = 0");
+    assert!(!names_sin(&state));
+    state.open_libs().unwrap();
+    support::run(&mut state, "tostring(math.sin); math.sin = 0");
+    assert!(names_sin(&state));
+}
+
+#[test]
 fn environment_restore_invalidates_setup_field_caches() {
     let mut original = State::new();
     // After sealing, deleting `floor` and compacting its tombstone away makes
@@ -1331,6 +1450,10 @@ fn wide_literal_indices_and_uncached_slots_round_trip() {
 #[test]
 fn non_quiescent_save_errors() {
     let mut state = State::new();
+    state.push_nil().unwrap();
+    assert_eq!(state.save_state().unwrap_err(), SaveError::NotQuiescent);
+    state.pop(1).unwrap();
+    state.save_state().expect("the host stack is empty again");
     support::load(&mut state, "x = 1");
 
     assert_eq!(state.save_state().unwrap_err(), SaveError::NotQuiescent);

@@ -57,12 +57,14 @@
 # this bin behind `bench-harness`. Before that it was the `hotpath` example,
 # path-taking from e8799c8, but turning the harness back into an example
 # would only swap windows: the commits from b585548 on have no such example.
-# Lifting the floor needs brokkr to pick a target and feature list per arm.
+# Lifting the floor for the workload tables needs a `before` entry per table
+# (`brokkr man bench-config before`), which none has yet.
 # Within the window, what an older binary cannot measure refuses rather
-# than mis-measures: scenarios before 0cc99ec exit without the scenario KVs,
-# a bound meter before 183b8ea exits 2, and a workload whose `since` names a
-# later commit is refused by bench.lua's preflight. Markers before 2ddf06b
-# are stamped from the first emit, not process start: durations between
+# than mis-measures: a scenario kind the binary does not know (every kind
+# before 0cc99ec, a `_v2` kind before the commit that added it) exits without
+# the scenario KVs, a bound meter before 183b8ea exits 2, and a workload
+# whose `since` names a later commit is refused by bench.lua's preflight.
+# Markers before 2ddf06b are stamped from the first emit, not process start: durations between
 # them hold, their positions against brokkr's process samples do not.
 
 [bench.wall]
@@ -797,61 +799,62 @@ xxhash = "63c1b2d8c9867088843a7ed9918a91f2"
 # measurement's identity: a change to what a driver does is a new kind (and
 # file) name, never an edit under the old one, since an older binary that
 # knows the old name would run the old work. A binary older than the
-# scenario harness fails these files instead of mis-measuring them, so
-# `--commit` baselines start at the commit that added it.
+# scenario harness fails these files instead of mis-measuring them. The v2
+# names also exclude binaries with different SETUP and WARM boundaries,
+# even for the five host kinds whose loop operations stayed the same.
 
-[data.scenarios.bench.state_new]
-file = "bench/host/state_new.lua"
-xxhash = "3f1f99a69c4ddb081030f47f5d418274"
+[data.scenarios.bench.state_new_v2]
+file = "bench/host/state_new_v2.lua"
+xxhash = "a73a9bbffaa9abbb646e5d49694d4c31"
 
-[data.scenarios.bench.compile]
-file = "bench/host/compile.lua"
-xxhash = "6ff4e38e94351cbb294b6953afdaec26"
+[data.scenarios.bench.compile_v2]
+file = "bench/host/compile_v2.lua"
+xxhash = "2b5ba612c2a968102ebd90fbaf2c87d9"
 
-[data.scenarios.bench.many_chunks]
-file = "bench/host/many_chunks.lua"
-xxhash = "8c0355ce2f92a618e0b895cd722bbc29"
+[data.scenarios.bench.many_chunks_v2]
+file = "bench/host/many_chunks_v2.lua"
+xxhash = "a27ed31d2ada6d828783c2f7944af216"
 
-[data.scenarios.bench.invoke_typed]
-file = "bench/host/invoke_typed.lua"
-xxhash = "76687c55837def03250e1b4a8ac713c6"
+[data.scenarios.bench.invoke_typed_v2]
+file = "bench/host/invoke_typed_v2.lua"
+xxhash = "eefd7655247ed9c75335875cfcbec2df"
 
-[data.scenarios.bench.invoke_stack]
-file = "bench/host/invoke_stack.lua"
-xxhash = "c1d6dc98f7de666177fd32a617bb5cdf"
+[data.scenarios.bench.invoke_stack_v2]
+file = "bench/host/invoke_stack_v2.lua"
+xxhash = "8af644a1530684555301665556a03f6a"
 
-[data.scenarios.hotpath.state_new]
-file = "bench/host/small/state_new.lua"
-xxhash = "53ba1d8eb8f79a0f7791825ccee0ef89"
+[data.scenarios.hotpath.state_new_v2]
+file = "bench/host/small/state_new_v2.lua"
+xxhash = "67845f914901506a883a7d402e04abe4"
 
-[data.scenarios.hotpath.compile]
-file = "bench/host/small/compile.lua"
-xxhash = "1747dd93b484bb378485c39afb34b4db"
+[data.scenarios.hotpath.compile_v2]
+file = "bench/host/small/compile_v2.lua"
+xxhash = "b52e4d7e6e698456d51ebf4eb044f597"
 
-[data.scenarios.hotpath.many_chunks]
-file = "bench/host/small/many_chunks.lua"
-xxhash = "ba19da37a360dccbe62eb6a4cd2bc6d2"
+[data.scenarios.hotpath.many_chunks_v2]
+file = "bench/host/small/many_chunks_v2.lua"
+xxhash = "b898035c5e1d0547a7afe3425fab21ad"
 
-[data.scenarios.hotpath.invoke_typed]
-file = "bench/host/small/invoke_typed.lua"
-xxhash = "d50d4c7e47d06f8ec7f2804f4520d05e"
+[data.scenarios.hotpath.invoke_typed_v2]
+file = "bench/host/small/invoke_typed_v2.lua"
+xxhash = "87a7f9e430a5634a113c59a6de9c3dca"
 
-[data.scenarios.hotpath.invoke_stack]
-file = "bench/host/small/invoke_stack.lua"
-xxhash = "63b416060ddad6eea2af75aeae5d2c99"
+[data.scenarios.hotpath.invoke_stack_v2]
+file = "bench/host/small/invoke_stack_v2.lua"
+xxhash = "33bb853681730a686fb0e87242d2811e"
 
-[data.snapshot_scenarios.bench.snapshot_save]
-file = "bench/host/snapshot_save.lua"
-xxhash = "92f50a68117e8808c4c5e3bfe7949364"
+[data.snapshot_scenarios.bench.snapshot_save_v2]
+file = "bench/host/snapshot_save_v2.lua"
+xxhash = "f5b201a7fb08a57f024ae8c533a62ff1"
 
-[data.snapshot_scenarios.bench.snapshot_load]
-file = "bench/host/snapshot_load.lua"
-xxhash = "07ed017e0f13af9e9b9caff74abedadc"
+[data.snapshot_scenarios.bench.snapshot_load_v2]
+file = "bench/host/snapshot_load_v2.lua"
+xxhash = "ac827ff2629d89468bc36d938dff2f41"
 
-[data.snapshot_scenarios.hotpath.snapshot_save]
-file = "bench/host/small/snapshot_save.lua"
-xxhash = "93b62c97e36839ee27c8bc98400a8c23"
+[data.snapshot_scenarios.hotpath.snapshot_save_v2]
+file = "bench/host/small/snapshot_save_v2.lua"
+xxhash = "e2a7ad0561f7a23ef0b6cc4b8a9a7a3a"
 
-[data.snapshot_scenarios.hotpath.snapshot_load]
-file = "bench/host/small/snapshot_load.lua"
-xxhash = "64d8b6d223a34aa6ae781723bd72fe1d"
+[data.snapshot_scenarios.hotpath.snapshot_load_v2]
+file = "bench/host/small/snapshot_load_v2.lua"
+xxhash = "51d1d252c8e769f489201a7b53711629"

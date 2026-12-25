@@ -9,7 +9,7 @@ use super::Result;
 use super::error::Error;
 use super::error::SyntaxError;
 use super::token::TokenKind::{self, *};
-use super::token::{EscapeError, EscapeErrorKind, Literal, Token};
+use super::token::{EscapeError, EscapeErrorKind, Literal, Origin, Token};
 use crate::numeral::{hex_value, is_lua_whitespace, is_newline_pair, parse_lua_numeral};
 
 use std::ops::Range;
@@ -26,7 +26,7 @@ pub(super) struct TokenStream<'a> {
     lexer: Lexer<'a>,
     lookahead: Option<Lexed>,
     lookahead2: Option<Lexed>,
-    last_line: u32,
+    last_origin: Origin,
     last_pos: usize,
 }
 
@@ -53,7 +53,7 @@ impl<'a> TokenStream<'a> {
             lexer: Lexer::new(source),
             lookahead: None,
             lookahead2: None,
-            last_line: 1,
+            last_origin: Origin { line: 1, start: 0 },
             last_pos: 0,
         }
     }
@@ -77,14 +77,14 @@ impl<'a> TokenStream<'a> {
             }
             None => self.lexer.next_token(),
         }?;
-        self.last_line = lexed.0.line;
+        self.last_origin = lexed.0.origin();
         self.last_pos = lexed.0.range().end;
         Ok(lexed)
     }
 
-    /// Line of the last consumed token. Lookahead never changes attribution.
-    pub(super) fn last_line(&self) -> u32 {
-        self.last_line
+    /// Origin of the last consumed token. Lookahead never changes attribution.
+    pub(super) fn last_origin(&self) -> Origin {
+        self.last_origin
     }
 
     /// Returns the next `Token`, without popping it from the stream.
@@ -1352,11 +1352,13 @@ mod tests {
 
     #[test]
     fn parser_cursor_does_not_move_when_lookahead_is_buffered() {
-        let mut tokens = TokenStream::new(b"a  b c");
+        let mut tokens = TokenStream::new(b"  a\n b c");
         let first = tokens.next().expect("first token must lex");
         assert_eq!(tokens.pos(), first.range().end);
 
         tokens.peek2().expect("lookahead tokens must lex");
+        assert_eq!(tokens.last_origin().line, 1);
+        assert_eq!(tokens.last_origin().start, 2);
         assert_eq!(tokens.pos(), first.range().end);
     }
 

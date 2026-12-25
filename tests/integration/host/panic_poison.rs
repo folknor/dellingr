@@ -9,7 +9,7 @@
 //! metamethod and a vararg frame.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Arc, Once, OnceLock};
 
 use dellingr::error::{Error, ErrorKind};
 use dellingr::{ArgCount, HostCallbacks, RetCount, State};
@@ -258,22 +258,48 @@ fn swallowed_panic_abandons_the_outer_execution() {
     assert_refuses_everything(&mut state);
 }
 
+/// Observe the unwind without risking a double panic in the test runner.
+#[derive(Debug)]
+struct AbandonedError(Arc<OnceLock<bool>>);
+
+impl std::fmt::Display for AbandonedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("callback error after a swallowed panic")
+    }
+}
+
+impl std::error::Error for AbandonedError {}
+
+impl Drop for AbandonedError {
+    fn drop(&mut self) {
+        self.0.get_or_init(std::thread::panicking);
+    }
+}
+
 #[test]
 fn swallowed_panic_then_callback_error_is_still_abandoned() {
     quiet_deliberate_panics();
     fn swallow_then_fail(state: &mut State) -> dellingr::Result<u8> {
+        let observation = Arc::clone(
+            state
+                .user_data::<Arc<OnceLock<bool>>>()
+                .expect("the test installs a drop observer"),
+        );
         swallowing_fn(state)?;
-        Err(Error::without_location(ErrorKind::HostError(
-            "callback error after a swallowed panic".into(),
-        )))
+        Err(Error::without_location(ErrorKind::HostError(Box::new(
+            AbandonedError(observation),
+        ))))
     }
     let mut state = state_with(
         &[("boom", panicking_fn), ("swallow", swallow_then_fail)],
         "function inner() boom() end
          function outer() local x = 1; local f = function() return x end; swallow(); return f end",
     );
+    let dropped_while_panicking = Arc::new(OnceLock::<bool>::new());
+    state.set_user_data(Arc::clone(&dropped_while_panicking));
     state.get_global("outer").expect("outer is defined");
     assert_poisoned(state.call(ArgCount::Fixed(0), RetCount::Fixed(0)));
+    assert_eq!(dropped_while_panicking.get(), Some(&false));
     assert_refuses_everything(&mut state);
 }
 

@@ -12,7 +12,7 @@ use super::error::ErrorKind;
 use super::error::SyntaxError;
 use super::lexer::TokenStream;
 use super::token::TokenKind;
-use super::token::{EscapeError, Literal, Token};
+use super::token::{EscapeError, Literal, Origin, Token};
 use crate::det_hash::{IndexMap, IndexSet};
 use crate::error::{InternalFault, ParserFault};
 use crate::globals::{AccessKind, GlobalAccess};
@@ -497,7 +497,7 @@ impl<'a> Parser<'a> {
         // the rejected body is its diagnostic anchor, not the parser cursor
         // (which still points just past the last consumed token).
         let end = self.input.peek()?;
-        let end_line = end.line;
+        let end_origin = end.origin();
         let end_pos = end.start;
 
         // Copy upvalues to chunk
@@ -541,19 +541,14 @@ impl<'a> Parser<'a> {
         let function = FunctionBody {
             num_params,
             body,
-            end_line,
+            end_origin,
             locals: finished.decls,
         };
         codegen::generate(&mut chunk, &function).map_err(|error| match error {
             codegen::CodegenError::JumpTooFar => self.error_at(SyntaxError::JumpTooFar, end_pos),
-            codegen::CodegenError::TooManyRegisters { count, line } => Error::new(
+            codegen::CodegenError::TooManyRegisters { count, origin } => self.error_at(
                 SyntaxError::TooManyRegisters { count },
-                if line == 0 {
-                    self.input.last_line()
-                } else {
-                    line
-                },
-                0,
+                origin.start as usize,
             ),
             codegen::CodegenError::Internal(fault) => self.internal_error(*fault),
         })?;
@@ -593,7 +588,7 @@ impl<'a> Parser<'a> {
                     if self.funcs.loops.is_empty() {
                         break Err(self.error_at(SyntaxError::BreakOutsideLoop, token.start));
                     }
-                    stmts.push(Stmt::Break);
+                    stmts.push(Stmt::Break(token.origin()));
                     continue;
                 }
                 typ if Self::is_block_follow(typ) => break Ok(stmts),
@@ -700,7 +695,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr> {
         let text = contents.map_err(|error| self.error_at(error.kind.syntax_error(), error.pos))?;
         let idx = self.find_or_add_string_bytes(&text)?;
-        Ok(Expr::new(ExprKind::Str(idx)))
+        Ok(Expr::new(self.input.last_origin(), ExprKind::Str(idx)))
     }
 
     /// Parses function-call args.
@@ -717,7 +712,7 @@ impl<'a> Parser<'a> {
                 Err(self.literal_without_value(tok))
             }
             (TokenKind::LParen, _) => self.parse_parenthesized_call_args(),
-            (TokenKind::LCurly, _) => Ok(vec![self.parse_table(tok.line)?]),
+            (TokenKind::LCurly, _) => Ok(vec![self.parse_table(tok.origin())?]),
             _ => Err(
                 self.err_near(tok, |found| SyntaxError::FunctionArgumentsExpected {
                     found,

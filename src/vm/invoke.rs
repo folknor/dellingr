@@ -1,13 +1,13 @@
 //! Typed host calls into Lua: [`State::invoke`].
 //!
-//! `invoke` owns the whole transfer of one host call: it writes the callee
-//! and the arguments straight into the call window, runs the call, converts
-//! the results and leaves the stack as it found it on every ordinary exit.
-//! The same call spelled with the stack API (`push_number` per argument,
-//! `call_anchor`, `to_number` per result, `pop`) passes one usability check
-//! per operation, each of which reads the floating-point control register on
-//! x86-64, and inserts the callee below the arguments; and a host that
-//! returns early on a failed conversion leaves the results on its stack.
+//! With the stack API, each `push_number`, `to_number` and `pop` checks
+//! for poison. `call_anchor` also checks the floating-point environment
+//! and inserts the callee below the arguments. The host must pop the
+//! results even when a conversion fails.
+//!
+//! `invoke` places the callee first, writes the arguments directly above
+//! it and restores the stack on every ordinary exit, including a failed
+//! result conversion.
 //!
 //! One entry check covers the whole call. No host code runs between it and
 //! the call: arguments and results are converted only by the sealed
@@ -38,91 +38,142 @@ use super::raw_field::sealed::{Convert, FieldFailure, FieldValue};
 use super::{Result, State};
 use crate::error::{ArgDetail, Error, ErrorKind};
 use crate::instr::{ArgCount, RetCount};
+use sealed::{Arguments, Results};
 
+// A downstream generic bound on a public trait also exposes its supertrait
+// methods. Sealing prevents new implementations, but only invoke can supply
+// the windows these methods need. Never accept a bare State here.
 mod sealed {
-    use super::super::State;
+    use super::super::object::GcHeap;
+    use super::{FieldValue, State, Val};
 
-    /// Writes one argument into the call window. The caller has already
-    /// reserved its slot.
-    pub trait EncodeArg {
-        fn push(self, state: &mut State);
+    /// Only constructed after checking space for the entire argument tuple.
+    pub struct Arguments<'a>(&'a mut State);
+
+    impl Arguments<'_> {
+        pub(super) fn write<A: EncodeArgs>(
+            state: &mut State,
+            callee: Val,
+            args: A,
+        ) -> crate::Result<()> {
+            state.check_stack_space(1 + usize::from(A::COUNT))?;
+            // Callee first gives a Lua callee its final call window.
+            state.push_unchecked(callee);
+            args.push(&mut Arguments(state));
+            Ok(())
+        }
+
+        pub(super) fn append(&mut self, value: Val) {
+            self.0.push_unchecked(value);
+        }
     }
 
-    /// Writes the argument list into the call window. The caller has
-    /// already reserved `COUNT` slots.
+    /// Only the completed call's results, in tuple order.
+    pub struct Results<'a> {
+        pub(super) values: &'a [Val],
+        pub(super) heap: &'a GcHeap,
+    }
+
+    pub trait EncodeArg {
+        fn push(self, args: &mut Arguments<'_>);
+    }
+
     pub trait EncodeArgs {
         const COUNT: u8;
-        fn push(self, state: &mut State);
+        fn push(self, args: &mut Arguments<'_>);
     }
 
-    /// Converts the result at absolute stack index `slot`, the `position`th
-    /// result (one-based).
     pub trait DecodeResult: Sized {
-        fn decode(state: &State, slot: usize, position: u8) -> crate::Result<Self>;
+        fn decode(value: FieldValue<'_>, position: u8) -> crate::Result<Self>;
     }
 
-    /// Converts the `COUNT` results starting at absolute stack index `base`.
     pub trait DecodeResults: Sized {
         const COUNT: u8;
-        fn decode(state: &State, base: usize) -> crate::Result<Self>;
+        fn decode(results: Results<'_>) -> crate::Result<Self>;
     }
 }
 
 /// A value [`State::invoke`] can pass as an argument: `f64`, `bool`, `i32`
 /// or `u32` (integers convert exactly to a Lua number). The trait is sealed.
+/// A generic argument cannot be pushed directly onto a State.
+///
+/// ```compile_fail
+/// fn append<A: dellingr::InvokeArg>(state: &mut dellingr::State, arg: A) {
+///     arg.push(state)
+/// }
+/// ```
 pub trait InvokeArg: sealed::EncodeArg {}
 
 /// The argument list of [`State::invoke`]: `()` or a tuple of up to eight
 /// [`InvokeArg`] values. The trait is sealed.
+/// Only `invoke` can supply the reserved slots for the tuple.
+///
+/// ```compile_fail
+/// fn append_many<A: dellingr::InvokeArgs>(state: &mut dellingr::State, args: A) {
+///     args.push(state)
+/// }
+/// ```
 pub trait InvokeArgs: sealed::EncodeArgs {}
 
 /// A Rust type [`State::invoke`] can convert a result into: `f64`, `i8`,
 /// `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool`, `String`,
 /// `Vec<u8>`, or `Option` of one of those. The conversions are
 /// [`State::raw_field`]'s. The trait is sealed.
+/// A result type cannot read an arbitrary stack slot.
+///
+/// ```compile_fail
+/// use dellingr::{InvokeResult, Result, State};
+/// fn read<R: InvokeResult>(state: &State, slot: usize) -> Result<R> {
+///     R::decode(state, slot, 1)
+/// }
+/// ```
 pub trait InvokeResult: sealed::DecodeResult {}
 
 /// The results of [`State::invoke`]: `()` or a tuple of up to eight
 /// [`InvokeResult`] types. The trait is sealed.
+/// Only `invoke` can supply the completed call's result slice.
+///
+/// ```compile_fail
+/// use dellingr::{InvokeResults, Result, State};
+/// fn read_many<R: InvokeResults>(state: &State, base: usize) -> Result<R> {
+///     R::decode(state, base)
+/// }
+/// ```
 pub trait InvokeResults: sealed::DecodeResults {}
 
 impl sealed::EncodeArg for f64 {
-    fn push(self, state: &mut State) {
-        state.push_unchecked(Val::num(self));
+    fn push(self, args: &mut Arguments<'_>) {
+        args.append(Val::num(self));
     }
 }
 impl InvokeArg for f64 {}
 
 impl sealed::EncodeArg for bool {
-    fn push(self, state: &mut State) {
-        state.push_unchecked(Val::boolean(self));
+    fn push(self, args: &mut Arguments<'_>) {
+        args.append(Val::boolean(self));
     }
 }
 impl InvokeArg for bool {}
 
 impl sealed::EncodeArg for i32 {
-    fn push(self, state: &mut State) {
-        state.push_unchecked(Val::num(f64::from(self)));
+    fn push(self, args: &mut Arguments<'_>) {
+        args.append(Val::num(f64::from(self)));
     }
 }
 impl InvokeArg for i32 {}
 
 impl sealed::EncodeArg for u32 {
-    fn push(self, state: &mut State) {
-        state.push_unchecked(Val::num(f64::from(self)));
+    fn push(self, args: &mut Arguments<'_>) {
+        args.append(Val::num(f64::from(self)));
     }
 }
 impl InvokeArg for u32 {}
 
-fn decode_with<T: for<'s> Convert<'s>>(state: &State, slot: usize, position: u8) -> Result<T> {
-    let val = state.stack[slot];
+fn decode_with<T: for<'s> Convert<'s>>(value: FieldValue<'_>, position: u8) -> Result<T> {
+    let val = value.val;
     // As in `read_field`, classify the received type only when conversion
     // fails. Object types are determined from their tags.
-    T::convert(FieldValue {
-        val,
-        heap: &state.heap,
-    })
-    .map_err(|failure| {
+    T::convert(value).map_err(|failure| {
         let (detail, expected) = match failure {
             FieldFailure::Type(expected) => (ArgDetail::TypeMismatch, expected),
             FieldFailure::NoInteger => (ArgDetail::NoInteger, super::LuaType::Number),
@@ -144,14 +195,14 @@ fn decode_with<T: for<'s> Convert<'s>>(state: &State, slot: usize, position: u8)
 macro_rules! owned_result {
     ($($ty:ty),+) => {$(
         impl sealed::DecodeResult for $ty {
-            fn decode(state: &State, slot: usize, position: u8) -> Result<Self> {
-                decode_with(state, slot, position)
+            fn decode(value: FieldValue<'_>, position: u8) -> Result<Self> {
+                decode_with(value, position)
             }
         }
         impl InvokeResult for $ty {}
         impl sealed::DecodeResult for Option<$ty> {
-            fn decode(state: &State, slot: usize, position: u8) -> Result<Self> {
-                decode_with(state, slot, position)
+            fn decode(value: FieldValue<'_>, position: u8) -> Result<Self> {
+                decode_with(value, position)
             }
         }
         impl InvokeResult for Option<$ty> {}
@@ -175,13 +226,13 @@ owned_result!(
 
 impl sealed::EncodeArgs for () {
     const COUNT: u8 = 0;
-    fn push(self, _state: &mut State) {}
+    fn push(self, _args: &mut Arguments<'_>) {}
 }
 impl InvokeArgs for () {}
 
 impl sealed::DecodeResults for () {
     const COUNT: u8 = 0;
-    fn decode(_state: &State, _base: usize) -> Result<Self> {
+    fn decode(_results: Results<'_>) -> Result<Self> {
         Ok(())
     }
 }
@@ -192,17 +243,23 @@ macro_rules! tuples {
         impl<$($name: InvokeArg),+> sealed::EncodeArgs for ($($name,)+) {
             const COUNT: u8 = $count;
             #[expect(non_snake_case, reason = "the bindings reuse the type parameter names")]
-            fn push(self, state: &mut State) {
+            fn push(self, args: &mut Arguments<'_>) {
                 let ($($name,)+) = self;
-                $($name.push(state);)+
+                $($name.push(args);)+
             }
         }
         impl<$($name: InvokeArg),+> InvokeArgs for ($($name,)+) {}
 
         impl<$($name: InvokeResult),+> sealed::DecodeResults for ($($name,)+) {
             const COUNT: u8 = $count;
-            fn decode(state: &State, base: usize) -> Result<Self> {
-                Ok(($($name::decode(state, base + $offset, $offset + 1)?,)+))
+            fn decode(results: Results<'_>) -> Result<Self> {
+                Ok(($($name::decode(
+                    FieldValue {
+                        val: results.values[$offset],
+                        heap: results.heap,
+                    },
+                    $offset + 1,
+                )?,)+))
             }
         }
         impl<$($name: InvokeResult),+> InvokeResults for ($($name,)+) {}
@@ -269,19 +326,17 @@ impl State {
             let Some(callee) = state.registry.get(f) else {
                 return Err(state.error(ErrorKind::InvalidAnchor));
             };
-            state.check_stack_space(1 + usize::from(A::COUNT))?;
-            // The callee goes first and the arguments above it, which is the
-            // final call window for a Lua callee; nothing is inserted below
-            // them afterwards.
-            state.push_unchecked(callee);
-            args.push(state);
+            Arguments::write(state, callee, args)?;
             // A dispatched failure truncates the stack back to the callee's
             // slot, which is `base`.
             crate::native_call!(
                 "invoke->call_unguarded",
                 state.call_unguarded(ArgCount::Fixed(A::COUNT), RetCount::Fixed(R::COUNT))
             )?;
-            let results = R::decode(state, base);
+            let results = R::decode(Results {
+                values: &state.stack[base..],
+                heap: &state.heap,
+            });
             state.stack.truncate(base);
             results
         })

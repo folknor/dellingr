@@ -33,6 +33,7 @@ fn on_parse_test_stack(name: &str, f: impl FnOnce() + Send + 'static) {
 
 fn assert_line_info_matches_code_len(chunk: &Bytecode) {
     assert_eq!(chunk.code.len(), chunk.line_info.len());
+    assert!(!chunk.line_info.contains(&0));
     for nested in &chunk.nested {
         assert_line_info_matches_code_len(nested);
     }
@@ -866,7 +867,7 @@ fn expression_source_line_is_stored_for_codegen_diagnostics() {
 
     let expr = parser.parse_expr().expect("nil expression parses");
 
-    assert_eq!(expr.line, 2);
+    assert_eq!((expr.origin.line, expr.origin.start), (2, 3));
 }
 
 #[test]
@@ -882,7 +883,7 @@ fn local_statement_keeps_the_keyword_line_for_codegen_diagnostics() {
 
     let stmt = parser.parse_locals().expect("local statement parses");
 
-    assert!(matches!(stmt, Stmt::Local { line: 2, .. }));
+    assert!(matches!(stmt, Stmt::Local { origin, .. } if origin.line == 2));
 }
 
 #[test]
@@ -1042,6 +1043,30 @@ fn parser_for_limit_test() -> Parser<'static> {
         syntax_depth: 0,
         globals: Vec::new(),
     }
+}
+
+#[test]
+fn register_limit_reports_the_token_column_through_chunk_completion() {
+    let mut parser = parser_for_limit_test();
+    parser.input = TokenStream::new(b"-- heading\r\n   local a\n");
+    let mut body = parser.parse_statements().expect("one declaration parses");
+    // The local limit would reject this many names before codegen. Keep
+    // the parsed location and force just the reservation over the limit.
+    let [Stmt::Local { count, .. }] = body.as_mut_slice() else {
+        panic!("expected one local declaration");
+    };
+    *count = crate::limits::MAX_REGISTERS + 1;
+    let root = parser.funcs.take_root().expect("only the root is active");
+    let error = parser
+        .finish_chunk(root, 0, body)
+        .expect_err("the requested register count exceeds the frame");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::SyntaxError(SyntaxError::TooManyRegisters { count })
+            if *count == crate::limits::MAX_REGISTERS + 1
+    ));
+    assert_eq!((error.line_num(), error.column()), (2, 4));
+    assert!(error.to_string().starts_with("2:4: "), "{error}");
 }
 
 #[test]

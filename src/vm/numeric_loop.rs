@@ -172,6 +172,7 @@
 //! Why a numeric leaf is exact: see `State::try_numeric_leaf`.
 
 use crate::vm::lua_val::ValKind;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -979,8 +980,9 @@ struct Layout {
     /// The instruction being scanned is reached only by a jump: the one
     /// before it does not fall through.
     dead: bool,
-    /// Forward edges not yet reached: target pc and the facts on the edge.
-    pending: Vec<(usize, Facts)>,
+    /// Meet of incoming edges by target. A skipped fused half stays here
+    /// until the end of the scan and refuses the plan.
+    pending: BTreeMap<usize, Facts>,
     /// Loop heads (the pc after a `FOR_PREP`) with the facts their back
     /// edges were found to carry, kept across scans.
     heads: Vec<(usize, Facts)>,
@@ -1041,20 +1043,8 @@ struct Layout {
     /// Upvalues a loop body writes (`SET_UPVAL`), each held in its
     /// `Constant::Upvalue` slot.
     capture_writes: Vec<u16>,
-    /// A leaf scan reads an upvalue load as a number unless its pc is in
-    /// `receiver_loads` (`NumericLeaf::recognize`).
-    number_upvalues: bool,
-    /// In a `number_upvalues` scan, the pcs of the upvalue loads a field
-    /// receiver use asked for on an earlier attempt, bound as table
-    /// receivers instead.
-    receiver_loads: Vec<usize>,
-    /// In a `number_upvalues` scan, each register whose reaching definition
-    /// in scan order is a numeric upvalue load, with the load's pc. Any later
-    /// write forgets it (`Layout::note_write`).
-    upvalue_defs: Vec<(u16, usize)>,
-    /// The pc of the numeric upvalue load a field receiver use refused on:
-    /// the next attempt binds it as a receiver.
-    wanted: Option<usize>,
+    /// None in the all-receiver scan. In a mixed leaf, one flag per pc.
+    receiver_loads: Option<Vec<bool>>,
 }
 
 impl Layout {
@@ -1112,7 +1102,6 @@ impl Layout {
     }
 
     fn note_write(&mut self, register: u16) {
-        self.upvalue_defs.retain(|&(r, _)| r != register);
         if !self.wrote.contains(&register) {
             self.wrote.push(register);
         }
@@ -1337,11 +1326,6 @@ impl Layout {
             return Some(source);
         }
         if self.registers.contains(&register) {
-            // A numeric upvalue load the use wants as a receiver: the next
-            // attempt binds it (`NumericLeaf::recognize`).
-            if let Some(&(_, pc)) = self.upvalue_defs.iter().find(|&&(r, _)| r == register) {
-                self.wanted = Some(pc);
-            }
             return None;
         }
         let source = TableSource::Param(register);
@@ -1680,28 +1664,31 @@ impl Layout {
         self.constant(Constant::Number(value), Some(index))
     }
 
-    /// Enter the instruction at `pc`: `must` becomes the intersection over
-    /// every edge reaching it, the fall-through from the instruction before
-    /// unless that one jumped away, and each forward branch targeting `pc`.
-    /// `None` for code no edge reaches.
+    /// Merge on insertion so a common exit costs one meet per edge.
+    /// The control operation limit bounds the number of distinct targets.
+    fn forward(&mut self, target: usize) {
+        #[cfg(test)]
+        tests::EDGES.set(tests::EDGES.get() + 1);
+        let incoming = self.pending.entry(target).or_insert(Facts::TOP);
+        *incoming = incoming.meet(self.cur);
+    }
+
+    /// Meet the incoming edges with fall-through, refusing unreachable code.
     fn join(&mut self, pc: usize) -> Option<()> {
-        let mut joined = false;
-        let mut facts = if self.dead { Facts::TOP } else { self.cur };
-        self.pending.retain(|&(target, at_edge)| {
-            if target == pc {
-                joined = true;
-                facts = facts.meet(at_edge);
-                false
-            } else {
-                true
+        if let Some(incoming) = self.pending.remove(&pc) {
+            // No edge may enter a callee load's interval.
+            if self.loading.is_some() {
+                return None;
             }
-        });
-        // No edge may enter a callee load's interval.
-        if !(joined || !self.dead) || (joined && self.loading.is_some()) {
+            self.cur = if self.dead {
+                incoming
+            } else {
+                self.cur.meet(incoming)
+            };
+            self.dead = false;
+        } else if self.dead {
             return None;
         }
-        self.cur = facts;
-        self.dead = false;
         Some(())
     }
 
@@ -1714,7 +1701,7 @@ impl Layout {
         if target <= pc || target > end || self.loading.is_some() {
             return None;
         }
-        self.pending.push((target, self.cur));
+        self.forward(target);
         self.jumps.push((self.ops.len(), target));
         Some(())
     }
@@ -1743,6 +1730,20 @@ impl Layout {
         (pc + 1, weight)
     }
 
+    fn numeric_load(&self, pc: usize) -> bool {
+        #[cfg(test)]
+        tests::PROBES.set(tests::PROBES.get() + 1);
+        self.receiver_loads.as_ref().is_some_and(|loads| !loads[pc])
+    }
+
+    fn control(&self) -> bool {
+        self.force_control
+            || !self.jumps.is_empty()
+            || !self.indexed.is_empty()
+            || !self.inner.is_empty()
+            || self.calls.iter().any(|site| site.callee.dynamic())
+    }
+
     /// Scan the straight-line instructions of `code` from `pc` up to `end`
     /// (exclusive) or, when `end` is `None`, up to the first instruction
     /// that is not a body operation. Returns the pc where the scan stopped,
@@ -1759,8 +1760,24 @@ impl Layout {
         let code = &bytecode.code;
         let fields = mode == Mode::Region;
         let leaf = mode == Mode::Leaf;
+        let limit = if leaf {
+            MAX_CONTROL_LEAF_OPS
+        } else {
+            usize::from(u8::MAX)
+        };
         // bounded: pc advances until the region end or the end of the bytecode
-        while end.is_none_or(|end| pc < end) {
+        loop {
+            // Check after every lowering, including fused operations and
+            // the final instruction. A late first branch counts the whole
+            // prefix. Straight-line bodies need no path bits or jump indices.
+            if self.ops.len() > limit && self.control() {
+                return None;
+            }
+            if end.is_some_and(|end| pc >= end) {
+                break;
+            }
+            #[cfg(test)]
+            tests::VISITS.set(tests::VISITS.get() + 1);
             let inst = *code.get(pc)?;
             let opcode = inst.opcode();
             self.join(pc)?;
@@ -2183,27 +2200,14 @@ impl Layout {
                         }
                     }
                     Instr::OP_CALL if fields => self.call_site(inst, pc)?,
-                    // A leaf's upvalue load defines a table receiver and
-                    // writes no mirror slot; it is free, so it has no charge.
-                    // The table bindings are not kept per path, so a load
-                    // after the first branch, which may not dominate a use
-                    // past a join, refuses.
-                    // In a leaf's second recognition (`NumericLeaf::recognize`)
-                    // an upvalue load is a number read unless a field
-                    // receiver use asked for it on an earlier attempt: a
-                    // copy at the load's own operation from the upvalue's
-                    // constant slot, which the call's entry fills from the
-                    // closure. It is a real register definition, so the
-                    // facts meet on it at joins wherever it falls.
-                    Instr::OP_GET_UPVAL
-                        if leaf && self.number_upvalues && !self.receiver_loads.contains(&pc) =>
-                    {
+                    // A numeric load copies the capture at its own pc, so
+                    // its definition participates in the normal fact meet.
+                    Instr::OP_GET_UPVAL if leaf && self.numeric_load(pc) => {
                         const {
                             assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
                         }
                         let b = self.constant(Constant::Upvalue(inst.b()), None)?;
                         let a = self.write(inst.a())?;
-                        self.upvalue_defs.push((inst.a(), pc));
                         LoopOp {
                             kind: OpKind::Copy,
                             a,
@@ -2217,6 +2221,8 @@ impl Layout {
                     // does, so a path skipping a later number write cannot
                     // carry the entry's implicit `safe` bit to a numeric
                     // read past a join.
+                    // Table bindings have no per-path representation.
+                    // Only a load before the first branch dominates its uses.
                     Instr::OP_GET_UPVAL if leaf && self.jumps.is_empty() => {
                         const {
                             assert!(Instr::fixed_charge(Instr::OP_GET_UPVAL).is_none());
@@ -2319,10 +2325,7 @@ impl Layout {
                 .last()
                 .is_some_and(|open| step_pc >= open.step_pc)
             || self.inner.len() >= MAX_INNER
-            || self
-                .pending
-                .iter()
-                .any(|&(target, _)| target > pc && target <= step_pc)
+            || self.pending.range(after..=step_pc).next().is_some()
         {
             return None;
         }
@@ -2340,7 +2343,7 @@ impl Layout {
             return None;
         }
         // The edge past the loop when it does not enter.
-        self.pending.push((exit, self.cur));
+        self.forward(exit);
         let mut controls = [0u8; 4];
         // bounded: the four numeric loop controls
         for (slot, &register) in controls.iter_mut().zip(&registers) {
@@ -2443,11 +2446,7 @@ impl Layout {
                 }),
             })
             .collect::<Vec<_>>();
-        let control = self.force_control
-            || !self.jumps.is_empty()
-            || !self.indexed.is_empty()
-            || !self.inner.is_empty()
-            || self.calls.iter().any(|site| site.callee.dynamic());
+        let control = self.control();
         // Invariant receivers are read once, so no record may replace one.
         // What a pass leaves for the next (a record, a cleared register) is
         // the loop heads' business: their facts are met with the back
@@ -2474,10 +2473,6 @@ impl Layout {
                 (register, slot.map(mirror_slot))
             })
             .collect::<Vec<_>>();
-        // Operation indices fit a `u8`.
-        if control && self.ops.len() > usize::from(u8::MAX) {
-            return None;
-        }
         // bounded: at most one forward jump per bytecode instruction
         for &(op, target) in &self.jumps {
             let (_, index) = self.op_at.iter().find(|&&(pc, _)| pc == target)?;
@@ -2923,53 +2918,17 @@ impl NumericLeaf {
     /// canonical execution would fail or return nil, which the plan does not
     /// model.
     ///
-    /// An upvalue load is first read as a field receiver. A body that does
-    /// not qualify that way is scanned again reading each upvalue load as a
-    /// number (`x + y` over a captured `x`) unless a field receiver use
-    /// refused on it, in which case the scan is retried with that load bound
-    /// as a receiver (`s.c = k * y`, a captured table `s` beside a captured
-    /// number `k`). Such a leaf reads its number captures once at the call's
-    /// entry (`NumericLeaf::captures`).
+    /// Try table bindings first so unused loads need no numeric guard or
+    /// mirror copy. On failure, classify all receiver uses together before
+    /// lowering a mixed body. Recognition runs inside closure creation on
+    /// a runtime cache miss, so retrying once per load would rescan a
+    /// quadratic amount of code between interrupt polls. Sharing the
+    /// resulting Body across States would also share its fixed charges,
+    /// which depend on the State's cost model.
     pub(super) fn recognize(bytecode: &Bytecode, cost: &CostState) -> Option<Self> {
         if bytecode.is_vararg {
             return None;
         }
-        if let Ok(leaf) = Self::recognize_as(bytecode, cost, None) {
-            return Some(leaf);
-        }
-        if bytecode.upvalues.is_empty() {
-            return None;
-        }
-        let mut receiver_loads = Vec::new();
-        // bounded: each retry adds a distinct upvalue load's pc
-        loop {
-            match Self::recognize_as(bytecode, cost, Some(receiver_loads.clone())) {
-                Ok(leaf) => return Some(leaf).filter(|leaf| leaf.captures),
-                Err(Some(pc)) if !receiver_loads.contains(&pc) => receiver_loads.push(pc),
-                Err(_) => return None,
-            }
-        }
-    }
-
-    /// One recognition attempt. `receiver_loads` is `None` for the scan
-    /// reading every upvalue load as a receiver, else the number scan's
-    /// receiver loads. `Err` carries the load a receiver use asked for.
-    fn recognize_as(
-        bytecode: &Bytecode,
-        cost: &CostState,
-        receiver_loads: Option<Vec<usize>>,
-    ) -> std::result::Result<Self, Option<usize>> {
-        let mut wanted = None;
-        let leaf = Self::recognize_with(bytecode, cost, receiver_loads, &mut wanted);
-        leaf.ok_or(wanted)
-    }
-
-    fn recognize_with(
-        bytecode: &Bytecode,
-        cost: &CostState,
-        receiver_loads: Option<Vec<usize>>,
-        wanted: &mut Option<usize>,
-    ) -> Option<Self> {
         // The body runs to the first `RETURN`, which every forward edge of
         // the body must reach: one past it would run code the plan does not
         // model. An earlier `RETURN 0` (a void guard clause) could be taken
@@ -2984,20 +2943,67 @@ impl NumericLeaf {
             .code
             .iter()
             .position(|inst| inst.opcode() == Instr::OP_RETURN)?;
-        let mut layout = Layout {
-            number_upvalues: receiver_loads.is_some(),
-            receiver_loads: receiver_loads.unwrap_or_default(),
-            ..Layout::default()
-        };
-        // Only the scan asks for receivers (`Layout::receiver`).
-        let Some(ret_pc) = layout.scan(bytecode, cost, 0, Some(end), Mode::Leaf) else {
-            *wanted = layout.wanted;
-            return None;
-        };
-        let ret = *bytecode.code.get(ret_pc)?;
-        if ret_pc != end || (!layout.jumps.is_empty() && layout.ops.len() > MAX_CONTROL_LEAF_OPS) {
+        if let Some(leaf) = Self::recognize_with(bytecode, cost, end, None) {
+            return Some(leaf);
+        }
+        if bytecode.upvalues.is_empty() {
             return None;
         }
+        let receivers = Self::receiver_loads(bytecode, end);
+        Self::recognize_with(bytecode, cost, end, Some(receivers)).filter(|leaf| leaf.captures)
+    }
+
+    /// Mark definitions, not capture indices. A field reads its receiver
+    /// before overwriting the destination (often the same temporary).
+    /// Track writes in scan order just like Layout::tables. This only
+    /// selects a lowering: the scan still refuses a table load after a
+    /// branch, a clobbered receiver or an unsafe numeric read at a join.
+    fn receiver_loads(bytecode: &Bytecode, end: usize) -> Vec<bool> {
+        let mut loads = vec![false; end];
+        let mut definitions = vec![None; usize::from(bytecode.max_stack)];
+        // bounded: one pass up to the first return
+        for (pc, inst) in bytecode.code[..end].iter().enumerate() {
+            #[cfg(test)]
+            tests::VISITS.set(tests::VISITS.get() + 1);
+            let opcode = inst.opcode();
+            let receiver = match opcode {
+                Instr::OP_GET_FIELD => Some(inst.b()),
+                Instr::OP_SET_FIELD => Some(inst.a()),
+                _ => None,
+            };
+            if let Some(register) = receiver
+                && let Some(load) = definitions[usize::from(register)]
+            {
+                loads[load] = true;
+            }
+            if opcode == Instr::OP_GET_UPVAL {
+                definitions[usize::from(inst.a())] = Some(pc);
+            } else if matches!(
+                opcode,
+                Instr::OP_GET_FIELD | Instr::OP_LOAD_NUM | Instr::OP_MOVE | Instr::OP_UNM
+            ) || ArithOp::decode(opcode).is_some()
+            {
+                definitions[usize::from(inst.a())] = None;
+            }
+        }
+        loads
+    }
+
+    fn recognize_with(
+        bytecode: &Bytecode,
+        cost: &CostState,
+        end: usize,
+        receiver_loads: Option<Vec<bool>>,
+    ) -> Option<Self> {
+        let mut layout = Layout {
+            receiver_loads,
+            ..Layout::default()
+        };
+        let ret_pc = layout.scan(bytecode, cost, 0, Some(end), Mode::Leaf)?;
+        if ret_pc != end {
+            return None;
+        }
+        let ret = *bytecode.code.get(ret_pc)?;
         let result = match ret.return_count() {
             // The returned register is a read: `return x` must see a number.
             RetCount::Fixed(1) => Some(layout.read(ret.a())?),
@@ -5497,9 +5503,102 @@ fn record_pass<'a>(body: &Body, leaf: &impl Fn(usize) -> &'a NumericLeaf, end: u
 
 #[cfg(test)]
 mod tests {
-    use super::{NumericLeaf, NumericLoops};
+    use std::cell::Cell;
+
+    use super::{Facts, Layout, MAX_CONTROL_LEAF_OPS, NumericLeaf, NumericLoops};
     use crate::cost_meter::CostState;
     use crate::{CostModel, Costing};
+
+    // Per test thread, including every attempt made by the recognizer.
+    std::thread_local! {
+        pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+        pub(super) static EDGES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn mixed_leaf_classifies_repeated_loads_in_linear_work() {
+        for n in [32, 512] {
+            for statement in ["x = x + t.v ", "t.v = k "] {
+                let body = statement.repeat(n);
+                let source = format!(
+                    "local k, t = 1, {{v = 2}}
+                     local function f(x) x = x + k {body} return x end
+                     return 0"
+                );
+                let chunk = crate::compiler::compile(&source, None).expect("valid uncalled leaf");
+                let child = &chunk.nested[0];
+                VISITS.set(0);
+                PROBES.set(0);
+                let plan = NumericLeaf::recognize(child, &cost()).expect("mixed numeric leaf");
+                assert!(plan.captures);
+                assert_eq!(plan.sites.len(), 1);
+                assert!(VISITS.get() <= 3 * child.code.len());
+                assert!((n..=2 * child.code.len()).contains(&PROBES.get()));
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_facts_merge_only_at_their_target() {
+        let mut layout = Layout {
+            cur: Facts::ENTRY.wrote(0).wrote(1),
+            ..Layout::default()
+        };
+        layout.forward(9);
+        layout.forward(7);
+        layout.cur = Facts::ENTRY.wrote(1).wrote(2);
+        layout.forward(9);
+        assert_eq!(layout.pending.len(), 2);
+        layout.dead = true;
+        layout.join(7).expect("the first edge reaches this pc");
+        assert_eq!(layout.cur, Facts::ENTRY.wrote(0).wrote(1));
+        layout.dead = true;
+        layout.join(9).expect("both later edges reach this pc");
+        assert_eq!(layout.cur, Facts::ENTRY.wrote(1));
+        assert!(layout.pending.is_empty());
+    }
+
+    #[test]
+    fn control_scans_stop_at_the_first_excess_operation() {
+        for n in [512, 1024] {
+            let chain = "x < 1 and ".repeat(n);
+            let condition = format!("if {chain}x < 1 then x = 2 end");
+            VISITS.set(0);
+            EDGES.set(0);
+            assert!(!leaf(&format!(
+                "local function f(x) {condition} return x end"
+            )));
+            assert_eq!(VISITS.get(), MAX_CONTROL_LEAF_OPS + 1);
+            assert_eq!(EDGES.get(), VISITS.get());
+
+            let source = format!("local x = 0 for i = 1, 3 do {condition} end return x");
+            let chunk = crate::compiler::compile(&source, None).expect("valid numeric loop");
+            VISITS.set(0);
+            EDGES.set(0);
+            assert!(NumericLoops::new(&chunk, &cost()).loops.is_empty());
+            assert_eq!(VISITS.get(), usize::from(u8::MAX) + 1);
+            assert_eq!(EDGES.get(), VISITS.get());
+        }
+    }
+
+    #[test]
+    fn first_branch_counts_the_prefix_and_fused_test_once() {
+        let prefix = "x = x + 1 ".repeat(MAX_CONTROL_LEAF_OPS - 2);
+        for (extra, accepted) in [("", true), ("x = x + 1", false)] {
+            assert_eq!(
+                leaf(&format!(
+                    "local function f(x, t) {prefix} {extra} if t.v then x = x + 1 end return x end"
+                )),
+                accepted
+            );
+        }
+        let prefix = "x = x + 1 ".repeat(MAX_CONTROL_LEAF_OPS + 1);
+        assert!(leaf(&format!("local function f(x) {prefix} return x end")));
+        assert!(!leaf(&format!(
+            "local function f(x) {prefix} if x < 1 then x = 2 end return x end"
+        )));
+    }
 
     fn cost() -> CostState {
         CostState::new(Costing::Metered(CostModel::default()))
@@ -5860,7 +5959,7 @@ mod tests {
             "local x, z = 1, 2 local function f(y) local a = y if y < 0 then a = x end return a + z end"
         ));
         // A capture used as a number beside a receiver, captured or a
-        // parameter, is a leaf: the receiver load is bound on a retry.
+        // parameter, is a leaf: each load gets its own binding.
         assert!(leaf(
             "local x, s = 1, {} local function f(y) s.c = x + y end"
         ));

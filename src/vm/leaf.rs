@@ -19,8 +19,7 @@
 //!
 //! - Anything off a leaf's success path (a missing or ill-typed argument, an
 //!   empty `math.random` interval, a `tonumber` base) declines before any side
-//!   effect, and the callback runs and raises its own error, with whatever
-//!   charge it makes first.
+//!   effect, and the callback runs and raises its own error.
 //! - A leaf whose call makes several events (`table.insert`, `table.remove`,
 //!   `table.pack`) commits only when the budget admits all of them at once,
 //!   where admitting them together is what admitting each in turn does;
@@ -45,7 +44,7 @@
 //!   is rooted beside the arguments, as the callback's push roots it.
 //! - Argument guards before the commit may set floating-point status flags
 //!   (a NaN key compare, an exact-integer conversion) that the callback,
-//!   refused at its charge first, would not have; the VM ignores status
+//!   refused at its entry poll first, would not have; the VM ignores status
 //!   flags (`fp_env`), so that is not a difference.
 //! - The computations the callbacks and leaves share live once, in the
 //!   library (`lua_std::math`).
@@ -70,26 +69,7 @@ use crate::vm::lua_val::ValKind;
 /// A standard-library function the dispatch loop executes directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Leaf {
-    Floor,
-    Ceil,
-    Sqrt,
-    Abs,
-    Deg,
-    Rad,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Exp,
-    Atan,
-    Log,
-    Atan2,
-    Fmod,
-    Min,
-    Max,
-    Modf,
-    Random,
+    Math(math::Operation),
     Type,
     RawEqual,
     RawLen,
@@ -132,123 +112,15 @@ impl State {
         let n = usize::from(num_args);
         debug_assert_eq!(self.stack.len(), idx + 1 + n);
         let arg = |state: &Self, i: usize| (i < n).then(|| state.stack[idx + 1 + i]);
-        let num = |state: &Self, i: usize| arg(state, i).and_then(|value| value.as_num());
-        // An optional numeric argument: absent or nil is `Some(None)`, a
-        // number `Some(Some(x))`, anything else `None` (the callback errors).
-        let opt_num = |state: &Self, i: usize| match arg(state, i).map(Val::kind) {
-            None | Some(ValKind::Nil) => Some(None),
-            Some(ValKind::Num(x)) => Some(Some(x)),
-            Some(_) => None,
-        };
-        // Each arm validates its arguments, then commits (poll and charge,
-        // `leaf_number`) before it computes, as the callback charges before
-        // it computes: a refused or interrupted call does no work.
-        let number = match leaf {
-            Leaf::Floor => {
-                return self.leaf_number(idx, Some(Charge::MathFloor), num(self, 0), f64::floor);
-            }
-            Leaf::Ceil => {
-                return self.leaf_number(idx, Some(Charge::MathCeil), num(self, 0), f64::ceil);
-            }
-            Leaf::Sqrt => {
-                return self.leaf_number(idx, Some(Charge::MathSqrt), num(self, 0), f64::sqrt);
-            }
-            Leaf::Abs => {
-                let x = num(self, 0);
-                let charge = x.and_then(|x| math::abs_negates(x).then_some(Charge::Negate));
-                return self.leaf_number(idx, charge, x, f64::abs);
-            }
-            Leaf::Deg => {
-                return self.leaf_number(idx, Some(Charge::MathDeg), num(self, 0), f64::to_degrees);
-            }
-            Leaf::Rad => {
-                return self.leaf_number(idx, Some(Charge::MathRad), num(self, 0), f64::to_radians);
-            }
-            Leaf::Sin => {
-                return self.leaf_number(
-                    idx,
-                    Some(Charge::MathSin),
-                    num(self, 0),
-                    crate::crmath::sin,
-                );
-            }
-            Leaf::Cos => {
-                return self.leaf_number(
-                    idx,
-                    Some(Charge::MathCos),
-                    num(self, 0),
-                    crate::crmath::cos,
-                );
-            }
-            Leaf::Tan => {
-                return self.leaf_number(
-                    idx,
-                    Some(Charge::MathTan),
-                    num(self, 0),
-                    crate::crmath::tan,
-                );
-            }
-            Leaf::Asin => {
-                let x = num(self, 0);
-                return self.leaf_number(idx, Some(Charge::MathAsin), x, crate::crmath::asin);
-            }
-            Leaf::Acos => {
-                let x = num(self, 0);
-                return self.leaf_number(idx, Some(Charge::MathAcos), x, crate::crmath::acos);
-            }
-            Leaf::Exp => {
-                return self.leaf_number(
-                    idx,
-                    Some(Charge::MathExp),
-                    num(self, 0),
-                    crate::crmath::exp,
-                );
-            }
-            Leaf::Atan => {
-                let args = num(self, 0).zip(opt_num(self, 1));
-                return self.leaf_number(idx, Some(Charge::MathAtan), args, |(y, x)| {
-                    math::atan_of(y, x)
-                });
-            }
-            Leaf::Log => {
-                let args = num(self, 0).zip(opt_num(self, 1));
-                return self.leaf_number(idx, Some(Charge::MathLog), args, |(x, base)| {
-                    math::log_of(x, base)
-                });
-            }
-            Leaf::Atan2 => {
-                let args = num(self, 0).zip(num(self, 1));
-                return self.leaf_number(idx, Some(Charge::MathAtan2), args, |(y, x)| {
-                    crate::crmath::atan2(y, x)
-                });
-            }
-            Leaf::Fmod => {
-                let args = num(self, 0).zip(num(self, 1));
-                return self.leaf_number(idx, Some(Charge::MathFmod), args, |(x, y)| x % y);
-            }
-            Leaf::Min | Leaf::Max => {
-                let step: fn(f64, f64) -> f64 = if leaf == Leaf::Min {
-                    math::min_step
-                } else {
-                    math::max_step
-                };
-                let mut result = num(self, 0);
-                // bounded: one step per argument, at most MAX_ARGUMENTS.
-                for i in 1..n {
-                    result = result.zip(num(self, i)).map(|(r, v)| step(r, v));
-                }
-                // Comparisons only: free.
-                result.map(|r| (None, r))
-            }
-            Leaf::Modf => return self.leaf_modf(idx, num(self, 0)),
-            Leaf::Random => return self.leaf_random(idx, n),
-            Leaf::Type => return self.leaf_type(idx, n),
+        match leaf {
+            Leaf::Math(op) => self.leaf_math(idx, n, op),
+            Leaf::Type => self.leaf_type(idx, n),
             Leaf::RawEqual => {
                 if n < 2 {
                     return Ok(None);
                 }
                 let equal = self.stack[idx + 1] == self.stack[idx + 2];
-                return self.leaf_free_result(idx, Val::boolean(equal));
+                self.leaf_free_result(idx, Val::boolean(equal))
             }
             Leaf::RawLen => {
                 let Some(value) = arg(self, 0) else {
@@ -266,7 +138,7 @@ impl State {
                     reason = "rawlen reports a length as a Lua number, as its callback does."
                 )]
                 let len = len as f64;
-                return self.leaf_free_result(idx, Val::num(len));
+                self.leaf_free_result(idx, Val::num(len))
             }
             Leaf::ToNumber => {
                 let Some(value) = arg(self, 0) else {
@@ -287,7 +159,7 @@ impl State {
                         .map_or(Val::NIL, Val::num),
                 };
                 self.leaf_result(idx, result)?;
-                return Ok(Some(1));
+                Ok(Some(1))
             }
             Leaf::RawGet => {
                 if n < 2 {
@@ -305,39 +177,35 @@ impl State {
                 self.check_stack_slot_at(idx + 2)?;
                 self.stack.truncate(idx);
                 self.push_unchecked(value);
-                return Ok(Some(1));
+                Ok(Some(1))
             }
-            Leaf::RawSet => return self.leaf_rawset(idx, n),
-            Leaf::Select => return self.leaf_select(idx, n),
-            Leaf::TableInsert => return self.leaf_insert(idx, n),
-            Leaf::TableRemove => return self.leaf_remove(idx, n),
-            Leaf::TablePack => return self.leaf_pack(idx, n),
-        };
-        let Some((charge, result)) = number else {
-            return Ok(None);
-        };
-        self.enter_leaf(charge)?;
-        self.leaf_result(idx, Val::num(result))?;
-        Ok(Some(1))
+            Leaf::RawSet => self.leaf_rawset(idx, n),
+            Leaf::Select => self.leaf_select(idx, n),
+            Leaf::TableInsert => self.leaf_insert(idx, n),
+            Leaf::TableRemove => self.leaf_remove(idx, n),
+            Leaf::TablePack => self.leaf_pack(idx, n),
+        }
     }
 
-    /// A number leaf whose validated arguments are `args` (`None` declines):
-    /// commit (`enter_leaf`), then compute `f(args)` and return it. Generic
-    /// over `f`, so each leaf's function is called directly.
-    #[inline(always)]
-    fn leaf_number<T>(
-        &mut self,
-        idx: usize,
-        charge: Option<Charge>,
-        args: Option<T>,
-        f: impl FnOnce(T) -> f64,
-    ) -> Result<Option<u8>> {
-        let Some(args) = args else {
-            return Ok(None);
+    fn leaf_math(&mut self, idx: usize, n: usize, op: math::Operation) -> Result<Option<u8>> {
+        use math::Failure;
+
+        let (first, second) = match op.evaluate(self, n, Self::enter_leaf) {
+            Ok(numbers) => numbers,
+            Err(Failure::Vm(error)) => return Err(error),
+            Err(Failure::Number(_) | Failure::Integer(_) | Failure::Empty | Failure::Arity) => {
+                return Ok(None);
+            }
         };
-        self.enter_leaf(charge)?;
-        self.leaf_result(idx, Val::num(f(args)))?;
-        Ok(Some(1))
+        // In particular, a refused result push leaves a random draw consumed.
+        self.leaf_result(idx, Val::num(first))?;
+        if let Some(second) = second {
+            self.check_stack_slot_at(idx + 1)?;
+            self.push_unchecked(Val::num(second));
+            Ok(Some(2))
+        } else {
+            Ok(Some(1))
+        }
     }
 
     /// A committed leaf's entry: the callback entry's interrupt poll, then
@@ -390,47 +258,6 @@ impl State {
     fn leaf_free_result(&mut self, idx: usize, value: Val) -> Result<Option<u8>> {
         self.enter_leaf(None)?;
         self.leaf_result(idx, value)?;
-        Ok(Some(1))
-    }
-
-    fn leaf_modf(&mut self, idx: usize, x: Option<f64>) -> Result<Option<u8>> {
-        let Some(x) = x else {
-            return Ok(None);
-        };
-        self.enter_leaf(Some(Charge::MathModf))?;
-        let (integral, fractional) = math::modf_of(x);
-        self.leaf_result(idx, Val::num(integral))?;
-        self.check_stack_slot_at(idx + 1)?;
-        self.push_unchecked(Val::num(fractional));
-        Ok(Some(2))
-    }
-
-    /// `math.random`: the arguments are validated before the commit, and the
-    /// draw is made before the result's slot check, as the callback does, so
-    /// a refused push leaves the stream advanced exactly as there.
-    fn leaf_random(&mut self, idx: usize, n: usize) -> Result<Option<u8>> {
-        let integer = |state: &Self, i: usize| match state.stack[idx + 1 + i].kind() {
-            ValKind::Num(x) => exact_i64(x),
-            _ => None,
-        };
-        let range = match n {
-            0 => None,
-            1 => match integer(self, 0) {
-                Some(high) if high >= 1 => Some((1, high)),
-                _ => return Ok(None),
-            },
-            2 => match (integer(self, 0), integer(self, 1)) {
-                (Some(low), Some(high)) if low <= high => Some((low, high)),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        self.enter_leaf(Some(Charge::MathRandom))?;
-        let result = match range {
-            None => self.rng.random_f64(),
-            Some((low, high)) => math::draw_range(self, low, high)?,
-        };
-        self.leaf_result(idx, Val::num(result))?;
         Ok(Some(1))
     }
 

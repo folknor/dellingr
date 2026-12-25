@@ -1,4 +1,4 @@
-use super::super::error::{Error, InternalFault, TypeError};
+use super::super::error::{ArgumentOrigin, Error, InternalFault, TypeError};
 use super::Result;
 use super::RustFnId;
 use super::State;
@@ -92,10 +92,9 @@ impl State {
         Ok(())
     }
 
-    /// The generic-for step for `next` and the `ipairs` iterator, done in
-    /// the dispatch loop: whether it wrote the loop variables, and for an
-    /// `ipairs` step that it advanced the index, or `Declined` when the step
-    /// needs the iterator call (`instr_tfor_call`). It recognizes the catalog
+    /// A fast generic-for step writes the free `next` results or returns
+    /// pending `ipairs` results for delivery after admission. A declined
+    /// step needs the iterator call. This recognizes the catalog
     /// entries of `next` and the `ipairs` iterator, the same identity `Val`
     /// equality and snapshot naming use. The fast paths are semantically
     /// transparent: each does what its entry's function does. They invoke
@@ -129,9 +128,13 @@ impl State {
             };
         }
         if f == crate::lua_std::IPAIRS_ITER
-            && self.instr_tfor_call_ipairs(base, state, control, num_vars)
+            && let (Some(table), Some(index)) = (state.as_table_ptr(), control.as_num())
         {
-            return FastStep::Advanced;
+            return match self.ipairs_step(table, index) {
+                IpairsStep::Yield(key, value) => FastStep::Ipairs(Val::num(key), value),
+                IpairsStep::Exhausted => FastStep::Ipairs(Val::NIL, Val::NIL),
+                IpairsStep::Fallback => FastStep::Declined,
+            };
         }
         FastStep::Declined
     }
@@ -207,12 +210,12 @@ impl State {
         base: usize,
         num_vars: u8,
         first: Val,
-        second: Option<Val>,
+        second: Val,
     ) {
         for i in 0..num_vars as usize {
             self.stack[base + 3 + i] = match i {
                 0 => first,
-                1 => second.unwrap_or(Val::NIL),
+                1 => second,
                 _ => Val::NIL,
             };
         }
@@ -246,32 +249,12 @@ impl State {
                         index,
                     });
                 }
-                self.write_tfor_results(base, num_vars, key, Some(value));
+                self.write_tfor_results(base, num_vars, key, value);
             }
             super::table::TableNextWithIndex::End => {
-                self.write_tfor_results(base, num_vars, Val::NIL, None);
+                self.write_tfor_results(base, num_vars, Val::NIL, Val::NIL);
             }
             super::table::TableNextWithIndex::InvalidKey => return false,
-        }
-        true
-    }
-
-    pub(super) fn instr_tfor_call_ipairs(
-        &mut self,
-        base: usize,
-        state: Val,
-        control: Val,
-        num_vars: u8,
-    ) -> bool {
-        let (Some(old_index), Some(table)) = (control.as_num(), state.as_table_ptr()) else {
-            return false;
-        };
-        match self.ipairs_step(table, old_index) {
-            IpairsStep::Yield(key, value) => {
-                self.write_tfor_results(base, num_vars, Val::num(key), Some(value));
-            }
-            IpairsStep::Exhausted => self.write_tfor_results(base, num_vars, Val::NIL, None),
-            IpairsStep::Fallback => return false,
         }
         true
     }
@@ -313,7 +296,7 @@ impl State {
         self.push_unchecked(control);
         let num_ret_reported = crate::native_call!(
             "instr_tfor_call_rust_fn->invoke_rust_fn",
-            self.invoke_rust_fn(f, call_base, false, ())
+            self.invoke_rust_fn(f, call_base, ArgumentOrigin::direct(false), ())
         )?;
         // The callback's results are at `call_base`, in slots it pushed.
         self.take_tfor_results(base, num_vars, call_base, usize::from(num_ret_reported));
@@ -322,15 +305,13 @@ impl State {
 }
 
 /// What `State::tfor_fast_step` did.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FastStep {
     /// The step needs the iterator call.
     Declined,
     /// A `next` step wrote the loop variables.
     Stepped,
-    /// An `ipairs` step advanced the index (one `Add`, the caller's to
-    /// charge) and wrote the loop variables.
-    Advanced,
+    /// Pending key and value, both nil on exhaustion. Both outcomes cost one Add.
+    Ipairs(Val, Val),
 }
 
 /// What one `ipairs` step does without its callback (`State::ipairs_step`).

@@ -4,10 +4,11 @@
 //! the reachable table/closure/upvalue/string graph, the RNG stream, and the
 //! costing with its counters - to a versioned deterministic binary blob; [`State::load_state`]
 //! rebuilds an equivalent [`State`] in the same binary. It is a *data snapshot,
-//! not a continuation*: a save is only valid while the VM is quiescent (no Lua
-//! or Rust call in flight), so there is no call stack, program counter, open
-//! upvalue, or vararg base to capture - the host re-drives its scripts after a
-//! load. Anchors, callbacks, and host user-data are host-owned and not saved.
+//! not a continuation*: saving requires an empty value stack, no suspended
+//! environment and no Lua or Rust call in flight. There is no call stack,
+//! program counter, open upvalue, or vararg base to capture. The host
+//! re-drives its scripts after a load. Anchors, callbacks, and host user-data
+//! are host-owned and not saved.
 //!
 //! Load-bearing decisions:
 //!
@@ -36,7 +37,7 @@
 //! - **Every environment table is persisted whole, by one rule.** The global
 //!   table (permanent token `_G`, a raw State has one too) and each
 //!   environment table save every slot, tombstones included, their
-//!   metatable and the pins sealing recorded; `GlobalEnv::restore` restores
+//!   metatable and their pin history. `GlobalEnv::restore` restores
 //!   each by the same rule (`restore_environment_table`): the save is
 //!   authoritative for every key it holds, and load setup contributes only
 //!   string keys it mentions nowhere. Environment tables therefore keep the
@@ -45,8 +46,9 @@
 //!   `EnvObj`/`Fn` token; a *shadow* (`print = ...`, `math.floor = ...`) is
 //!   preserved as the user's value. A later build adding `math.foo` does not
 //!   corrupt old saves: setup contributes the unmentioned key. A build that
-//!   drops a stock function cannot load a save naming it, as for any other
-//!   registered function id. An earlier design saved library tables as
+//!   drops a stock function cannot load a saved value referencing its id.
+//!   A rendered identity alone can be retired without resolving the id.
+//!   An earlier design saved library tables as
 //!   deltas against the freshly opened library and let setup values win for
 //!   unchanged keys; whether a setup value survived then depended on
 //!   unrelated edits to the same table (any slot change wrote every slot),
@@ -400,7 +402,7 @@ struct SavedEnvRecord {
     token: String,
     /// Always the `Table` variant (the verifier rejects anything else).
     table: SavedObject,
-    /// String ids, empty unless sealed (`EnvTable::pins`).
+    /// String ids for this role, including retired tables (`EnvTable::pins`).
     pins: Vec<SavedVal>,
 }
 
@@ -841,7 +843,7 @@ pub(super) fn save_coverage(root: &GcRoot<'_>) -> SaveCoverage {
     match root {
         // Globals: the global table and every environment table, each
         // encoded whole: every slot in physical order (tombstones included),
-        // its metatable and its seal pins (`encode_globals`,
+        // its metatable and its pin history (`encode_globals`,
         // `encode_env_tables`), environment tables under a token for their
         // identity. StringMetatable: the string metatable is an environment
         // table, so it is encoded with them.
@@ -1550,10 +1552,11 @@ fn saved_bytecode_node(bc: &Bytecode, nested: Vec<u32>) -> SavedBytecode {
 impl State {
     /// Snapshot persistent script state.
     ///
-    /// The VM must be quiescent: no Lua/Rust call can be in flight. Anchors are
-    /// process-local and are not serialized, but their count is returned in
-    /// [`SaveDiagnostics`]. Values reachable only through anchors are omitted;
-    /// anchor presence does not make saving fail.
+    /// Saving requires an empty value stack, no suspended environment and
+    /// no Lua or Rust call in flight. Otherwise it returns
+    /// [`SaveError::NotQuiescent`]. Anchors are process-local and omitted
+    /// along with values reachable only through them. [`SaveDiagnostics`]
+    /// reports their count. Anchor presence does not make saving fail.
     ///
     /// A poisoned State (see [`State::is_poisoned`]) is refused with
     /// [`SaveError::StatePoisoned`], and an unsupported floating-point

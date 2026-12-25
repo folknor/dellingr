@@ -1,12 +1,15 @@
 //! CORE-MATH's `dint64_t`: a 128-bit significand `hi:lo` with a binary
-//! exponent and a sign, representing `(-1)^sgn * (hi:lo / 2^127) * 2^ex`
-//! (normalised values have the top bit of `hi` set).
+//! exponent and a sign. In `log`, `log10` and `pow` it represents
+//! `(-1)^sgn * (hi:lo / 2^127) * 2^ex`
+//! (normalised values have the top bit of `hi` set). Tangent divides by
+//! 2^128 instead, so the same value has an exponent one higher.
 //!
 //! Upstream carries several copies of the arithmetic on this type whose
 //! rounding behaviour differs; each port uses the copy its source used, so
 //! the operations live in per-source modules ([`v1`] for `log`/`log10`,
-//! [`v2`] for `pow`, `cos` and `tan`). Unsigned arithmetic wraps exactly as C
-//! unsigned arithmetic does.
+//! [`v2`] for `pow`). Tangent shares only [`v2::add_dint`], which depends
+//! on exponent differences, and uses its own products and conversions in
+//! `trig_dint`. Unsigned arithmetic wraps exactly as C unsigned arithmetic does.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Dint {

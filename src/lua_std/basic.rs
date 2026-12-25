@@ -95,7 +95,7 @@ pub(crate) fn base_ipairs(state: &mut State) -> Result<u8> {
 
 /// The key the `ipairs` iterator visits after `control`, or `None` when the
 /// control is not a valid position. The one rule for the iterator callback and
-/// the generic-for fast path (`State::instr_tfor_call_ipairs`), which bails to
+/// the generic-for fast path (`State::ipairs_step`), which bails to
 /// the callback on `None` so the callback raises the error.
 ///
 /// A control must be an exact integer (a fractional control would visit

@@ -14,16 +14,13 @@
 //! those bits: `string.format` and `tostring` both canonicalise NaN to an
 //! unsigned `nan`, and `%q` prints `(0/0)`.
 
-use super::{
-    MATH_LIBRARY_CAPACITY, arg_integer, check_number_named, check_optional_type_named,
-    check_type_named,
-};
-use crate::LuaType;
-use crate::Result;
-use crate::State;
+use super::{MATH_LIBRARY_CAPACITY, check_number_named};
 use crate::cost_model::Charge;
 use crate::crmath;
-use crate::error::{ArgDetail, ErrorKind, LibraryError, LibraryFunction};
+use crate::error::{ArgDetail, Error, LibraryError, LibraryFunction};
+use crate::numeral::exact_i64;
+use crate::vm::Val;
+use crate::{Result, State};
 use std::f64::consts::PI;
 
 // Every math function but three charges one unit per call under its own
@@ -32,7 +29,7 @@ use std::f64::consts::PI;
 // when `abs` negates; comparisons, which are free), so they cost what the
 // same operations spelled with operators cost. The charges are registered in
 // `crate::cost_model` (units measured here, the weight from the registry).
-// No function here does work proportional to its inputs.
+// Only min and max visit a variable number of arguments.
 // Keep registration order stable: it determines table iteration order and
 // snapshot baselines.
 // The constants follow the functions in the math table; keep their order stable.
@@ -43,280 +40,227 @@ pub(super) const MATH_CONSTANTS: &[(&str, f64)] = &[
     ("huge", f64::INFINITY),
 ];
 
-// Each entry is named by its full catalog id; the `math` table key is the part
-// after `math.` (`lua_std::CatalogSegment`).
-pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
-    // math.sin(x) - costs 1
-    ("math.sin", |state| {
-        state.charge(Charge::MathSin, 1)?;
-        let x = check_number_named(state, 1, "sin")?;
-        state.set_top(0)?;
-        state.push_number(crmath::sin(x))?;
-        Ok(1)
-    }),
-    // math.cos(x) - costs 1
-    ("math.cos", |state| {
-        state.charge(Charge::MathCos, 1)?;
-        let x = check_number_named(state, 1, "cos")?;
-        state.set_top(0)?;
-        state.push_number(crmath::cos(x))?;
-        Ok(1)
-    }),
-    // math.atan2(y, x) - costs 1
-    ("math.atan2", |state| {
-        state.charge(Charge::MathAtan2, 1)?;
-        check_type_named(state, 1, LuaType::Number, "atan2")?;
-        check_type_named(state, 2, LuaType::Number, "atan2")?;
-        let y = state.to_number(1)?;
-        let x = state.to_number(2)?;
-        state.set_top(0)?;
-        state.push_number(crmath::atan2(y, x))?;
-        Ok(1)
-    }),
-    // math.sqrt(x) - costs 1
-    ("math.sqrt", |state| {
-        state.charge(Charge::MathSqrt, 1)?;
-        let x = check_number_named(state, 1, "sqrt")?;
-        state.set_top(0)?;
-        state.push_number(x.sqrt())?;
-        Ok(1)
-    }),
-    // math.abs(x) - one `Negate` when it negates (the sign bit is set: a
-    // negative number or -0), else free, as `x < 0 and -x or x` pays for
-    // its negation only when it takes it
-    ("math.abs", |state| {
-        let x = check_number_named(state, 1, "abs")?;
-        if abs_negates(x) {
-            state.charge(Charge::Negate, 1)?;
+// The callback and its leaf identify the same operation by construction.
+// Both arrays are in catalog order, including for snapshots.
+macro_rules! math_functions {
+    ($($op:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Operation {
+            $($op),+
         }
-        state.set_top(0)?;
-        state.push_number(x.abs())?;
-        Ok(1)
-    }),
-    // math.min(...) - free, a comparison per argument; returns the minimum
-    ("math.min", |state| {
-        let n = state.top_isize();
-        let mut result = check_number_named(state, 1, "min")?;
-        // bounded: one step per argument, at most MAX_ARGUMENTS.
-        for i in 2..=n {
-            result = min_step(result, check_number_named(state, i, "min")?);
-        }
-        state.set_top(0)?;
-        state.push_number(result)?;
-        Ok(1)
-    }),
-    // math.max(...) - free, a comparison per argument; returns the maximum
-    ("math.max", |state| {
-        let n = state.top_isize();
-        let mut result = check_number_named(state, 1, "max")?;
-        // bounded: one step per argument, at most MAX_ARGUMENTS.
-        for i in 2..=n {
-            result = max_step(result, check_number_named(state, i, "max")?);
-        }
-        state.set_top(0)?;
-        state.push_number(result)?;
-        Ok(1)
-    }),
-    // math.floor(x) - costs 1
-    ("math.floor", |state| {
-        state.charge(Charge::MathFloor, 1)?;
-        let x = check_number_named(state, 1, "floor")?;
-        state.set_top(0)?;
-        state.push_number(x.floor())?;
-        Ok(1)
-    }),
-    // math.ceil(x) - costs 1
-    ("math.ceil", |state| {
-        state.charge(Charge::MathCeil, 1)?;
-        let x = check_number_named(state, 1, "ceil")?;
-        state.set_top(0)?;
-        state.push_number(x.ceil())?;
-        Ok(1)
-    }),
-    // math.random() / math.random(n) / math.random(m, n) - costs 1
-    ("math.random", |state| {
-        state.charge(Charge::MathRandom, 1)?;
-        let num_args = state.get_top();
 
-        let result = match num_args {
-            0 => {
-                // math.random() - returns [0, 1)
-                state.rng.random_f64()
-            }
-            1 => {
-                // math.random(n) - returns integer in [1, n]
-                let n = arg_integer(state, 1, "random")?;
-                if n < 1 {
-                    return Err(state.error(ErrorKind::argument_detail(
-                        1,
-                        "random",
-                        ArgDetail::IntervalEmpty,
-                    )));
-                }
-                draw_range(state, 1, n)?
-            }
-            2 => {
-                // math.random(m, n) - returns integer in [m, n]
-                let m = arg_integer(state, 1, "random")?;
-                let n = arg_integer(state, 2, "random")?;
-                if m > n {
-                    // Argument #1 is deliberate and matches 5.4; only 5.2
-                    // blames #2. Reading this against 5.2 makes it look like
-                    // an off-by-one, so it has been "found" as a bug before -
-                    // verified against both interpreters, and changing it to
-                    // #2 would introduce a divergence rather than fix one.
-                    return Err(state.error(ErrorKind::argument_detail(
-                        1,
-                        "random",
-                        ArgDetail::IntervalEmpty,
-                    )));
-                }
-                // Dellingr numbers are f64, so integer draws outside +-2^53
-                // can round. Rejection removes bias from the i64 draw, but
-                // the rounded f64 results need not be uniform.
-                // It cannot leave [m, n]: both bounds came in as f64 (and
-                // `arg_integer` rejects 2^63), so they are representable, and
-                // round-to-nearest is monotonic. The i64 draw itself is
-                // unbiased (rejection sampling in `VmRng::random_range_i64`).
-                // Each rejected draw is an interrupt safepoint; see
-                // `VmRng::random_range_i64`.
-                draw_range(state, m, n)?
-            }
-            _ => {
-                return Err(state.library_error(LibraryError::WrongNumberOfArguments {
-                    function: LibraryFunction::Random,
-                }));
-            }
-        };
+        pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
+            $((concat!("math.", $name), |state| callback(state, Operation::$op, $name))),+
+        ];
 
-        state.set_top(0)?;
-        state.push_number(result)?;
-        Ok(1)
-    }),
-    // math.tan(x) - costs 1
-    ("math.tan", |state| {
-        state.charge(Charge::MathTan, 1)?;
-        let x = check_number_named(state, 1, "tan")?;
-        state.set_top(0)?;
-        state.push_number(crmath::tan(x))?;
-        Ok(1)
-    }),
-    // math.acos(x) - costs 1
-    ("math.acos", |state| {
-        state.charge(Charge::MathAcos, 1)?;
-        let x = check_number_named(state, 1, "acos")?;
-        state.set_top(0)?;
-        state.push_number(crmath::acos(x))?;
-        Ok(1)
-    }),
-    // math.asin(x) - costs 1
-    ("math.asin", |state| {
-        state.charge(Charge::MathAsin, 1)?;
-        let x = check_number_named(state, 1, "asin")?;
-        state.set_top(0)?;
-        state.push_number(crmath::asin(x))?;
-        Ok(1)
-    }),
-    // math.atan(y [, x]) - Lua 5.3+ style - costs 1
-    // With one arg: returns atan(y)
-    // With two args: returns atan2(y, x)
-    ("math.atan", |state| {
-        state.charge(Charge::MathAtan, 1)?;
-        let y = check_number_named(state, 1, "atan")?;
-        let x = if check_optional_type_named(state, 2, LuaType::Number, "atan")? {
-            Some(state.to_number(2)?)
-        } else {
-            None
-        };
-        let result = atan_of(y, x);
-        state.set_top(0)?;
-        state.push_number(result)?;
-        Ok(1)
-    }),
-    // math.deg(x) - radians to degrees - costs 1
-    ("math.deg", |state| {
-        state.charge(Charge::MathDeg, 1)?;
-        let x = check_number_named(state, 1, "deg")?;
-        state.set_top(0)?;
-        state.push_number(x.to_degrees())?;
-        Ok(1)
-    }),
-    // math.rad(x) - degrees to radians - costs 1
-    ("math.rad", |state| {
-        state.charge(Charge::MathRad, 1)?;
-        let x = check_number_named(state, 1, "rad")?;
-        state.set_top(0)?;
-        state.push_number(x.to_radians())?;
-        Ok(1)
-    }),
-    // math.exp(x) - e^x - costs 1
-    ("math.exp", |state| {
-        state.charge(Charge::MathExp, 1)?;
-        let x = check_number_named(state, 1, "exp")?;
-        state.set_top(0)?;
-        state.push_number(crmath::exp(x))?;
-        Ok(1)
-    }),
-    // math.log(x [, base]) - natural log, or log with base - costs 1
-    ("math.log", |state| {
-        state.charge(Charge::MathLog, 1)?;
-        let x = check_number_named(state, 1, "log")?;
-        let base = if check_optional_type_named(state, 2, LuaType::Number, "log")? {
-            Some(state.to_number(2)?)
-        } else {
-            None
-        };
-        let result = log_of(x, base);
-        state.set_top(0)?;
-        state.push_number(result)?;
-        Ok(1)
-    }),
-    // math.fmod(x, y) - float modulo (same sign as x) - costs 1
-    ("math.fmod", |state| {
-        state.charge(Charge::MathFmod, 1)?;
-        check_type_named(state, 1, LuaType::Number, "fmod")?;
-        check_type_named(state, 2, LuaType::Number, "fmod")?;
-        let x = state.to_number(1)?;
-        let y = state.to_number(2)?;
-        state.set_top(0)?;
-        state.push_number(x % y)?;
-        Ok(1)
-    }),
-    // math.modf(x) - returns integer and fractional parts - costs 1
-    ("math.modf", |state| {
-        state.charge(Charge::MathModf, 1)?;
-        let x = check_number_named(state, 1, "modf")?;
-        let (integral, fractional) = modf_of(x);
-        state.set_top(0)?;
-        state.push_number(integral)?;
-        state.push_number(fractional)?;
+        pub(super) const OPERATIONS: &[Operation] = &[$(Operation::$op),+];
+    };
+}
+
+math_functions! {
+    Sin => "sin",
+    Cos => "cos",
+    Atan2 => "atan2",
+    Sqrt => "sqrt",
+    Abs => "abs",
+    Min => "min",
+    Max => "max",
+    Floor => "floor",
+    Ceil => "ceil",
+    Random => "random",
+    Tan => "tan",
+    Acos => "acos",
+    Asin => "asin",
+    Atan => "atan",
+    Deg => "deg",
+    Rad => "rad",
+    Exp => "exp",
+    Log => "log",
+    Fmod => "fmod",
+    Modf => "modf",
+}
+
+/// Only validation failures may decline a leaf. Once admission starts,
+/// propagate the VM error without retrying the call.
+pub(crate) enum Failure {
+    Number(usize),
+    Integer(usize),
+    Empty,
+    Arity,
+    Vm(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Vm(error)
+    }
+}
+
+impl Failure {
+    fn diagnostic(self, state: &mut State, name: &str) -> Error {
+        let position =
+            |index: usize| isize::try_from(index + 1).expect("argument indices fit in isize");
+        match self {
+            // Repeat the failed read through the check that owns its error.
+            Self::Number(index) => check_number_named(state, position(index), name)
+                .expect_err("evaluate found no number at this position"),
+            Self::Integer(index) => {
+                super::argument_error(state, position(index), name, ArgDetail::NoInteger)
+            }
+            // Both empty intervals blame the first argument, including random(m, n).
+            Self::Empty => super::argument_error(state, 1, name, ArgDetail::IntervalEmpty),
+            Self::Arity => state.library_error(LibraryError::WrongNumberOfArguments {
+                function: LibraryFunction::Random,
+            }),
+            Self::Vm(error) => error,
+        }
+    }
+}
+
+fn callback(state: &mut State, op: Operation, name: &str) -> Result<u8> {
+    // invoke_rust_fn already polled at entry.
+    state.check_usable()?;
+    let n = state.get_top();
+    let (first, second) = op
+        .evaluate(state, n, |state, charge| match charge {
+            Some(charge) => state.charge(charge, 1),
+            None => Ok(()),
+        })
+        .map_err(|failure| failure.diagnostic(state, name))?;
+    state.set_top(0)?;
+    state.push_number(first)?;
+    if let Some(second) = second {
+        state.push_number(second)?;
         Ok(2)
-    }),
-];
+    } else {
+        Ok(1)
+    }
+}
 
-// The computations below are shared by the callbacks above and by the
-// dispatch loop's direct execution of library leaves (`vm/leaf.rs`), so the
-// two paths cannot drift apart.
+fn number(args: &[Val], index: usize) -> std::result::Result<f64, Failure> {
+    args.get(index)
+        .and_then(Val::as_num)
+        .ok_or(Failure::Number(index))
+}
 
-/// Whether `math.abs(x)` negates: the sign bit is set (a negative number,
-/// -0, or a NaN carrying it), so the result's bits differ from `x`'s. The
-/// callback and the leaf charge one `Negate` exactly then.
-pub(crate) fn abs_negates(x: f64) -> bool {
-    x.is_sign_negative()
+fn random_range(args: &[Val]) -> std::result::Result<Option<(i64, i64)>, Failure> {
+    let integer = |index| {
+        let x = number(args, index)?;
+        exact_i64(x).ok_or(Failure::Integer(index))
+    };
+    let (low, high) = match args.len() {
+        0 => return Ok(None),
+        1 => (1, integer(0)?),
+        2 => (integer(0)?, integer(1)?),
+        _ => return Err(Failure::Arity),
+    };
+    if low > high {
+        return Err(Failure::Empty);
+    }
+    Ok(Some((low, high)))
+}
+
+impl Operation {
+    /// Both call windows end with the actual arguments. Validate before
+    /// admission even at zero fuel, then compute before checking result slots.
+    pub(crate) fn evaluate(
+        self,
+        state: &mut State,
+        n: usize,
+        admit: impl Fn(&mut State, Option<Charge>) -> Result<()>,
+    ) -> std::result::Result<(f64, Option<f64>), Failure> {
+        let args = &state.stack[state.stack.len() - n..];
+        if self == Self::Random {
+            let range = random_range(args)?;
+            admit(state, Some(Charge::MathRandom))?;
+            let draw = match range {
+                None => state.rng.random_f64(),
+                Some((low, high)) => draw_range(state, low, high)?,
+            };
+            return Ok((draw, None));
+        }
+
+        let x = number(args, 0)?;
+        let unary = |state: &mut State, charge, f: fn(f64) -> f64| {
+            admit(state, Some(charge))?;
+            Ok::<_, Error>(f(x))
+        };
+        let result = match self {
+            Self::Sin => unary(state, Charge::MathSin, crmath::sin)?,
+            Self::Cos => unary(state, Charge::MathCos, crmath::cos)?,
+            Self::Sqrt => unary(state, Charge::MathSqrt, f64::sqrt)?,
+            Self::Floor => unary(state, Charge::MathFloor, f64::floor)?,
+            Self::Ceil => unary(state, Charge::MathCeil, f64::ceil)?,
+            Self::Tan => unary(state, Charge::MathTan, crmath::tan)?,
+            Self::Acos => unary(state, Charge::MathAcos, crmath::acos)?,
+            Self::Asin => unary(state, Charge::MathAsin, crmath::asin)?,
+            Self::Deg => unary(state, Charge::MathDeg, f64::to_degrees)?,
+            Self::Rad => unary(state, Charge::MathRad, f64::to_radians)?,
+            Self::Exp => unary(state, Charge::MathExp, crmath::exp)?,
+            Self::Abs => {
+                admit(state, x.is_sign_negative().then_some(Charge::Negate))?;
+                x.abs()
+            }
+            Self::Min | Self::Max => {
+                let mut result = x;
+                // bounded: one step per argument, at most MAX_ARGUMENTS.
+                for i in 1..n {
+                    let v = number(args, i)?;
+                    result = if self == Self::Min {
+                        min_step(result, v)
+                    } else {
+                        max_step(result, v)
+                    };
+                }
+                admit(state, None)?;
+                result
+            }
+            Self::Atan | Self::Log => {
+                let y = match args.get(1) {
+                    Some(v) if !v.is_nil() => Some(number(args, 1)?),
+                    _ => None,
+                };
+                if self == Self::Atan {
+                    admit(state, Some(Charge::MathAtan))?;
+                    atan_of(x, y)
+                } else {
+                    admit(state, Some(Charge::MathLog))?;
+                    log_of(x, y)
+                }
+            }
+            Self::Atan2 | Self::Fmod => {
+                let y = number(args, 1)?;
+                if self == Self::Atan2 {
+                    admit(state, Some(Charge::MathAtan2))?;
+                    crmath::atan2(x, y)
+                } else {
+                    admit(state, Some(Charge::MathFmod))?;
+                    x % y
+                }
+            }
+            Self::Modf => {
+                admit(state, Some(Charge::MathModf))?;
+                let (integral, fractional) = modf_of(x);
+                return Ok((integral, Some(fractional)));
+            }
+            Self::Random => unreachable!("random accepts zero arguments and was handled first"),
+        };
+        Ok((result, None))
+    }
 }
 
 /// One step of `math.min`: the running minimum after seeing `v`.
-pub(crate) fn min_step(result: f64, v: f64) -> f64 {
+fn min_step(result: f64, v: f64) -> f64 {
     if v < result { v } else { result }
 }
 
 /// One step of `math.max`: the running maximum after seeing `v`.
-pub(crate) fn max_step(result: f64, v: f64) -> f64 {
+fn max_step(result: f64, v: f64) -> f64 {
     if v > result { v } else { result }
 }
 
 /// `math.atan(y [, x])`.
-pub(crate) fn atan_of(y: f64, x: Option<f64>) -> f64 {
+fn atan_of(y: f64, x: Option<f64>) -> f64 {
     match x {
         Some(x) => crmath::atan2(y, x),
         None => crmath::atan(y),
@@ -324,7 +268,7 @@ pub(crate) fn atan_of(y: f64, x: Option<f64>) -> f64 {
 }
 
 /// `math.log(x [, base])`.
-pub(crate) fn log_of(x: f64, base: Option<f64>) -> f64 {
+fn log_of(x: f64, base: Option<f64>) -> f64 {
     let Some(base) = base else {
         return crmath::ln(x);
     };
@@ -349,7 +293,7 @@ pub(crate) fn log_of(x: f64, base: Option<f64>) -> f64 {
 
 /// `math.modf(x)`: the integral part and the fraction, 0 when they are equal
 /// (so an infinity has a zero fraction).
-pub(crate) fn modf_of(x: f64) -> (f64, f64) {
+fn modf_of(x: f64) -> (f64, f64) {
     let integral = x.trunc();
     let fractional = if matches!(x.partial_cmp(&integral), Some(std::cmp::Ordering::Equal)) {
         0.0
@@ -362,10 +306,12 @@ pub(crate) fn modf_of(x: f64) -> (f64, f64) {
 /// An integer `math.random` draw in `[m, n]` (`m <= n`). Each rejected draw
 /// is an interrupt safepoint; an interrupted draw leaves the stream unmoved
 /// (`VmRng::random_range_i64`).
-pub(crate) fn draw_range(state: &mut State, m: i64, n: i64) -> Result<f64> {
+fn draw_range(state: &mut State, m: i64, n: i64) -> Result<f64> {
     let flag = state.heap.interrupt().flag();
     match state.rng.random_range_i64(m, n, flag) {
-        // Dellingr numbers are f64, so draws outside +-2^53 can round.
+        // The i64 draw is unbiased. Beyond +-2^53 its f64 rounding can
+        // skew the distribution, but cannot leave the interval: both
+        // bounds came from f64 and round-to-nearest is monotonic.
         Some(v) => Ok(v as f64),
         None => Err(state.interrupted_error()),
     }

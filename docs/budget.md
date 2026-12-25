@@ -68,10 +68,10 @@ Each event is one `Charge`, weight 1 under the default model:
 
 Library functions with no primitive spelling have a published price of their
 own: one unit per call of `find`, `match`, `gmatch` (at creation) and
-`gsub`, one per input byte of `upper`, `lower` and `reverse`, one per call
-of each math function but `abs`, `min` and
-`max`, of `%q` quoting a string (`FormatQuote`), and `table.sort`'s length up
-front. "Native charges" lists each function's events.
+`gsub`, one per input byte of `upper`, `lower` and `reverse`, one per valid call
+of each math function but `abs`, `min` and `max`, one per `%q` quoting a
+string (`FormatQuote`), and `table.sort`'s length up front. "Native charges"
+lists each function's events.
 
 Free: reads, moves, comparisons (string `<` and `==` included), `#`,
 `select("#", ...)`, calls, control flow, `tostring` and `%s` of a string,
@@ -399,7 +399,12 @@ its negation only when it takes it; `min` and `max` only compare and are
 free; every other function (`acos`, `asin`, `atan`, `atan2`, `ceil`, `cos`,
 `deg`, `exp`, `floor`, `fmod`, `log`, `modf`, `rad`, `random`, `sin`,
 `sqrt`, `tan`) charges its own published unit per call. Its arguments are
-validated first, so an argument error costs nothing.
+validated first, so the function charges nothing for an argument error, even
+when the budget is spent. For example, `math.random(0)` reports an empty
+interval and leaves the random stream untouched. A valid draw is charged
+before it advances the stream. Numeric domain results such as a NaN from
+`math.sqrt(-1)` still incur the function's charge. Evaluating argument
+expressions costs the usual events in all cases.
 
 String library (the rule and its reasoning are under "String costs" above).
 A number argument pays one `NumberToText` when it is rendered:

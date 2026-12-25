@@ -40,40 +40,6 @@ Two related limitations have different contracts.
 
 **Measurement blind spot.** The record script sums the callback results but the outer loop discards the sums and prints a constant success line. The invoke fixtures do verify the sum. Give a new record scenario a checked aggregate, field writeback checksum and post-error prefix checks. The existing harness and functions are enough to demonstrate the path, not the game-wide share of time.
 
-## TOOL-002 - Snapshot save skips the fixture's verifier and compares only endpoints
-
-Scopes: `tooling`; in the performance hunt, `snapshot`.
-
-### Account from `tooling`
-
-The module contract in `src/bin/dellingr-bench.rs` says the driver calls the optional verifier and a verifier error fails the run. Both registered snapshot_save files define one. `scenario_loop` returns `snapshot_save_loop` directly. That function never calls `run_verify`. A saveable fixture with `count = 2` and `function verify() error("bad graph") end` still gets a true verdict. The unit test named `snapshot_scenario_drivers_run_and_verify` tries a failing verifier only for load.
-
-There is a second independent gap. The files say every save of the unchanged State must be byte-identical. Only the first and last buffers survive to the comparison. For three saves A, B, A the run passes, even if B was empty. The same hole exists for the interior of the registered 20 and 2000 saves. Compare every result with a retained reference and run the verifier outside the measured work. The fixture describes the restored graph, so checking a round trip of the saved bytes would also catch a consistently wrong encoding. For load, remember before saving whether verification is required. Looking up an optional verifier only on the restored State silently accepts a restore that loses the verifier itself.
-
-### Account from `snapshot` (performance hunt)
-
-**The benchmark has a coverage gap.** The save driver reports a repeated-save mismatch only if first and last differ. The load driver does not exercise sibling isolation, mutation, per-restore callback execution or large closure populations. These are test and measurement observations, not VM bugs.
-
-## TOOL-003 - WARM reports different work from measured_us
-
-Scope: `tooling`.
-
-`brokkr.d/host.lua` explicitly recommends either the WARM phase or measured_us for attributing a change to the operation itself. `run_scenario` puts the markers around all of `scenario_loop`. Each arm starts and stops its own clock inside that interval. For example:
-
-* many_chunks includes compiling, loading and executing 1000 programs, a settling collection and the Lua verifier in WARM. Only the following collections count towards measured_us. The small profile requests only 200 collections after that same 1000-program build.
-* snapshot_load includes a full collection, making the input save, verifying the last restored State and dropping it. The timer excludes all of those. snapshot_save includes the preliminary collection and final comparison in WARM.
-* compile includes copying the generated source in WARM. The invoke forms include anchoring, stack checks and validation.
-
-The SETUP duration likewise ends before driver-specific preparation. A compilation change can appear in the GC phase and a save change in the load phase. Whole-process walls still mean what the drivers say. The historical wall comparisons in `reference/performance.md` do not become loop-only measurements through division by count.
-
-Split each driver into preparation, timed work and validation. Have one shared timing function own both markers and the clock, with FIFO writes outside the clock. Test event order with an in-memory marker sink. The process-wide hotpath guard also includes preparation and validation, so its distribution needs separate interpretation even after correcting the markers.
-
-## TOOL-004 - Snapshot load times count loads and count minus one drops
-
-Scope: `tooling`.
-
-`ScenarioKind::SnapshotLoad` and both snapshot_load fixtures say each restored State is dropped with teardown included. The assignment to `restored` drops only its predecessor, after constructing the next State. The final State lives past `start.elapsed()`. At count one there is no timed teardown. At the small scale there are 19 for 20 loads. Two restored heaps coexist during replacement. The outer wall includes the last drop. Drop each result in the loop and perform an independent validation load outside it, or explicitly time the final teardown separately. Snapshot save also times a one-off full clone of the first output and excludes disposal of its final buffers. Keep validation bookkeeping separate when defining the replacement measurements. Use new scenario names for changed drivers so old and new work cannot pair.
-
 ## TOOL-005 - The same pinned host_records file selects different host operations across commits
 
 Scope: `tooling`.
@@ -165,6 +131,8 @@ Scope: `tooling`.
 * `check_root` accepts an unrelated local binding named after a callback as evidence of value use. The regex sees the identifier in `let callback_name = 0;`. It does not connect that occurrence to the function. For lib: roots it returns without checking any registration beyond the tuple-like shape recovered by closure_callbacks. Runtime tracing is useful independent evidence for covered edges.
 * `scan_test_lists` silently skips a direct entry whose name uses a constant or a raw string instead of an ordinary quoted literal. It never requires one parsed name per entry. For a newly added scenario that can hide an inventory omission from this lexical check. The separate native-stack registration and trace tests constrain what can survive the whole gate.
 * `source_files` drops src/bin before the legacy-marker check. The reference promises stray legacy comments are rejected anywhere under src, including tests. Excluding host binaries from the VM call graph is intentional. It also excludes them from this separate assertion. The reference statement that only main.rs calls guarded methods likewise needs the host-binary qualification already present in brokkr.toml.
+
+* `native_calls.py` finds library callbacks by the literal `("id", |state| {` shape. The math functions are registered through a macro in `src/lua_std/math.rs`, so the script no longer sees them. None of them calls back into Lua today; one that did could be missed.
 
 There are now separate Rust tokenizers in native_calls, test_tree_anchor and test_conventions, plus textlint patterns. I would replace the handwritten Rust scanners with a shared syntax-tree pass over modules, attributes, signatures, call expressions and loop bodies. Preserve explicit conventions for unresolved receivers, macros and callback roots. Reject unsupported forms in claimed inventories instead of dropping entries. Keep trace evidence as an independent test of actual execution.
 

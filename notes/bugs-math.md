@@ -23,34 +23,6 @@ worked the numeric witnesses with integer and rational arithmetic. It has no
 example of a wrong final Lua result: the kernel entries concern intermediate
 helpers.
 
-## MATH-001 - atan2 subtracts the wrong quantity in its tiny-ratio path
-
-Scopes: `math`; in the performance hunt, `math`.
-
-### Account from `math`
-
-**Reachable intermediate defect.** In `src/crmath/atan2.rs`, `atan2_accurate` says it nudges the 192-bit ratio toward zero by two low-limb units. It subtracts 2 from `z.l`, then tests the *new* low limb for `< 2`. It then tests the new middle limb for `< 1` regardless of whether the low subtraction borrowed. A borrow depends on the old limb and the incoming borrow. The code gets both decisions wrong. The pinned upstream C has the same sequence.
-
-Take `u = f64::from_bits(1)` and call `atan2(3*u, 2.0)`, also available as two-argument math.atan. The exponent gap forces the accurate path. The rounded quotient is 2*u and its fused residual is u, so the exact-quotient shortcut does not run. Multiplication by the exact reciprocal 1/2 gives the following Tint at exponent -1073, with limbs shown high to low.
-
-| Stage | h | m | l |
-| --- | --- | --- | --- |
-| Exact ratio | c000000000000000 | 0000000000000000 | 0000000000000000 |
-| Subtract two correctly | bfffffffffffffff | ffffffffffffffff | fffffffffffffffe |
-| Actual | bfffffffffffffff | 0000000000000000 | fffffffffffffffe |
-
-The discrepancy is `(2^64 - 1) * 2^64` low-limb units. This invalidates the stated scale of the perturbation and makes the one-unit bound passed to `tint_tod` unsuitable as a bound on the error relative to the intended perturbed value. That function tests the tail before shifting for subnormals. Both values in this example still round to u, the correct side of the midpoint. A final-bits golden alone cannot catch this.
-
-Use chained `overflowing_sub` results and test the limbs directly, including low limbs 0, 1, 2 and 3 with middle limbs 0 and 1. Keep a separate end-to-end midpoint test for both signs. Review the tiny-ratio rounding argument independently of the upstream implementation. Any changed Lua bits would affect replays.
-
-### Account from `math` (performance hunt)
-
-#### Correctness finding unrelated to throughput
-
-The small-ratio nudge in `atan2_accurate` says it subtracts two from h:m:l. It subtracts two from l, tests the **new** l < 2 to decrement m, then tests the **new** m < 1 to decrement h regardless of the first borrow. Those are not multiword subtraction predicates. For example starting with h:0:0 the code produces (h-1):0:(2^64-2). Exact subtraction gives (h-1):(2^64-1):(2^64-2). Starting with h:1:2 it spuriously borrows twice. The other subtraction in `add_tint` explicitly tests wrap against the original word.
-
-A concrete branch test to derive by hand uses u = 2^-1074, y=3u, x=2. The binary64 t rounds to 2u, the residual is u, and the exact wide quotient is 1.5u with zero trailing limbs. The nudge should place it just below the midpoint. Both word patterns above can still round down to u. This example exposes the internal discrepancy, **not a demonstrated wrong binary64 answer**. Check whether the intended operation is only to place the approximation on a particular side under a proved restriction on reachable limbs. Otherwise use overflowing_sub on l and propagate only its borrow through m and h, checking normalization and the err argument to tint_tod. Test exact dyadics, halfway subnormals and nonzero low limbs against the oracle before changing anything. A result correction must be disclosed separately.
-
 ## MATH-002 - The final pow converter does not round subnormals to nearest even
 
 Scope: `math`.
@@ -70,16 +42,6 @@ This converter is used in phase 3 of `src/crmath/pow.rs`, including the fallback
 
 Use the low s-1 bits of hh plus the lower limbs. Prefer a single final conversion to the target grid with explicit guard, sticky and parity, as the phase-2 subnormal converter already does. Test all shifts, both signs, exact ties, just above and below ties, carry into the smallest normal and the half-minimum case. The branches for ex below -1074 late in `qint_tod` are dead after the early return. The analogous branches late in pow's `dint_tod` are dead after its subnormal return.
 
-## MATH-003 - Tangent's wide conversion uses the wrong exponent convention for subnormals
-
-Scope: `math`.
-
-**Internal defect.** `src/crmath/trig_dint.rs` explicitly puts the binary point before the top bit, so its exponent is one higher than pow's for the same value. Its `subnormalize_dint` nevertheless uses pow's cutoff and shift, and the same faulty sticky mask as Qint. A subnormal begins at ex = -1022 here and the shift for a high limb is `-1010 - ex`. The code skips that first binade and otherwise shifts one bit too little. The subsequent floating-point scaling can double round.
-
-For positive `hi = 0x8000000000000801`, `lo = 0`, `ex = -1022`, the exact value in smallest-subnormal units is `2^51 + 1/2 + 1/4096`. Expected bits are `0008000000000001`. The helper skips subnormalization, rounds the significand to `1 + 2^-52` and multiplies by `2^-1023`, leaving an exact tie that goes down to `0008000000000000`. At ex = -1075 it even shifts a u64 by 64 before the later underflow handling, which panics with overflow checks. The far overflow branch also replaces a negative result by positive MAX times MAX.
-
-The actual tan kernel handles tiny inputs before this path. I found no evidence that a non-tiny binary64 argument drives the reduced tangent into these extreme ranges. Remove unsupported generality and state and test the normal-range precondition if that is the proved domain. Otherwise convert exactly once with the correct exponent convention. Giving the two exponent conventions distinct types or explicitly translating at one boundary would prevent copying an apparently identical conversion between them. The header of `dint.rs` still lists cos as a v2 user although the current cosine uses the sine fixed-point machinery.
-
 ## MATH-004 - Logarithm limb alignment can drop an entire nonzero operand
 
 Scope: `math`.
@@ -89,12 +51,6 @@ Scope: `math`.
 More seriously, let the first operand be positive 1 (ex 0, significand `1 << 127`) and the second negative with ex -1 and both limbs all ones. The exact sum is `2^-128`. At shift one the rounding addition wraps the entire second significand to zero, and the routine returns 1. The first case shows incorrect rounding even without overflow. The second shows why just adding a different constant before the shift is insufficient. Preserve the carry and cancellation information, or implement alignment and renormalization in a wider exact intermediate before rounding.
 
 This is the v1 arithmetic used by the accurate ln and log10 paths. I have no input showing those polynomials generate the all-ones operand. The public rounding claim needs the relevant error bound on the actual intermediate domain. Test that bound against exact integer arithmetic independently of the final log goldens.
-
-## MATH-005 - trig_dint::set_dd loses eleven bits of scale in its low-only branch
-
-Scope: `math`.
-
-**Internal defect, probably outside the reducer's reachable range.** `trig_dint::set_dd` promises the truncated double-double expansion of `c1/2^64 + c0/2^128`. For `c1 = 0` and `c0 = 0x8000000000000001`, the two terms are exactly `2^-65` and `2^-128`. In the low-only branch f is 958 and g is 10. The low result uses biased exponent `f - 64 - g = 884`, giving `2^-139`. After extracting 53 bits the offset should be 53. The ordinary nonzero-high branch already uses that offset. The range-reduction comments give a worst-case leading-zero bound for large inputs that makes the low-only case suspect as dead code. Prove and encode that invariant or test the low-only branch directly.
 
 ## MATH-006 - crmath_tables.py mishandles some initializers, missing outputs and interrupted writes
 

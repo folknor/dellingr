@@ -116,13 +116,14 @@ pub(crate) const fn is_newline_pair(first: u8, second: u8) -> bool {
     matches!((first, second), (b'\r', b'\n') | (b'\n', b'\r'))
 }
 
+// Scientific exponents that can round to a finite, nonzero binary64 value.
+const MIN_DECIMAL_EXPONENT: i64 = -324;
+const MAX_DECIMAL_EXPONENT: i64 = 308;
+
 fn parse_decimal(bytes: &[u8]) -> Option<f64> {
     // Exact fast path for short digit runs: at most 15 digits is below
     // 10^15 < 2^53, so the integer converts to f64 exactly and agrees with
-    // `str::parse`. Everything else takes the validating path below; a
-    // fused hand-written correctly-rounded parser was considered and not
-    // taken, since `str::parse` already borrows the input and rounds
-    // correctly, and the remaining passes are short scans of a numeral.
+    // `str::parse`. Everything else takes the validating path below.
     if (1..=15).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit) {
         let mut value = 0u64;
         // bounded: at most 15 digits.
@@ -141,12 +142,62 @@ fn parse_decimal(bytes: &[u8]) -> Option<f64> {
         return None;
     }
     if let Some(exponent) = exponent {
-        validate_signed_digits(exponent)?;
+        // Rust's decimal parser can stop accumulating exponent digits at
+        // 65536, before accounting for a cancelling point displacement.
+        // Only delegate small exponents directly. One place per mantissa
+        // byte plus 325 leaves even maximal cancellation out of range.
+        let len = i64::try_from(mantissa.len()).expect("a slice length fits in i64");
+        let limit = len.saturating_add(1 - MIN_DECIMAL_EXPONENT);
+        let scale = parse_signed_i64_saturating(exponent, limit)?;
+        if !(MIN_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT).contains(&scale) {
+            return parse_scaled_decimal(mantissa, scale);
+        }
     }
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => return None,
     };
+    round_decimal(text)
+}
+
+fn parse_scaled_decimal(mantissa: &[u8], scale: i64) -> Option<f64> {
+    use std::fmt::Write;
+
+    let point = mantissa
+        .iter()
+        .position(|&b| b == b'.')
+        .unwrap_or(mantissa.len());
+    let mut digits = mantissa.iter().copied().filter(|&b| b != b'.');
+    let Some((leading, first)) = digits.by_ref().enumerate().find(|&(_, b)| b != b'0') else {
+        return Some(0.0);
+    };
+    let point = i64::try_from(point).expect("a slice length fits in i64");
+    let zeros = i64::try_from(leading).expect("a slice length fits in i64");
+    let exponent = scale.saturating_add(point - zeros - 1);
+    if exponent > MAX_DECIMAL_EXPONENT {
+        return Some(f64::INFINITY);
+    }
+    if exponent < MIN_DECIMAL_EXPONENT {
+        return Some(0.0);
+    }
+
+    // A binary64 rounding midpoint is an integer of at most 54 bits
+    // times a power of two no smaller than 2^-1075. Even (2^54 - 1)
+    // * 5^1075 has only 768 decimal digits. Beyond that prefix only
+    // the presence of a nonzero tail can break a tie.
+    const PREFIX: usize = 768;
+    let mut text = String::with_capacity(PREFIX + 7);
+    text.push(char::from(first));
+    text.push('.');
+    text.extend(digits.by_ref().take(PREFIX - 1).map(char::from));
+    if digits.any(|b| b != b'0') {
+        text.push('1');
+    }
+    write!(text, "e{exponent}").expect("writing to a String is infallible");
+    round_decimal(&text)
+}
+
+fn round_decimal(text: &str) -> Option<f64> {
     // `Result::ok` is banned; a let-else keeps clippy's `manual_ok_err` quiet.
     let Ok(value) = text.parse::<f64>() else {
         return None;
@@ -379,6 +430,7 @@ pub(crate) const fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use crate::crmath::{TestRng, parse_hex_float};
+    use crate::{ArgCount, Program, RetCount, State};
 
     use super::{CANONICAL_NAN_BITS, canonical_nan, parse_lua_numeral};
 
@@ -451,6 +503,77 @@ mod tests {
             let expected: f64 = trimmed.parse().expect("std parses a plain decimal integer");
             assert_eq!(parsed.to_bits(), expected.to_bits(), "numeral {input}");
         }
+    }
+
+    #[test]
+    fn decimal_exponent_cancels_the_full_point_displacement() {
+        for places in [65_535, 65_536, 65_537, 655_360, 655_361] {
+            let fraction = format!("0.{}1", "0".repeat(places - 1));
+            let integer = format!("1{}", "0".repeat(places));
+            for (input, value) in [
+                (format!("{fraction}E+000{places}"), 1.0_f64),
+                (format!("{integer}e-{places}"), 1.0),
+                (format!("{fraction}e{}", places + 1), 10.0),
+                (format!("{integer}e-{}", places + 324), 0.0),
+                (format!("{integer}e-{}", places + 323), f64::from_bits(2)),
+            ] {
+                let parsed = parse_lua_numeral(input.as_bytes()).expect("valid decimal");
+                assert_eq!(parsed.to_bits(), value.to_bits(), "{places} places");
+            }
+        }
+        for (input, value) in [
+            (format!("0.{}1e655360", "0".repeat(65_535)), f64::INFINITY),
+            (format!("-1{}e-655360", "0".repeat(65_536)), -0.0),
+            (format!("-0.0e{}", "9".repeat(100)), -0.0),
+            (format!("-1e{}", "9".repeat(100)), f64::NEG_INFINITY),
+        ] {
+            let parsed = parse_lua_numeral(input.as_bytes()).expect("valid decimal");
+            assert_eq!(parsed.to_bits(), value.to_bits());
+        }
+        assert_eq!(parse_lua_numeral(b"0e999999999999999999999x"), None);
+    }
+
+    #[test]
+    fn decimal_cancellation_preserves_distant_tie_breaking_digits() {
+        // 1 + 2^-53 is halfway between 1 and its successor.
+        let midpoint = "100000000000000011102230246251565404236316680908203125";
+        let zeros = "0".repeat(655_360 - midpoint.len());
+        for (last, bits) in [('0', 1.0_f64.to_bits()), ('1', 1.0_f64.to_bits() + 1)] {
+            let input = format!("00{midpoint}{zeros}{last}.0e-655360");
+            let parsed = parse_lua_numeral(input.as_bytes()).expect("valid decimal");
+            assert_eq!(parsed.to_bits(), bits);
+        }
+    }
+
+    #[test]
+    fn decimal_cancellation_reaches_literals_and_runtime_conversions() {
+        let one = format!("0.{}1e655360", "0".repeat(655_359));
+        let source = format!(
+            r#"
+            local s = "{one}"
+            local t = setmetatable({{"item"}}, {{__len = function() return s end}})
+            return {one}, tonumber(s), string.format("%d", s), table.concat(t)
+            "#
+        );
+        let program = Program::compile(source, None).expect("valid source");
+        let mut state = State::new();
+        state.load(&program).expect("the chunk fits");
+        state
+            .call(ArgCount::Fixed(0), RetCount::Fixed(4))
+            .expect("all conversions succeed");
+        for idx in [1, 2] {
+            assert_eq!(state.to_number(idx).unwrap().to_bits(), 1.0_f64.to_bits());
+        }
+        assert_eq!(state.to_bytes(3).unwrap(), b"1");
+        assert_eq!(state.to_bytes(4).unwrap(), b"item");
+
+        // Host calls enter the Rust callback directly, bypassing the Lua leaf.
+        state.get_global("tonumber").expect("standard library open");
+        state.push_string(&one).expect("the numeral fits");
+        state
+            .call(ArgCount::Fixed(1), RetCount::Fixed(1))
+            .expect("tonumber accepts a string");
+        assert_eq!(state.to_number(-1).unwrap().to_bits(), 1.0_f64.to_bits());
     }
 
     #[test]

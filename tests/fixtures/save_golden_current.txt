@@ -220,7 +220,7 @@ bytecode[3]: bytes=98 fnv1a=90186204b59d92f4
 bytecode[4]: bytes=106 fnv1a=2c277a7602a9fda9
 bytecode[5]: bytes=89 fnv1a=408f545db8728d6f
 bytecode[6]: bytes=433 fnv1a=36ccf022232a522c
-bytecode[7]: bytes=132 fnv1a=a6f4da6495bc9ec9
+bytecode[7]: bytes=132 fnv1a=573c55e9fccdd478
 bytecode[8]: bytes=82 fnv1a=d1532ea5af1da00f
 bytecode[9]: bytes=102 fnv1a=af4f93c399cb6764
 chunk_runtimes=[0, 1, 2, 3, 4, 6, 7, 8, 9]

@@ -38,6 +38,7 @@ use super::ast::{
     Block, CallSuffix, Expr, ExprKind, FunctionBody, LocalDecl, LocalId, MethodSuffix, Place, Stmt,
     Suffix, TableAlloc, TableExpr, TableItem,
 };
+use super::token::Origin;
 use crate::error::ParserFault;
 use crate::instr::{
     ArgCount, ArithOp, ArithOperands, CompareOp, Instr, MAX_JUMP_OFFSET, OPEN_COUNT, RetCount,
@@ -49,8 +50,7 @@ pub(super) enum CodegenError {
     /// A jump spans `2^23` instructions or more.
     JumpTooFar,
     /// A function needs `count` registers, more than an operand can name.
-    /// `line` is the best source line hint tracked during generation.
-    TooManyRegisters { count: usize, line: u32 },
+    TooManyRegisters { count: usize, origin: Origin },
     /// Boxed so the variants stay within `variant_size_differences`.
     Internal(Box<ParserFault>),
 }
@@ -66,8 +66,6 @@ pub(super) fn generate(chunk: &mut Bytecode, body: &FunctionBody) -> Result<()> 
     let mut generator = Generator {
         code: Vec::new(),
         lines: Vec::new(),
-        line: 0,
-        error_line: 0,
         freereg: u16::from(body.num_params),
         nactive: u16::from(body.num_params),
         max_stack: u16::from(body.num_params),
@@ -76,26 +74,33 @@ pub(super) fn generate(chunk: &mut Bytecode, body: &FunctionBody) -> Result<()> 
         label: 0,
     };
     generator.stmts(&body.body)?;
-    generator.line = body.end_line;
-    generator.emit(Instr::ret(0, RetCount::Fixed(0)));
-    // An instruction emitted before any stamped node takes the next stamp.
-    let mut next = body.end_line;
-    for line in generator.lines.iter_mut().rev() {
-        if *line == 0 {
-            *line = next;
-        } else {
-            next = *line;
-        }
-    }
+    generator.emit_at(Instr::ret(0, RetCount::Fixed(0)), body.end_origin);
     chunk.code = generator.code;
     chunk.line_info = generator.lines;
     chunk.max_stack = generator.max_stack;
     Ok(())
 }
 
-/// An expression descriptor.
+/// An expression descriptor. A literal or local may not be materialized
+/// until after its sibling, so its source travels with it until discharge.
 #[derive(Clone, Copy, Debug)]
-enum Val {
+struct Val {
+    kind: ValKind,
+    origin: Origin,
+}
+
+impl Val {
+    fn new(kind: ValKind, origin: Origin) -> Self {
+        Self { kind, origin }
+    }
+
+    fn in_reg(self, reg: u16) -> Self {
+        Self::new(ValKind::Reg(reg), self.origin)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ValKind {
     Nil,
     True,
     False,
@@ -125,11 +130,6 @@ struct LoopGen {
 struct Generator<'f> {
     code: Vec<Instr>,
     lines: Vec<u32>,
-    /// The stamp for the next emitted instruction.
-    line: u32,
-    /// Best source line for an allocation failure, kept separate from
-    /// instruction stamps so diagnostics do not change bytecode line info.
-    error_line: u32,
     freereg: u16,
     nactive: u16,
     max_stack: u16,
@@ -141,18 +141,23 @@ struct Generator<'f> {
 }
 
 impl Generator<'_> {
-    fn emit(&mut self, instr: Instr) -> usize {
+    fn emit_at(&mut self, instr: Instr, origin: Origin) -> usize {
         self.code.push(instr);
-        self.lines.push(self.line);
+        self.lines.push(origin.line);
         self.code.len() - 1
+    }
+
+    fn reloc(&mut self, instr: Instr, origin: Origin) -> Val {
+        Val::new(ValKind::Reloc(self.emit_at(instr, origin)), origin)
     }
 
     /// Nil `count` registers from `first`, widening the previous instruction
     /// when it is a `LOAD_NIL` ending at `first` and no jump enters here.
+    /// A merged load keeps the first range's source location.
     /// Every register holds the same value at every collection point either
     /// way: `LOAD_NIL` neither allocates nor polls, so nothing observes the
     /// state between the two writes.
-    fn load_nil(&mut self, first: u16, count: u16) {
+    fn load_nil(&mut self, first: u16, count: u16, origin: Origin) {
         if self.label < self.code.len()
             && let Some(prev) = self.code.last_mut()
             && prev.opcode() == Instr::OP_LOAD_NIL
@@ -162,38 +167,22 @@ impl Generator<'_> {
             *prev = Instr::load_nil(prev.a(), prev.b() + count);
             return;
         }
-        self.emit(Instr::load_nil(first, count));
-    }
-
-    fn emit_at(&mut self, instr: Instr, line: u32) -> usize {
-        self.line = line;
-        self.emit(instr)
+        self.emit_at(Instr::load_nil(first, count), origin);
     }
 
     fn internal(fault: ParserFault) -> CodegenError {
         CodegenError::Internal(Box::new(fault))
     }
 
-    fn error_source_line(&self) -> u32 {
-        if self.error_line == 0 {
-            self.line
-        } else {
-            self.error_line
-        }
-    }
-
     // Registers
 
-    fn reserve(&mut self, n: u16) -> Result<u16> {
+    fn reserve(&mut self, n: u16, origin: Origin) -> Result<u16> {
         let first = self.freereg;
         let count = usize::from(first) + usize::from(n);
         self.freereg = match u16::try_from(count) {
             Ok(top) if top < OPEN_COUNT => top,
             _ => {
-                return Err(CodegenError::TooManyRegisters {
-                    count,
-                    line: self.error_source_line(),
-                });
+                return Err(CodegenError::TooManyRegisters { count, origin });
             }
         };
         self.max_stack = self.max_stack.max(self.freereg);
@@ -208,15 +197,23 @@ impl Generator<'_> {
     }
 
     fn free_val(&mut self, val: Val) {
-        if let Val::Reg(reg) = val {
+        if let ValKind::Reg(reg) = val.kind {
             self.free_reg(reg);
         }
     }
 
     /// Free two operand registers, the higher first.
-    fn free_two(&mut self, a: Val, b: Val) {
-        let ra = if let Val::Reg(r) = a { Some(r) } else { None };
-        let rb = if let Val::Reg(r) = b { Some(r) } else { None };
+    fn free_two(&mut self, a: ValKind, b: ValKind) {
+        let ra = if let ValKind::Reg(r) = a {
+            Some(r)
+        } else {
+            None
+        };
+        let rb = if let ValKind::Reg(r) = b {
+            Some(r)
+        } else {
+            None
+        };
         match (ra, rb) {
             (Some(x), Some(y)) if x > y => {
                 self.free_reg(x);
@@ -242,44 +239,44 @@ impl Generator<'_> {
 
     /// Settle a call or vararg to its single value.
     fn discharge(&mut self, val: Val) -> Val {
-        match val {
-            Val::Call(pc) => {
+        match val.kind {
+            ValKind::Call(pc) => {
                 self.code[pc] = self.code[pc].with_c(RetCount::Fixed(1).to_operand());
-                Val::Reg(self.code[pc].a())
+                val.in_reg(self.code[pc].a())
             }
-            Val::Vararg(pc) => {
+            ValKind::Vararg(pc) => {
                 self.code[pc] = self.code[pc].with_b(RetCount::Fixed(1).to_operand());
-                Val::Reg(self.code[pc].a())
+                val.in_reg(self.code[pc].a())
             }
-            other => other,
+            _ => val,
         }
     }
 
     /// Put a discharged value into register `dst`.
     fn discharge_into(&mut self, val: Val, dst: u16) {
-        match val {
-            Val::Nil => {
-                self.load_nil(dst, 1);
+        match val.kind {
+            ValKind::Nil => {
+                self.load_nil(dst, 1, val.origin);
             }
-            Val::True => {
-                self.emit(Instr::load_bool(dst, true));
+            ValKind::True => {
+                self.emit_at(Instr::load_bool(dst, true), val.origin);
             }
-            Val::False => {
-                self.emit(Instr::load_bool(dst, false));
+            ValKind::False => {
+                self.emit_at(Instr::load_bool(dst, false), val.origin);
             }
-            Val::Num(idx) => {
-                self.emit(Instr::load_num(dst, idx));
+            ValKind::Num(idx) => {
+                self.emit_at(Instr::load_num(dst, idx), val.origin);
             }
-            Val::Str(idx) => {
-                self.emit(Instr::load_str(dst, idx));
+            ValKind::Str(idx) => {
+                self.emit_at(Instr::load_str(dst, idx), val.origin);
             }
-            Val::Local { reg, .. } | Val::Reg(reg) => {
+            ValKind::Local { reg, .. } | ValKind::Reg(reg) => {
                 if reg != dst {
-                    self.emit(Instr::mov(dst, reg));
+                    self.emit_at(Instr::mov(dst, reg), val.origin);
                 }
             }
-            Val::Reloc(pc) => self.code[pc] = self.code[pc].with_a(dst),
-            Val::Call(_) | Val::Vararg(_) => {
+            ValKind::Reloc(pc) => self.code[pc] = self.code[pc].with_a(dst),
+            ValKind::Call(_) | ValKind::Vararg(_) => {
                 let settled = self.discharge(val);
                 self.discharge_into(settled, dst);
             }
@@ -290,16 +287,17 @@ impl Generator<'_> {
     fn next_reg(&mut self, val: Val) -> Result<u16> {
         let val = self.discharge(val);
         self.free_val(val);
-        let reg = self.reserve(1)?;
+        let reg = self.reserve(1, val.origin)?;
         self.discharge_into(val, reg);
         Ok(reg)
     }
 
     /// A register holding the value: a local's own register, or a temporary.
     fn any_reg(&mut self, val: Val) -> Result<u16> {
-        match self.discharge(val) {
-            Val::Local { reg, .. } | Val::Reg(reg) => Ok(reg),
-            other => self.next_reg(other),
+        let val = self.discharge(val);
+        match val.kind {
+            ValKind::Local { reg, .. } | ValKind::Reg(reg) => Ok(reg),
+            _ => self.next_reg(val),
         }
     }
 
@@ -308,36 +306,39 @@ impl Generator<'_> {
     /// since that code may write it. Other locals stay in place; anything
     /// else settles into a register before the later code.
     fn operand_before(&mut self, val: Val, later_may_execute: bool) -> Result<Val> {
-        match val {
-            Val::Local { id, .. } if later_may_execute && self.captured(id) => {
-                Ok(Val::Reg(self.next_reg(val)?))
+        match val.kind {
+            ValKind::Local { id, .. } if later_may_execute && self.captured(id) => {
+                Ok(val.in_reg(self.next_reg(val)?))
             }
-            Val::Local { .. } | Val::Nil | Val::True | Val::False | Val::Num(_) | Val::Str(_) => {
-                Ok(val)
-            }
-            other => Ok(Val::Reg(self.any_reg(other)?)),
+            ValKind::Local { .. }
+            | ValKind::Nil
+            | ValKind::True
+            | ValKind::False
+            | ValKind::Num(_)
+            | ValKind::Str(_) => Ok(val),
+            _ => Ok(val.in_reg(self.any_reg(val)?)),
         }
     }
 
     /// The register of a prepared operand.
     fn operand_reg(&mut self, val: Val) -> Result<(u16, Val)> {
-        match val {
-            Val::Local { reg, .. } | Val::Reg(reg) => Ok((reg, val)),
-            other => {
-                let reg = self.next_reg(other)?;
-                Ok((reg, Val::Reg(reg)))
+        match val.kind {
+            ValKind::Local { reg, .. } | ValKind::Reg(reg) => Ok((reg, val)),
+            _ => {
+                let reg = self.next_reg(val)?;
+                Ok((reg, val.in_reg(reg)))
             }
         }
     }
 
     /// Ask a call or vararg for `want` results starting at its base.
     fn set_returns(&mut self, val: Val, want: RetCount) -> Result<()> {
-        let base = match val {
-            Val::Call(pc) => {
+        let base = match val.kind {
+            ValKind::Call(pc) => {
                 self.code[pc] = self.code[pc].with_c(want.to_operand());
                 self.code[pc].a()
             }
-            Val::Vararg(pc) => {
+            ValKind::Vararg(pc) => {
                 self.code[pc] = self.code[pc].with_b(want.to_operand());
                 self.code[pc].a()
             }
@@ -349,15 +350,24 @@ impl Generator<'_> {
         };
         self.freereg = base;
         if let RetCount::Fixed(n) = want {
-            self.reserve(u16::from(n))?;
+            self.reserve(u16::from(n), val.origin)?;
         }
         Ok(())
     }
 
     // Jumps
 
-    fn jump(&mut self) -> usize {
-        self.emit(Instr::jump(0))
+    fn jump(&mut self, origin: Origin) -> usize {
+        self.emit_at(Instr::jump(0), origin)
+    }
+
+    fn test_jump(&mut self, reg: u16, jump_if: bool, origin: Origin) -> usize {
+        let test = if jump_if {
+            Instr::test_true(reg, 0)
+        } else {
+            Instr::test_false(reg, 0)
+        };
+        self.emit_at(test, origin)
     }
 
     /// Mark the next instruction's address as a jump target and return it.
@@ -412,16 +422,14 @@ impl Generator<'_> {
     fn block(&mut self, block: &Block) -> Result<()> {
         let saved = self.nactive;
         self.stmts(&block.stmts)?;
-        self.close_scope(block.close, saved);
+        if let Some(slot) = block.close {
+            self.emit_at(Instr::close(u16::from(slot)), block.end);
+        }
+        self.drop_locals(saved);
         Ok(())
     }
 
-    /// Leave a scope: close its upvalues when the parser decided so, and
-    /// drop its locals.
-    fn close_scope(&mut self, close: Option<u8>, saved: u16) {
-        if let Some(slot) = close {
-            self.emit(Instr::close(u16::from(slot)));
-        }
+    fn drop_locals(&mut self, saved: u16) {
         self.nactive = saved;
         self.freereg = saved;
     }
@@ -432,41 +440,37 @@ impl Generator<'_> {
                 first,
                 count,
                 values,
-                line,
+                origin,
             } => {
-                self.error_line = *line;
                 debug_assert_eq!(self.freereg, u16::from(*first));
-                let count = *count;
-                if values.is_empty() {
-                    let reg = self.reserve(count as u16)?;
-                    self.load_nil(reg, count as u16);
-                } else {
-                    self.explist_to_regs(values, count)?;
-                }
+                self.explist_to_regs(values, *count, *origin)?;
                 self.nactive = self.freereg;
             }
-            Stmt::LocalFunction { reg, nested, line } => {
-                self.error_line = *line;
+            Stmt::LocalFunction {
+                reg,
+                nested,
+                origin,
+            } => {
                 let reg = u16::from(*reg);
                 debug_assert_eq!(self.freereg, reg);
-                self.reserve(1)?;
+                self.reserve(1, *origin)?;
                 self.nactive = self.freereg;
-                self.emit_at(Instr::closure(reg, u16::from(*nested)), *line);
+                self.emit_at(Instr::closure(reg, u16::from(*nested)), *origin);
             }
             Stmt::Assign {
                 targets,
                 values,
-                line,
+                origin,
             } => {
                 if let ([target], [value]) = (targets.as_slice(), values.as_slice()) {
-                    self.single_assign(target, value, *line)?;
+                    self.single_assign(target, value, *origin)?;
                 } else {
-                    self.multi_assign(targets, values, *line)?;
+                    self.multi_assign(targets, values, *origin)?;
                 }
             }
             Stmt::Call(expr) => {
                 let val = self.expr(expr)?;
-                let Val::Call(pc) = val else {
+                let ValKind::Call(pc) = val.kind else {
                     return Err(Self::internal(
                         ParserFault::MultiValueTailMissingInstruction,
                     ));
@@ -476,6 +480,7 @@ impl Generator<'_> {
             }
             Stmt::Do(block) => self.block(block)?,
             Stmt::While {
+                latch,
                 cond,
                 body,
                 body_close,
@@ -490,13 +495,13 @@ impl Generator<'_> {
                 });
                 self.stmts(body)?;
                 if let Some(slot) = body_close {
-                    self.emit(Instr::close(u16::from(*slot)));
+                    self.emit_at(Instr::close(u16::from(*slot)), *latch);
                 }
-                let back = self.jump();
+                let back = self.jump(*latch);
                 self.patch(back, start)?;
                 self.patch_here(&exits)?;
                 self.finish_loop()?;
-                self.close_scope(None, saved);
+                self.drop_locals(saved);
             }
             Stmt::Repeat {
                 body,
@@ -517,8 +522,8 @@ impl Generator<'_> {
                     let val = self.expr(cond)?;
                     let reg = self.any_reg(val)?;
                     self.free_reg(reg);
-                    self.emit(Instr::close(u16::from(*slot)));
-                    vec![self.emit(Instr::test_false(reg, 0))]
+                    self.emit_at(Instr::close(u16::from(*slot)), val.origin);
+                    vec![self.test_jump(reg, false, val.origin)]
                 } else {
                     self.cond_false(cond)?
                 };
@@ -526,7 +531,7 @@ impl Generator<'_> {
                     self.patch(pc, start)?;
                 }
                 self.finish_loop()?;
-                self.close_scope(None, saved);
+                self.drop_locals(saved);
             }
             Stmt::If { arms, else_block } => self.if_stmt(arms, else_block.as_ref())?,
             Stmt::NumericFor {
@@ -535,13 +540,12 @@ impl Generator<'_> {
                 limit,
                 step,
                 body,
-                prep_line,
-                loop_line,
+                prep_origin,
+                loop_origin,
                 body_close,
                 break_close,
                 ..
             } => {
-                self.error_line = *prep_line;
                 let saved = self.nactive;
                 let base = u16::from(*base);
                 debug_assert_eq!(self.freereg, base);
@@ -549,9 +553,9 @@ impl Generator<'_> {
                     let val = self.expr(control)?;
                     self.next_reg(val)?;
                 }
-                self.reserve(1)?;
+                self.reserve(1, *prep_origin)?;
                 self.nactive = self.freereg;
-                let prep = self.emit_at(Instr::for_prep(base, 0), *prep_line);
+                let prep = self.emit_at(Instr::for_prep(base, 0), *prep_origin);
                 self.label();
                 self.loops.push(LoopGen {
                     breaks: Vec::new(),
@@ -559,29 +563,28 @@ impl Generator<'_> {
                 });
                 self.stmts(body)?;
                 if *body_close {
-                    self.emit(Instr::close(base + 3));
+                    self.emit_at(Instr::close(base + 3), *loop_origin);
                 }
-                let lp = self.emit_at(Instr::for_loop(base, 0), *loop_line);
+                let lp = self.emit_at(Instr::for_loop(base, 0), *loop_origin);
                 self.patch(lp, prep + 1)?;
                 self.patch(prep, lp + 1)?;
                 self.finish_loop()?;
-                self.close_scope(None, saved);
+                self.drop_locals(saved);
             }
             Stmt::GenericFor {
                 base,
                 vars,
                 exprs,
                 body,
-                call_line,
+                call_origin,
                 body_close,
                 break_close,
             } => {
-                self.error_line = *call_line;
                 let saved = self.nactive;
                 let base = u16::from(*base);
                 debug_assert_eq!(self.freereg, base);
-                self.explist_to_regs(exprs, 3)?;
-                self.reserve(u16::from(*vars))?;
+                self.explist_to_regs(exprs, 3, *call_origin)?;
+                self.reserve(u16::from(*vars), *call_origin)?;
                 self.nactive = self.freereg;
                 // The iterator step sits below the body, as in Lua 5.4: an
                 // entry jump reaches it, and TFOR_LOOP is the back edge, so
@@ -590,7 +593,7 @@ impl Generator<'_> {
                 // TFOR_CALL so the dispatch loop can run it from the TFOR_CALL
                 // arm as the next instruction. The body's CLOSE runs before
                 // the next call overwrites the visible variables.
-                let entry = self.emit_at(Instr::jump(0), *call_line);
+                let entry = self.jump(*call_origin);
                 let body_start = self.label();
                 self.loops.push(LoopGen {
                     breaks: Vec::new(),
@@ -598,29 +601,29 @@ impl Generator<'_> {
                 });
                 self.stmts(body)?;
                 if *body_close {
-                    self.emit(Instr::close(base + 3));
+                    self.emit_at(Instr::close(base + 3), *call_origin);
                 }
                 self.patch_here(&[entry])?;
-                self.emit_at(Instr::tfor_call(base, *vars, None), *call_line);
-                let back = self.emit_at(Instr::tfor_loop(base, 0), *call_line);
+                self.emit_at(Instr::tfor_call(base, *vars, None), *call_origin);
+                let back = self.emit_at(Instr::tfor_loop(base, 0), *call_origin);
                 self.patch(back, body_start)?;
                 self.finish_loop()?;
-                self.close_scope(None, saved);
+                self.drop_locals(saved);
             }
             Stmt::Function {
                 target,
                 nested,
-                line,
-            } => self.function_stmt(target, *nested, *line)?,
-            Stmt::Return { values, line } => self.return_stmt(values, *line)?,
-            Stmt::Break => {
+                origin,
+            } => self.function_stmt(target, *nested, *origin)?,
+            Stmt::Return { values, origin } => self.return_stmt(values, *origin)?,
+            Stmt::Break(origin) => {
                 let Some(close) = self.loops.last().map(|lp| lp.break_close) else {
                     return Err(Self::internal(ParserFault::BreakEmissionLostLoopContext));
                 };
                 if let Some(slot) = close {
-                    self.emit(Instr::close(u16::from(slot)));
+                    self.emit_at(Instr::close(u16::from(slot)), *origin);
                 }
-                let pc = self.jump();
+                let pc = self.jump(*origin);
                 if let Some(lp) = self.loops.last_mut() {
                     lp.breaks.push(pc);
                 }
@@ -648,7 +651,7 @@ impl Generator<'_> {
             // its end, so its jump to the end of the statement is dead.
             let returns = matches!(arm.block.stmts.last(), Some(Stmt::Return { .. }));
             if followed && !returns {
-                end_jumps.push(self.jump());
+                end_jumps.push(self.jump(arm.block.end));
             }
             self.patch_here(&exits)?;
         }
@@ -662,13 +665,11 @@ impl Generator<'_> {
     /// exactly `want` values: an expandable final call or vararg supplies
     /// what the fixed values leave, missing values are nil, extra values are
     /// evaluated and dropped.
-    fn explist_to_regs(&mut self, values: &[Expr], want: usize) -> Result<()> {
+    fn explist_to_regs(&mut self, values: &[Expr], want: usize, origin: Origin) -> Result<()> {
         let base = self.freereg;
         let count = usize::from(base).saturating_add(want);
-        let want = u16::try_from(want).map_err(|_| CodegenError::TooManyRegisters {
-            count,
-            line: self.error_source_line(),
-        })?;
+        let want =
+            u16::try_from(want).map_err(|_| CodegenError::TooManyRegisters { count, origin })?;
         for (index, value) in values.iter().enumerate() {
             let val = self.expr(value)?;
             let last = index + 1 == values.len();
@@ -687,16 +688,15 @@ impl Generator<'_> {
         let have = self.freereg - base;
         if have < want {
             let missing = want - have;
-            let reg = self.reserve(missing)?;
-            self.load_nil(reg, missing);
+            let reg = self.reserve(missing, origin)?;
+            self.load_nil(reg, missing, origin);
         } else if have > want {
             self.freereg = base + want;
         }
         Ok(())
     }
 
-    fn single_assign(&mut self, target: &Place, value: &Expr, line: u32) -> Result<()> {
-        self.error_line = line;
+    fn single_assign(&mut self, target: &Place, value: &Expr, origin: Origin) -> Result<()> {
         match target {
             Place::Local(reg) => {
                 let val = self.expr(value)?;
@@ -707,19 +707,19 @@ impl Generator<'_> {
             Place::Upval(index) => {
                 let val = self.expr(value)?;
                 let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_upval(reg, u16::from(*index)), line);
+                self.emit_at(Instr::set_upval(reg, u16::from(*index)), origin);
                 self.free_reg(reg);
             }
             Place::Global(name) => {
                 let val = self.expr(value)?;
                 let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_global(reg, *name, None), line);
+                self.emit_at(Instr::set_global(reg, *name, None), origin);
                 self.free_reg(reg);
             }
             Place::Builtin(builtin) => {
                 let val = self.expr(value)?;
                 let reg = self.any_reg(val)?;
-                self.emit_at(Instr::set_builtin(reg, *builtin), line);
+                self.emit_at(Instr::set_builtin(reg, *builtin), origin);
                 self.free_reg(reg);
             }
             Place::Field { object, name } => {
@@ -739,7 +739,7 @@ impl Generator<'_> {
                 let (obj_reg, obj) = self.operand_reg(obj)?;
                 let val = self.expr(value)?;
                 let src = self.any_reg(val)?;
-                self.emit_at(Instr::set_field(obj_reg, *name, src, None), line);
+                self.emit_at(Instr::set_field(obj_reg, *name, src, None), origin);
                 self.free_reg(src);
                 self.free_val(obj);
             }
@@ -752,9 +752,9 @@ impl Generator<'_> {
                 let (key_reg, k) = self.operand_reg(k)?;
                 let val = self.expr(value)?;
                 let src = self.any_reg(val)?;
-                self.emit_at(Instr::set_table(obj_reg, key_reg, src), line);
+                self.emit_at(Instr::set_table(obj_reg, key_reg, src), origin);
                 self.free_reg(src);
-                self.free_two(obj, k);
+                self.free_two(obj.kind, k.kind);
             }
         }
         Ok(())
@@ -774,8 +774,7 @@ impl Generator<'_> {
     /// point on every path, which is the dataflow this generator does not do.
     /// Fusing the trailing moves while doing the same writes in order is the
     /// shape that keeps roots unchanged.
-    fn multi_assign(&mut self, targets: &[Place], values: &[Expr], line: u32) -> Result<()> {
-        self.error_line = line;
+    fn multi_assign(&mut self, targets: &[Place], values: &[Expr], origin: Origin) -> Result<()> {
         let operands_base = self.freereg;
         let mut place_regs = Vec::with_capacity(targets.len());
         for target in targets {
@@ -794,38 +793,37 @@ impl Generator<'_> {
             });
         }
         let values_base = self.freereg;
-        self.explist_to_regs(values, targets.len())?;
+        self.explist_to_regs(values, targets.len(), origin)?;
         for (index, (target, (obj, key))) in targets.iter().zip(&place_regs).enumerate().rev() {
             let count = usize::from(values_base).saturating_add(index);
-            let src =
-                u16::try_from(count).map_err(|_| CodegenError::TooManyRegisters { count, line })?;
-            self.line = line;
+            let src = u16::try_from(count)
+                .map_err(|_| CodegenError::TooManyRegisters { count, origin })?;
             match target {
                 Place::Local(reg) => {
                     if u16::from(*reg) != src {
-                        self.emit(Instr::mov(u16::from(*reg), src));
+                        self.emit_at(Instr::mov(u16::from(*reg), src), origin);
                     }
                 }
                 Place::Upval(upvalue) => {
-                    self.emit(Instr::set_upval(src, u16::from(*upvalue)));
+                    self.emit_at(Instr::set_upval(src, u16::from(*upvalue)), origin);
                 }
                 Place::Global(name) => {
-                    self.emit(Instr::set_global(src, *name, None));
+                    self.emit_at(Instr::set_global(src, *name, None), origin);
                 }
                 Place::Builtin(builtin) => {
-                    self.emit(Instr::set_builtin(src, *builtin));
+                    self.emit_at(Instr::set_builtin(src, *builtin), origin);
                 }
                 Place::Field { name, .. } => {
                     let obj = obj.ok_or_else(|| {
                         Self::internal(ParserFault::AssignmentPlaceRegistersMissing)
                     })?;
-                    self.emit(Instr::set_field(obj, *name, src, None));
+                    self.emit_at(Instr::set_field(obj, *name, src, None), origin);
                 }
                 Place::Index { .. } => {
                     let (Some(obj), Some(key)) = (*obj, *key) else {
                         return Err(Self::internal(ParserFault::AssignmentPlaceRegistersMissing));
                     };
-                    self.emit(Instr::set_table(obj, key, src));
+                    self.emit_at(Instr::set_table(obj, key, src), origin);
                 }
             }
         }
@@ -833,33 +831,32 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn function_stmt(&mut self, target: &Place, nested: u8, line: u32) -> Result<()> {
-        self.error_line = line;
+    fn function_stmt(&mut self, target: &Place, nested: u8, origin: Origin) -> Result<()> {
         match target {
             Place::Local(reg) => {
-                self.emit_at(Instr::closure(u16::from(*reg), u16::from(nested)), line);
+                self.emit_at(Instr::closure(u16::from(*reg), u16::from(nested)), origin);
             }
             Place::Field { object, name } => {
                 let obj = self.expr(object)?;
                 let obj = self.any_reg(obj)?;
-                let closure = self.reserve(1)?;
-                self.emit_at(Instr::closure(closure, u16::from(nested)), line);
-                self.emit_at(Instr::set_field(obj, *name, closure, None), line);
+                let closure = self.reserve(1, origin)?;
+                self.emit_at(Instr::closure(closure, u16::from(nested)), origin);
+                self.emit_at(Instr::set_field(obj, *name, closure, None), origin);
                 self.free_reg(closure);
                 self.free_reg(obj);
             }
             Place::Upval(_) | Place::Global(_) | Place::Builtin(_) => {
-                let closure = self.reserve(1)?;
-                self.emit_at(Instr::closure(closure, u16::from(nested)), line);
+                let closure = self.reserve(1, origin)?;
+                self.emit_at(Instr::closure(closure, u16::from(nested)), origin);
                 match target {
                     Place::Upval(index) => {
-                        self.emit(Instr::set_upval(closure, u16::from(*index)));
+                        self.emit_at(Instr::set_upval(closure, u16::from(*index)), origin);
                     }
                     Place::Global(name) => {
-                        self.emit(Instr::set_global(closure, *name, None));
+                        self.emit_at(Instr::set_global(closure, *name, None), origin);
                     }
                     Place::Builtin(builtin) => {
-                        self.emit(Instr::set_builtin(closure, *builtin));
+                        self.emit_at(Instr::set_builtin(closure, *builtin), origin);
                     }
                     _ => {}
                 }
@@ -872,25 +869,24 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn return_stmt(&mut self, values: &[Expr], line: u32) -> Result<()> {
-        self.error_line = line;
+    fn return_stmt(&mut self, values: &[Expr], origin: Origin) -> Result<()> {
         match values {
             [] => {
-                self.emit_at(Instr::ret(0, RetCount::Fixed(0)), line);
+                self.emit_at(Instr::ret(0, RetCount::Fixed(0)), origin);
             }
             [value] if !value.is_multi() => {
                 let val = self.expr(value)?;
                 let reg = self.any_reg(val)?;
-                self.emit_at(Instr::ret(reg, RetCount::Fixed(1)), line);
+                self.emit_at(Instr::ret(reg, RetCount::Fixed(1)), origin);
                 self.free_reg(reg);
             }
             // `return f(...)` and `return o:m(...)`, a lone unparenthesised
             // call: a proper tail call, as Lua 5.2 and 5.4 guarantee. The
             // call instruction becomes the function's exit, so tail
             // recursion runs at constant call depth.
-            [value] if value.is_multi() && !matches!(value.kind, ExprKind::Vararg { .. }) => {
+            [value] if value.is_multi() && !matches!(value.kind, ExprKind::Vararg) => {
                 let base = self.freereg;
-                let Val::Call(pc) = self.expr(value)? else {
+                let ValKind::Call(pc) = self.expr(value)?.kind else {
                     return Err(Self::internal(
                         ParserFault::MultiValueTailMissingInstruction,
                     ));
@@ -917,7 +913,7 @@ impl Generator<'_> {
                         .map_err(|_| Self::internal(ParserFault::ReturnCountOutOfRange))?;
                     RetCount::Fixed(n)
                 };
-                self.emit_at(Instr::ret(base, count), line);
+                self.emit_at(Instr::ret(base, count), origin);
                 self.freereg = base;
             }
         }
@@ -938,22 +934,19 @@ impl Generator<'_> {
     /// `not` swaps which outcome jumps, never the comparison it wraps
     /// (`not (a < b)` is not `a >= b` when either side is NaN).
     fn cond_jump(&mut self, cond: &Expr, jump_if: bool) -> Result<Vec<usize>> {
-        if cond.line != 0 {
-            self.error_line = cond.line;
-        }
         match &cond.kind {
             ExprKind::True | ExprKind::Num(_) | ExprKind::Str(_) => Ok(if jump_if {
-                vec![self.jump()]
+                vec![self.jump(cond.origin)]
             } else {
                 Vec::new()
             }),
             ExprKind::Nil | ExprKind::False => Ok(if jump_if {
                 Vec::new()
             } else {
-                vec![self.jump()]
+                vec![self.jump(cond.origin)]
             }),
             ExprKind::Paren(inner) => self.cond_jump(inner, jump_if),
-            ExprKind::Not { operand, .. } => self.cond_jump(operand, !jump_if),
+            ExprKind::Not { operand } => self.cond_jump(operand, !jump_if),
             // `and` jumps out false from any operand; `or` jumps out true.
             // For the other outcome only the last operand decides, and an
             // earlier operand's short circuit lands after the whole test.
@@ -968,9 +961,8 @@ impl Generator<'_> {
                 // the boolean `a < b` with `c`.
                 let mut acc = self.expr(&chain.first)?;
                 for link in init {
-                    acc = self.compare_value(link.op, acc, &link.rhs, link.line)?;
+                    acc = self.compare_value(link.op, acc, &link.rhs, link.origin)?;
                 }
-                self.error_line = last.line;
                 // A literal on the left (`2 < n`) is loaded into a scratch
                 // register here. A literal-left form need not swap the
                 // operands (it can compare `k < R` in source order, so the
@@ -1014,13 +1006,13 @@ impl Generator<'_> {
                     _ => {
                         let rhs = self.expr(&last.rhs)?;
                         let rhs_reg = self.any_reg(rhs)?;
-                        self.free_two(lhs, Val::Reg(rhs_reg));
+                        self.free_two(lhs.kind, ValKind::Reg(rhs_reg));
                         Instr::branch_compare(op, lhs_reg, rhs_reg, 0)
                     }
                 };
-                let pc = self.emit_at(branch, last.line);
+                let pc = self.emit_at(branch, last.origin);
                 if over {
-                    let jump = self.jump();
+                    let jump = self.jump(last.origin);
                     self.patch(pc, jump + 1)?;
                     Ok(vec![jump])
                 } else {
@@ -1031,11 +1023,7 @@ impl Generator<'_> {
                 let val = self.expr(cond)?;
                 let reg = self.any_reg(val)?;
                 self.free_reg(reg);
-                Ok(vec![self.emit(if jump_if {
-                    Instr::test_true(reg, 0)
-                } else {
-                    Instr::test_false(reg, 0)
-                })])
+                Ok(vec![self.test_jump(reg, jump_if, val.origin)])
             }
         }
     }
@@ -1067,108 +1055,98 @@ impl Generator<'_> {
     // Expressions
 
     fn expr(&mut self, expr: &Expr) -> Result<Val> {
-        if expr.line != 0 {
-            self.error_line = expr.line;
-        }
-        Ok(match &expr.kind {
-            ExprKind::Nil => Val::Nil,
-            ExprKind::True => Val::True,
-            ExprKind::False => Val::False,
-            ExprKind::Num(idx) => Val::Num(*idx),
-            ExprKind::Str(idx) => Val::Str(*idx),
-            ExprKind::Vararg { line } => {
-                self.error_line = *line;
-                let reg = self.reserve(1)?;
-                Val::Vararg(self.emit_at(Instr::vararg(reg, RetCount::Fixed(1)), *line))
+        let origin = expr.origin;
+        let kind = match &expr.kind {
+            ExprKind::Nil => ValKind::Nil,
+            ExprKind::True => ValKind::True,
+            ExprKind::False => ValKind::False,
+            ExprKind::Num(idx) => ValKind::Num(*idx),
+            ExprKind::Str(idx) => ValKind::Str(*idx),
+            ExprKind::Vararg => {
+                let reg = self.reserve(1, origin)?;
+                ValKind::Vararg(self.emit_at(Instr::vararg(reg, RetCount::Fixed(1)), origin))
             }
-            ExprKind::Local { reg, id } => Val::Local {
+            ExprKind::Local { reg, id } => ValKind::Local {
                 reg: u16::from(*reg),
                 id: *id,
             },
-            ExprKind::Upval(index) => Val::Reloc(self.emit(Instr::get_upval(0, u16::from(*index)))),
-            ExprKind::Global { name, line } => {
-                Val::Reloc(self.emit_at(Instr::get_global(0, *name, None), *line))
+            ExprKind::Upval(index) => {
+                ValKind::Reloc(self.emit_at(Instr::get_upval(0, u16::from(*index)), origin))
             }
-            ExprKind::Builtin(builtin) => Val::Reloc(self.emit(Instr::get_builtin(0, *builtin))),
-            ExprKind::Function { nested, line } => {
-                Val::Reloc(self.emit_at(Instr::closure(0, u16::from(*nested)), *line))
+            ExprKind::Global { name } => {
+                ValKind::Reloc(self.emit_at(Instr::get_global(0, *name, None), origin))
             }
-            ExprKind::Table(table) => {
-                self.error_line = table.line;
-                self.table(table)?
+            ExprKind::Builtin(builtin) => {
+                ValKind::Reloc(self.emit_at(Instr::get_builtin(0, *builtin), origin))
             }
+            ExprKind::Function { nested } => {
+                ValKind::Reloc(self.emit_at(Instr::closure(0, u16::from(*nested)), origin))
+            }
+            ExprKind::Table(table) => return self.table(table, origin),
             ExprKind::Suffixed(suffixed) => {
                 let mut val = self.expr(&suffixed.base)?;
                 for suffix in &suffixed.suffixes {
                     val = self.suffix(val, suffix)?;
                 }
-                val
+                return Ok(val);
             }
             ExprKind::Paren(inner) => {
                 let val = self.expr(inner)?;
-                self.discharge(val)
+                return Ok(self.discharge(val));
             }
             ExprKind::Arith(chain) => {
                 let mut acc = self.expr(&chain.first)?;
                 for link in &chain.rest {
-                    acc = self.arith(link.op, acc, &link.rhs, link.line)?;
+                    acc = self.arith(link.op, acc, &link.rhs, link.origin)?;
                 }
-                acc
+                return Ok(acc);
             }
-            ExprKind::Pow {
-                base,
-                exponent,
-                line,
-            } => {
+            ExprKind::Pow { base, exponent } => {
                 let acc = self.expr(base)?;
-                self.arith(ArithOp::Pow, acc, exponent, *line)?
+                return self.arith(ArithOp::Pow, acc, exponent, origin);
             }
-            ExprKind::Concat { operands, line } => {
-                self.error_line = *line;
+            ExprKind::Concat { operands } => {
                 let first = self.freereg;
                 for operand in operands {
                     let val = self.expr(operand)?;
                     self.next_reg(val)?;
                 }
                 self.freereg = first;
-                Val::Reloc(self.emit_at(Instr::concat(0, first, operands.len() as u16), *line))
+                ValKind::Reloc(self.emit_at(Instr::concat(0, first, operands.len() as u16), origin))
             }
             ExprKind::Compare(chain) => {
                 let mut acc = self.expr(&chain.first)?;
                 for link in &chain.rest {
-                    acc = self.compare_value(link.op, acc, &link.rhs, link.line)?;
+                    acc = self.compare_value(link.op, acc, &link.rhs, link.origin)?;
                 }
-                acc
+                return Ok(acc);
             }
-            ExprKind::And(operands) => self.logical(operands, false)?,
-            ExprKind::Or(operands) => self.logical(operands, true)?,
-            ExprKind::Not { operand, line } => {
+            ExprKind::And(operands) => return self.logical(operands, false, origin),
+            ExprKind::Or(operands) => return self.logical(operands, true, origin),
+            ExprKind::Not { operand } => {
                 let val = self.expr(operand)?;
-                self.error_line = *line;
                 let reg = self.any_reg(val)?;
                 self.free_reg(reg);
-                Val::Reloc(self.emit_at(Instr::not(0, reg), *line))
+                ValKind::Reloc(self.emit_at(Instr::not(0, reg), origin))
             }
-            ExprKind::Len { operand, line } => {
+            ExprKind::Len { operand } => {
                 let val = self.expr(operand)?;
-                self.error_line = *line;
                 let reg = self.any_reg(val)?;
                 self.free_reg(reg);
-                Val::Reloc(self.emit_at(Instr::len(0, reg), *line))
+                ValKind::Reloc(self.emit_at(Instr::len(0, reg), origin))
             }
-            ExprKind::Neg { operand, line } => {
+            ExprKind::Neg { operand } => {
                 let val = self.expr(operand)?;
-                self.error_line = *line;
                 let reg = self.any_reg(val)?;
                 self.free_reg(reg);
-                Val::Reloc(self.emit_at(Instr::unm(0, reg), *line))
+                ValKind::Reloc(self.emit_at(Instr::unm(0, reg), origin))
             }
-        })
+        };
+        Ok(Val::new(kind, origin))
     }
 
     /// `left op right` for an arithmetic operator.
-    fn arith(&mut self, op: ArithOp, left: Val, right: &Expr, line: u32) -> Result<Val> {
-        self.error_line = line;
+    fn arith(&mut self, op: ArithOp, left: Val, right: &Expr, origin: Origin) -> Result<Val> {
         let left = self.operand_before(left, right.may_execute)?;
         let rhs = self.expr(right)?;
         // The right operand as an instruction can take it: a pool literal or
@@ -1177,12 +1155,13 @@ impl Generator<'_> {
             Num(u16),
             Reg(u16),
         }
-        let rhs = match self.discharge(rhs) {
-            Val::Num(idx) => Rhs::Num(idx),
-            other => Rhs::Reg(self.any_reg(other)?),
+        let rhs = self.discharge(rhs);
+        let rhs = match rhs.kind {
+            ValKind::Num(idx) => Rhs::Num(idx),
+            _ => Rhs::Reg(self.any_reg(rhs)?),
         };
-        let (operands, b, c, left) = match (left, rhs) {
-            (Val::Num(lhs), Rhs::Num(rhs_idx)) => {
+        let (operands, b, c, left) = match (left.kind, rhs) {
+            (ValKind::Num(_), Rhs::Num(rhs_idx)) => {
                 // Two literal operands: the parser never folds, so the
                 // operation runs, and is charged, at runtime. A
                 // constant-constant opcode (or `-k`) was weighed and not
@@ -1199,46 +1178,47 @@ impl Generator<'_> {
                 // (scratch included), with canonical dispatch as the
                 // fallback. Typed regions already compute literal values
                 // once per entry (`FastPass` in `vm/numeric_loop.rs`).
-                let reg = self.next_reg(Val::Num(lhs))?;
-                (ArithOperands::RegConst, reg, rhs_idx, Val::Reg(reg))
+                let reg = self.next_reg(left)?;
+                (ArithOperands::RegConst, reg, rhs_idx, ValKind::Reg(reg))
             }
-            (Val::Num(lhs), Rhs::Reg(reg)) => (ArithOperands::ConstReg, lhs, reg, Val::Num(lhs)),
-            (left, Rhs::Num(rhs_idx)) => {
+            (ValKind::Num(lhs), Rhs::Reg(reg)) => (ArithOperands::ConstReg, lhs, reg, left.kind),
+            (_, Rhs::Num(rhs_idx)) => {
                 let (reg, left) = self.operand_reg(left)?;
-                (ArithOperands::RegConst, reg, rhs_idx, left)
+                (ArithOperands::RegConst, reg, rhs_idx, left.kind)
             }
-            (left, Rhs::Reg(rhs_reg)) => {
+            (_, Rhs::Reg(rhs_reg)) => {
                 let (lhs_reg, left) = self.operand_reg(left)?;
-                (ArithOperands::RegReg, lhs_reg, rhs_reg, left)
+                (ArithOperands::RegReg, lhs_reg, rhs_reg, left.kind)
             }
         };
         let rhs_val = match operands {
-            ArithOperands::RegConst => Val::Num(c),
-            _ => Val::Reg(c),
+            ArithOperands::RegConst => ValKind::Num(c),
+            _ => ValKind::Reg(c),
         };
         self.free_two(left, rhs_val);
-        Ok(Val::Reloc(
-            self.emit_at(Instr::arith(op, operands, 0, b, c), line),
-        ))
+        Ok(self.reloc(Instr::arith(op, operands, 0, b, c), origin))
     }
 
     /// `left op right` for a comparison producing a boolean.
-    fn compare_value(&mut self, op: CompareOp, left: Val, right: &Expr, line: u32) -> Result<Val> {
-        self.error_line = line;
+    fn compare_value(
+        &mut self,
+        op: CompareOp,
+        left: Val,
+        right: &Expr,
+        origin: Origin,
+    ) -> Result<Val> {
         let left = self.operand_before(left, right.may_execute)?;
         let (lhs_reg, left) = self.operand_reg(left)?;
         let rhs = self.expr(right)?;
         let rhs_reg = self.any_reg(rhs)?;
-        self.free_two(left, Val::Reg(rhs_reg));
-        Ok(Val::Reloc(
-            self.emit_at(Instr::compare(op, 0, lhs_reg, rhs_reg), line),
-        ))
+        self.free_two(left.kind, ValKind::Reg(rhs_reg));
+        Ok(self.reloc(Instr::compare(op, 0, lhs_reg, rhs_reg), origin))
     }
 
     /// `a and b and ...` (or `or` when `or` is set): each operand lands in
     /// one fresh register, and a falsy (truthy) one skips the rest.
-    fn logical(&mut self, operands: &[Expr], or: bool) -> Result<Val> {
-        let dst = self.reserve(1)?;
+    fn logical(&mut self, operands: &[Expr], or: bool, origin: Origin) -> Result<Val> {
+        let dst = self.reserve(1, origin)?;
         let mut exits = Vec::new();
         for (index, operand) in operands.iter().enumerate() {
             let val = self.expr(operand)?;
@@ -1246,29 +1226,21 @@ impl Generator<'_> {
             self.free_val(val);
             self.discharge_into(val, dst);
             if index + 1 < operands.len() {
-                exits.push(self.emit(if or {
-                    Instr::test_true(dst, 0)
-                } else {
-                    Instr::test_false(dst, 0)
-                }));
+                exits.push(self.test_jump(dst, or, val.origin));
             }
         }
         self.patch_here(&exits)?;
-        Ok(Val::Reg(dst))
+        Ok(Val::new(ValKind::Reg(dst), origin))
     }
 
     fn suffix(&mut self, object: Val, suffix: &Suffix) -> Result<Val> {
         match suffix {
-            Suffix::Field { name, line } => {
-                self.error_line = *line;
+            Suffix::Field { name, origin } => {
                 let reg = self.any_reg(object)?;
                 self.free_reg(reg);
-                Ok(Val::Reloc(
-                    self.emit_at(Instr::get_field(0, reg, *name, None), *line),
-                ))
+                Ok(self.reloc(Instr::get_field(0, reg, *name, None), *origin))
             }
-            Suffix::Index { key, line } => {
-                self.error_line = *line;
+            Suffix::Index { key, origin } => {
                 let obj = self.operand_before(object, key.may_execute)?;
                 let (obj_reg, obj) = self.operand_reg(obj)?;
                 let k = self.expr(key)?;
@@ -1289,10 +1261,8 @@ impl Generator<'_> {
                 // and value-form comparisons with a literal are the same
                 // fusion and were not built for that reason.
                 let key_reg = self.any_reg(k)?;
-                self.free_two(obj, Val::Reg(key_reg));
-                Ok(Val::Reloc(
-                    self.emit_at(Instr::get_table(0, obj_reg, key_reg), *line),
-                ))
+                self.free_two(obj.kind, ValKind::Reg(key_reg));
+                Ok(self.reloc(Instr::get_table(0, obj_reg, key_reg), *origin))
             }
             Suffix::Call(call) => self.call(object, call),
             Suffix::Method(method) => self.method_call(object, method),
@@ -1340,45 +1310,43 @@ impl Generator<'_> {
     // activation, so the savings are the per-activation overhead every Lua
     // call pays, not something only inlining gets.
     fn call(&mut self, callee: Val, call: &CallSuffix) -> Result<Val> {
-        self.error_line = call.line;
         let base = self.next_reg(callee)?;
         let args = self.call_args(&call.args, 0)?;
         let pc = self.emit_at(
             Instr::call(base, args, RetCount::Fixed(1), false),
-            call.line,
+            call.origin,
         );
         self.freereg = base;
-        self.reserve(1)?;
-        Ok(Val::Call(pc))
+        self.reserve(1, call.origin)?;
+        Ok(Val::new(ValKind::Call(pc), call.origin))
     }
 
     fn method_call(&mut self, object: Val, method: &MethodSuffix) -> Result<Val> {
-        self.error_line = method.lookup_line;
         let obj = self.any_reg(object)?;
         self.free_reg(obj);
-        let base = self.reserve(2)?;
+        let base = self.reserve(2, method.lookup_origin)?;
         self.emit_at(
             Instr::self_(base, obj, method.name, None),
-            method.lookup_line,
+            method.lookup_origin,
         );
         let args = self.call_args(&method.args, 1)?;
         let pc = self.emit_at(
             Instr::call(base, args, RetCount::Fixed(1), true),
-            method.line,
+            method.origin,
         );
         self.freereg = base;
-        self.reserve(1)?;
-        Ok(Val::Call(pc))
+        self.reserve(1, method.origin)?;
+        Ok(Val::new(ValKind::Call(pc), method.origin))
     }
 
-    fn table(&mut self, table: &TableExpr) -> Result<Val> {
-        let reg = self.reserve(1)?;
+    fn table(&mut self, table: &TableExpr, origin: Origin) -> Result<Val> {
+        let reg = self.reserve(1, origin)?;
         let alloc = match table.alloc {
             TableAlloc::Plain => Instr::new_table(reg),
             TableAlloc::Presized(capacity) => Instr::new_table_presized(reg, capacity),
             TableAlloc::Template(template) => Instr::new_table_template(reg, template),
         };
-        self.emit_at(alloc, table.line);
+        self.emit_at(alloc, origin);
         // The parser selects templates only for unique, all-named fields, so
         // this walk cannot put a positional batch or computed-key insert
         // before a pinned write. Keep source order because value expressions
@@ -1400,7 +1368,7 @@ impl Generator<'_> {
                 TableItem::Named {
                     name,
                     value,
-                    line,
+                    origin,
                     pinned,
                 } => {
                     let val = self.expr(value)?;
@@ -1409,31 +1377,37 @@ impl Generator<'_> {
                         Some(entry) => Instr::init_field_pinned(reg, *name, src, *entry),
                         None => Instr::init_field(reg, *name, src),
                     };
-                    self.emit_at(instr, *line);
+                    self.emit_at(instr, *origin);
                     self.free_reg(src);
                 }
-                TableItem::Keyed { key, value, line } => {
+                TableItem::Keyed { key, value, origin } => {
                     let k = self.expr(key)?;
                     let k = self.operand_before(k, value.may_execute)?;
                     let (key_reg, k) = self.operand_reg(k)?;
                     let val = self.expr(value)?;
                     let src = self.any_reg(val)?;
-                    self.emit_at(Instr::init_index(reg, key_reg, src), *line);
-                    self.free_two(k, Val::Reg(src));
+                    self.emit_at(Instr::init_index(reg, key_reg, src), *origin);
+                    self.free_two(k.kind, ValKind::Reg(src));
                 }
-                TableItem::Flush { count, batch, line } => {
-                    self.emit_at(Instr::set_list(reg, *count, *batch), *line);
+                TableItem::Flush {
+                    count,
+                    batch,
+                    origin,
+                } => {
+                    self.emit_at(Instr::set_list(reg, *count, *batch), *origin);
                     self.freereg = reg + 1;
                 }
             }
         }
-        Ok(Val::Reg(reg))
+        Ok(Val::new(ValKind::Reg(reg), origin))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CodegenError, Generator, MAX_JUMP_OFFSET, OPEN_COUNT, Result, Val};
+    use super::{
+        CodegenError, Generator, MAX_JUMP_OFFSET, OPEN_COUNT, Origin, Result, Val, ValKind,
+    };
     use crate::compiler::ast::{
         CallSuffix, CompareChain, CompareLink, Expr, ExprKind, MethodSuffix, Stmt, Suffix,
         TableAlloc, TableExpr, TableItem,
@@ -1444,8 +1418,6 @@ mod tests {
         Generator {
             code: Vec::new(),
             lines: Vec::new(),
-            line: 1,
-            error_line: 2,
             freereg,
             nactive: 0,
             max_stack: freereg,
@@ -1455,10 +1427,19 @@ mod tests {
         }
     }
 
+    fn at(line: u32) -> Origin {
+        Origin {
+            line,
+            start: line * 10,
+        }
+    }
+
+    fn literal(line: u32) -> Val {
+        Val::new(ValKind::Num(0), at(line))
+    }
+
     fn expression(kind: ExprKind, line: u32) -> Expr {
-        let mut expr = Expr::new(kind);
-        expr.line = line;
-        expr
+        Expr::new(at(line), kind)
     }
 
     fn number(line: u32) -> Expr {
@@ -1467,7 +1448,10 @@ mod tests {
 
     fn register_error<T>(result: Result<T>) -> (usize, u32) {
         match result {
-            Err(CodegenError::TooManyRegisters { count, line }) => (count, line),
+            Err(CodegenError::TooManyRegisters { count, origin }) => {
+                assert_eq!(origin.start, origin.line * 10);
+                (count, origin.line)
+            }
             Err(error) => panic!("expected a register-limit error, got {error:?}"),
             Ok(_) => panic!("expected a register-limit error"),
         }
@@ -1480,12 +1464,14 @@ mod tests {
     #[test]
     fn register_exhaustion_is_a_limit_and_preserves_the_allocator() {
         let mut generator = generator(0);
-        generator.reserve(u16::MAX - 1).expect("largest frame fits");
+        generator
+            .reserve(u16::MAX - 1, at(1))
+            .expect("largest frame fits");
         for extra in [1, 2] {
             assert!(matches!(
-                generator.reserve(extra),
-                Err(CodegenError::TooManyRegisters { count, line: 2 })
-                    if count == usize::from(u16::MAX - 1) + usize::from(extra)
+                generator.reserve(extra, at(2)),
+                Err(CodegenError::TooManyRegisters { count, origin })
+                    if origin.line == 2 && count == usize::from(u16::MAX - 1) + usize::from(extra)
             ));
             assert_eq!(generator.freereg, u16::MAX - 1);
         }
@@ -1503,7 +1489,7 @@ mod tests {
             first: 0,
             count: 1,
             values,
-            line: 5,
+            origin: at(5),
         }));
 
         assert_eq!(count, register_count());
@@ -1517,7 +1503,7 @@ mod tests {
             first: 0,
             count: register_count(),
             values: Vec::new(),
-            line: 17,
+            origin: at(17),
         }));
 
         assert_eq!(count, register_count());
@@ -1525,27 +1511,26 @@ mod tests {
     }
 
     #[test]
-    fn concat_register_exhaustion_reports_the_operator_line() {
+    fn concat_register_exhaustion_reports_the_operand_line() {
         let concat = expression(
             ExprKind::Concat {
-                operands: vec![number(0), number(0)],
-                line: 23,
+                operands: vec![number(22), number(24)],
             },
-            4,
+            23,
         );
         let mut generator = generator(OPEN_COUNT - 2);
 
         let (count, line) = register_error(generator.expr(&concat));
 
         assert_eq!(count, register_count());
-        assert_eq!(line, 23);
+        assert_eq!(line, 24);
     }
 
     #[test]
     fn logical_register_exhaustion_reports_the_expression_line() {
         for kind in [
-            ExprKind::And(vec![number(0), number(0)]),
-            ExprKind::Or(vec![number(0), number(0)]),
+            ExprKind::And(vec![number(22), number(24)]),
+            ExprKind::Or(vec![number(22), number(24)]),
         ] {
             let logical = expression(kind, 29);
             let mut generator = generator(OPEN_COUNT - 1);
@@ -1561,11 +1546,11 @@ mod tests {
     fn call_argument_register_exhaustion_reports_the_argument_line() {
         let call = CallSuffix {
             args: vec![number(31), number(32)],
-            line: 19,
+            origin: at(19),
         };
         let mut generator = generator(OPEN_COUNT - 2);
 
-        let (count, line) = register_error(generator.call(Val::Num(0), &call));
+        let (count, line) = register_error(generator.call(literal(1), &call));
 
         assert_eq!(count, register_count());
         assert_eq!(line, 31);
@@ -1575,17 +1560,17 @@ mod tests {
     fn method_argument_register_exhaustion_reports_the_argument_line() {
         let method = MethodSuffix {
             name: 0,
-            lookup_line: 19,
+            lookup_origin: at(19),
             args: vec![number(31), number(37)],
-            line: 20,
+            origin: at(20),
         };
         let mut generator = generator(OPEN_COUNT - 4);
 
-        let (count, line) = register_error(generator.method_call(Val::Num(0), &method));
+        let (count, line) = register_error(generator.method_call(literal(1), &method));
 
         assert_eq!(count, register_count());
         assert_eq!(line, 37);
-        assert_eq!(generator.lines, vec![1, 19, 19]);
+        assert_eq!(generator.lines, vec![1, 19, 31]);
     }
 
     #[test]
@@ -1593,7 +1578,7 @@ mod tests {
         let values = [number(41), number(43)];
         let mut generator = generator(OPEN_COUNT - 1);
 
-        let (count, line) = register_error(generator.return_stmt(&values, 19));
+        let (count, line) = register_error(generator.return_stmt(&values, at(19)));
 
         assert_eq!(count, register_count());
         assert_eq!(line, 41);
@@ -1604,8 +1589,7 @@ mod tests {
         let table = expression(
             ExprKind::Table(Box::new(TableExpr {
                 alloc: TableAlloc::Plain,
-                line: 47,
-                items: vec![TableItem::Positional(number(0))],
+                items: vec![TableItem::Positional(number(48))],
             })),
             47,
         );
@@ -1614,39 +1598,42 @@ mod tests {
         let (count, line) = register_error(generator.expr(&table));
 
         assert_eq!(count, register_count());
-        assert_eq!(line, 47);
+        assert_eq!(line, 48);
         assert_eq!(generator.lines, vec![47]);
     }
 
     #[test]
-    fn suffix_register_exhaustion_reports_the_suffix_line() {
+    fn suffix_register_exhaustion_reports_the_receiver_line() {
         let mut index_generator = generator(OPEN_COUNT - 1);
         let index = Suffix::Index {
-            key: number(0),
-            line: 53,
+            key: number(54),
+            origin: at(53),
         };
-        let (count, line) = register_error(index_generator.suffix(Val::Num(0), &index));
+        let (count, line) = register_error(index_generator.suffix(literal(52), &index));
         assert_eq!(count, register_count());
-        assert_eq!(line, 53);
+        assert_eq!(line, 52);
 
         let mut field_generator = generator(OPEN_COUNT - 1);
-        let field = Suffix::Field { name: 0, line: 59 };
-        let (count, line) = register_error(field_generator.suffix(Val::Num(0), &field));
+        let field = Suffix::Field {
+            name: 0,
+            origin: at(59),
+        };
+        let (count, line) = register_error(field_generator.suffix(literal(58), &field));
         assert_eq!(count, register_count());
-        assert_eq!(line, 59);
+        assert_eq!(line, 58);
     }
 
     #[test]
-    fn condition_comparison_register_exhaustion_reports_the_operator_line() {
+    fn condition_comparison_register_exhaustion_reports_the_operand_line() {
         let condition = expression(
             ExprKind::Compare(Box::new(CompareChain {
-                first: number(0),
+                first: number(60),
                 rest: vec![CompareLink {
                     op: CompareOp::Eq,
                     // A literal right operand takes no register, so the
                     // second register comes from an upvalue read.
-                    rhs: expression(ExprKind::Upval(0), 0),
-                    line: 61,
+                    rhs: expression(ExprKind::Upval(0), 62),
+                    origin: at(61),
                 }],
             })),
             4,
@@ -1656,7 +1643,7 @@ mod tests {
         let (count, line) = register_error(generator.cond_false(&condition));
 
         assert_eq!(count, register_count());
-        assert_eq!(line, 61);
+        assert_eq!(line, 62);
     }
 
     #[test]
@@ -1671,10 +1658,9 @@ mod tests {
     }
 
     #[test]
-    fn register_error_hint_does_not_change_line_info_stamps() {
+    fn failed_reservation_preserves_emitted_lines() {
         let mut generator = generator(OPEN_COUNT - 1);
-        generator.line = 3;
-        generator.emit(Instr::load_bool(0, true));
+        generator.emit_at(Instr::load_bool(0, true), at(3));
         let value = generator
             .expr(&number(67))
             .expect("a literal itself needs no temporary register");
@@ -1684,7 +1670,6 @@ mod tests {
         assert_eq!(count, register_count());
         assert_eq!(line, 67);
         assert_eq!(generator.lines, vec![3]);
-        assert_eq!(generator.line, 3);
     }
 
     /// A jump reaches exactly `MAX_JUMP_OFFSET` instructions forward; one
@@ -1694,8 +1679,7 @@ mod tests {
     #[test]
     fn jump_patching_rejects_offsets_past_the_encoding() {
         let mut generator = generator(0);
-        generator.error_line = 0;
-        let pc = generator.jump();
+        let pc = generator.jump(at(1));
         let farthest = usize::try_from(MAX_JUMP_OFFSET).expect("the offset is positive") + 1;
         generator
             .patch(pc, farthest)

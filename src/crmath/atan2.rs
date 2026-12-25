@@ -197,6 +197,14 @@ macro_rules! kernel {
             }
         }
 
+        /// Subtract aligned significands modulo 2^192.
+        #[$inline]
+        $(#[$feature])*
+        fn sub192(ah: u128, al: u64, bh: u128, bl: u64) -> (u128, u64) {
+            let (lo, borrow) = al.overflowing_sub(bl);
+            (ah.wrapping_sub(bh).wrapping_sub(u128::from(borrow)), lo)
+        }
+
         /// Leading zeros of the 192-bit significand `(hi, l)`.
         #[$inline]
         $(#[$feature])*
@@ -238,8 +246,7 @@ macro_rules! kernel {
             };
             if a.sgn ^ b.sgn != 0 {
                 // Subtraction.
-                let tl = a.l.wrapping_sub(t_l);
-                let th = a.hi().wrapping_sub(t_h).wrapping_sub(u128::from(tl > a.l));
+                let (th, tl) = sub192(a.hi(), a.l, t_h, t_l);
                 let ex = clz192(th, tl);
                 if ex <= 1 || sh == 0 {
                     let (rh, rl) = lshift(th, tl, ex);
@@ -251,8 +258,7 @@ macro_rules! kernel {
                     // left before subtracting, which makes the subtraction exact.
                     let (bh, bl) = lshift(b.hi(), b.l, ex - sh);
                     let (ah, al) = lshift(a.hi(), a.l, ex);
-                    let tl = al.wrapping_sub(bl);
-                    let th = ah.wrapping_sub(bh).wrapping_sub(u128::from(tl > al));
+                    let (th, tl) = sub192(ah, al, bh, bl);
                     let ex1 = clz192(th, tl);
                     let (rh, rl) = lshift(th, tl, ex1);
                     r.set_hi(rh);
@@ -431,6 +437,17 @@ macro_rules! kernel {
             div_tint(&tint_fromd(b), &tint_fromd(a))
         }
 
+        /// Reduce the magnitude by two units of the original low limb.
+        $(#[$feature])*
+        fn nudge_toward_zero(z: &mut Tint) {
+            let (hi, lo) = sub192(z.hi(), z.l, 0, 2);
+            let shift = u64::from(hi >> 127 == 0);
+            let (hi, lo) = lshift(hi, lo, shift);
+            z.set_hi(hi);
+            z.l = lo;
+            z.ex -= shift as i64;
+        }
+
         /// Accurate path: a [29,29] rational approximation of atan on [0, 1].
         #[cold]
         #[inline(never)]
@@ -463,13 +480,31 @@ macro_rules! kernel {
             } else {
                 div_tint_d(y, x)
             };
-            // For |y/x| < 2^-96 and x > 0, atan(y/x) rounds like y/x nudged towards
-            // zero (subtract 2 from the low limb).
             if !inv && x > 0.0 && z.ex <= -96 {
-                z.l = z.l.wrapping_sub(2);
-                z.m = z.m.wrapping_sub(u64::from(z.l < 2));
-                z.h = z.h.wrapping_sub(u64::from(z.m < 1));
-                return tint_tod(&z, 1);
+                // In units of the low limb, division errs by < 2^6.47 and
+                // 0 < r - atan(r) < r^3/3 < 1 unit for r = |y/x| here.
+                // Every nearby binary64 midpoint (even for subnormals) is
+                // a multiple of 2^(z.ex-64), the spacing of h. In these
+                // grid units r is an integer ratio of
+                // two <=53-bit significands scaled by a nonnegative power
+                // of two. Unless exact on that grid it misses every grid
+                // point by >= 2^-53, i.e. >= 2^75 low units.
+                let on_grid = (z.m == 0 && z.l < 128) || (z.m == u64::MAX && !z.l < 128);
+                if on_grid {
+                    // A dyadic quotient has <=53 significant bits. Recover it
+                    // exactly even if division approached it from either side.
+                    // t != 0 makes the scaled quotient normal, and r < 2^-95
+                    // leaves ample headroom for scaling y.
+                    z = tint_fromd((y * h!("0x1p54")) / x);
+                    z.ex -= 54;
+                }
+                nudge_toward_zero(&mut z);
+                // On the grid the exact nudge is a rounding surrogate for
+                // atan: both lie strictly below the same grid point in
+                // magnitude. Use 1 to retain the tail of that exact surrogate
+                // (0 means exact binary64). Off the grid 128 covers division,
+                // the nudge and the omitted cubic term together.
+                return tint_tod(&z, if on_grid { 1 } else { 128 });
             }
             // The rational approximation is for z > 0.
             let sz = z.sgn;
@@ -700,6 +735,81 @@ macro_rules! kernel {
                 };
                 let _ = tint_tod(&a, err);
                 take_uncertified_rounding()
+            }
+
+            #[test]
+            fn nudge_propagates_only_actual_borrows() {
+                let h = 0xc000_0000_0000_0000;
+                let max = u64::MAX;
+                for (m, l, expected) in [
+                    (0, 0, (h - 1, max, max - 1)),
+                    (0, 1, (h - 1, max, max)),
+                    (0, 2, (h, 0, 0)),
+                    (0, 3, (h, 0, 1)),
+                    (1, 0, (h, 0, max - 1)),
+                    (1, 1, (h, 0, max)),
+                    (1, 2, (h, 1, 0)),
+                    (1, 3, (h, 1, 1)),
+                ] {
+                    let mut z = Tint {
+                        h,
+                        m,
+                        l,
+                        ex: -1073,
+                        sgn: 1,
+                    };
+                    nudge_toward_zero(&mut z);
+                    assert_eq!((z.h, z.m, z.l), expected, "m={m}, l={l}");
+                    assert_eq!((z.ex, z.sgn), (-1073, 1));
+                }
+            }
+
+            #[test]
+            fn nudge_normalizes_across_a_power_of_two() {
+                let mut z = tint_fromd(h!("0x1p-100"));
+                nudge_toward_zero(&mut z);
+                assert_eq!((z.h, z.m, z.l), (u64::MAX, u64::MAX, u64::MAX - 3));
+                assert_eq!((z.ex, z.sgn), (-100, 0));
+            }
+
+            #[test]
+            fn tiny_midpoints_round_toward_zero_for_both_signs() {
+                let u = from_bits(1);
+                let z = div_tint_d(3.0 * u, 2.0);
+                assert_eq!((z.h, z.m, z.l, z.ex), (0xc000_0000_0000_0000, 0, 0, -1073));
+                for sign in [1.0, -1.0] {
+                    for (n, lower) in [(3, 1), (5, 2)] {
+                        let got = atan2(sign * from_bits(n), 2.0);
+                        assert_eq!(bits(got), bits(sign * from_bits(lower)));
+                    }
+                }
+            }
+
+            #[test]
+            fn tiny_ratios_match_oracle() {
+                use crate::crmath::tests::oracle::{Func, certify};
+                use crate::crmath::tests::{fma_modes, with_forced_fma};
+
+                let u = from_bits(1);
+                let small = h!("0x1p-100");
+                assert_ne!(div_tint_d(small, 3.0).l, 0);
+                for (y, x) in [
+                    (small, 2.0),
+                    (small, 3.0),
+                    (3.0 * u, 2.0),
+                    (9.0 * u, 6.0),
+                    (5.0 * u, 3.0),
+                    (from_bits(0x001f_ffff_ffff_ffff), 2.0),
+                ] {
+                    for y in [y, -y] {
+                        let expected = certify(Func::Atan2, y, x)
+                            .unwrap_or_else(|message| panic!("{message}"));
+                        for mode in fma_modes() {
+                            let got = with_forced_fma(mode, || Func::Atan2.port(y, x));
+                            assert_eq!(bits(got), bits(expected), "y={y:e}, x={x}, {mode:?}");
+                        }
+                    }
+                }
             }
 
             // Synthetic limbs, not reachable witnesses: this tests the detector.

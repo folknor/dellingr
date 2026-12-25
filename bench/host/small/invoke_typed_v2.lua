@@ -1,8 +1,9 @@
--- Harness scenario: invoke_stack
--- The same Rust-to-Lua call as invoke_typed through the stack sequence: push
--- two numbers, `call_anchor`, `to_number`, `pop`. Same `step`, same count.
+-- Harness scenario: invoke_typed_v2
+-- Rust-to-Lua calls with arguments and a result through `State::invoke`
+-- (`(f64, f64)` in, one `f64` out), the host-boundary cost a host pays per
+-- entity per tick. Pairs with invoke_stack_v2: same `step`, same count.
 
-count = 60000000
+count = 200000
 
 function step(a, b)
     return a * 2 + b

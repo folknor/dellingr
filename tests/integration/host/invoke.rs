@@ -143,6 +143,25 @@ fn a_call_error_restores_the_stack_and_notifies_once() {
 }
 
 #[test]
+fn the_whole_argument_tuple_must_fit_before_the_callee_is_pushed() {
+    let (mut state, recorder) = Recorder::state();
+    let f = define(&mut state, "function f() error('unexpected call') end", "f");
+    let cap = dellingr::limits::MAX_STACK_SIZE;
+    state.set_top((cap - 3) as isize).unwrap();
+    state.push_number(42.0).unwrap();
+    let err = state
+        .invoke::<_, ()>(&f, (true, false))
+        .expect_err("only the callee and first argument fit");
+    assert!(matches!(
+        err.kind(),
+        ErrorKind::StackOverflow { size, limit } if *size == cap + 1 && *limit == cap
+    ));
+    assert_eq!(state.get_top(), cap - 2);
+    assert_eq!(state.to_number(-1).unwrap(), 42.0);
+    assert_eq!(recorder.error_count(), 0);
+}
+
+#[test]
 fn a_foreign_anchor_is_refused_before_anything_runs() {
     let (mut state, recorder) = Recorder::state();
     let mut other = State::new();

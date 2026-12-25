@@ -1,5 +1,5 @@
 local function scenario(stdout, stderr, meter)
-    local params = { "--scenario", "state_new" }
+    local params = { "--scenario", "state_new_v2" }
     if meter then
         params[3] = "--meter"
         params[4] = meter
@@ -19,8 +19,8 @@ local function expect_failure(stdout, stderr, reason, meter)
     end
 end
 
-local verdict = "host/state_new: 42: true"
-local kvs = "measured_us=125\ncount=42\nscenario=state_new\n"
+local verdict = "host/state_new_v2: 42: true"
+local kvs = "measured_us=125\ncount=42\nscenario=state_new_v2\n"
 
 test("host records the harness report and returns the scenario verdict", function()
     local r = scenario("setup output\n" .. verdict .. "\n",
@@ -28,10 +28,10 @@ test("host records the harness report and returns the scenario verdict", functio
     if r.outcome ~= "completed" then error(r.reason or r.outcome) end
     if r.verdict ~= verdict then error("wrong scenario verdict") end
     if r.record.measured_us ~= 125 or r.record.count ~= 42
-        or r.record.scenario ~= "state_new" then
+        or r.record.scenario ~= "state_new_v2" then
         error("wrong scenario record")
     end
-    if r.calls[1].argv[1] ~= project_root .. "/bench/host/state_new.lua"
+    if r.calls[1].argv[1] ~= project_root .. "/bench/host/state_new_v2.lua"
         or r.calls[1].hotpath ~= "harness" then
         error("wrong scenario harness call")
     end
@@ -48,12 +48,12 @@ test("host refuses a report without count", function()
 end)
 
 test("host refuses stdout without a success line", function()
-    expect_failure("host/state_new: 42: false\n", kvs,
+    expect_failure("host/state_new_v2: 42: false\n", kvs,
         "the scenario printed no success line")
 end)
 
 test("host refuses a verdict count that disagrees with the report", function()
-    expect_failure("host/state_new: 41: true\n", kvs,
+    expect_failure("host/state_new_v2: 41: true\n", kvs,
         "the success line's count disagrees with the count KV")
 end)
 

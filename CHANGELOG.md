@@ -6,7 +6,42 @@ All notable changes to dellingr are documented here. The format follows
 
 ## [Unreleased]
 
-`COST_MODEL_VERSION` is 9 (unchanged).
+Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
+`COST_MODEL_VERSION` is 10 (was 9).
+
+### Changed (breaking)
+
+- **Replay-visible:** a math function called with a bad argument costs
+  nothing and reports the argument error even at a spent budget, as
+  `docs/budget.md` promised. Successful calls cost what they did.
+- **Replay-visible (saves):** a save keeps the initialization names of a
+  library table that `State::open_libs` later replaced, so a field the script
+  no longer has does not come back on load.
+
+### Fixed
+
+- **Replay-visible:** decimal literals and numeric string conversions whose
+  large exponent cancels a long mantissa convert to the right value.
+- **Replay-visible (saves):** bytecode listings and interrupted-loop errors
+  name the line of the loop, not an unrelated statement. Saved line tables
+  change with it. A register-limit error carries its column.
+- **Replay-visible (edited saves only):** an `ipairs` step refused by the
+  budget no longer overwrites loop variables a closure still captures.
+- `math.atan2` and two-argument `math.atan` subtract and certify tiny ratios
+  correctly. No input with a changed result is known.
+- Argument errors number the arguments as written for calls through `__call`,
+  chained and method calls included. A failure on a callable value the call
+  inserted reads `bad __call receiver #N`. `ArgError::arg_number` is
+  unchanged.
+- Generic code over the `InvokeArg`, `InvokeArgs`, `InvokeResult` and
+  `InvokeResults` bounds can no longer push past the stack cap or read values
+  outside the current callback's frame.
+- A host error discarded after a swallowed panic is dropped before the unwind
+  starts, so its destructor cannot turn the panic into an abort.
+- An `Interrupt` is no longer held up by a `table.insert` or `table.remove`
+  that the budget stops partway through a sparse array.
+- Creating a function with many repeated captured field accesses, or a long
+  condition chain, no longer does cubic or quadratic planning work.
 
 ## [0.8.0] - 2026-12-01
 

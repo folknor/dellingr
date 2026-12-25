@@ -3523,6 +3523,53 @@ impl TableEditor<'_> {
         self.table.set_list_tracked(self.resident, first, values)
     }
 
+    /// Copy a nonempty paid prefix of a one-key shift in overlap order.
+    /// Only the stored window and one edge can matter, even when the
+    /// logical border is trillions of keys above the first destination.
+    pub(super) fn shift_prefix(
+        &mut self,
+        from: usize,
+        to: usize,
+        count: usize,
+    ) -> Result<(), TableError> {
+        debug_assert_eq!(from.abs_diff(to), 1);
+        debug_assert_ne!(count, 0);
+        self.retire();
+        let table = &mut *self.table;
+        if from < to {
+            // Insert starts at the live border. Its ordinary first write
+            // can trim the dead prefix, grow the window and migrate hash
+            // keys. Clip only afterwards, keeping the first stored key
+            // even when its source is implicit nil.
+            let last = table.array_value(from);
+            table.insert_tracked(self.resident, Val::num(to as f64), last)?;
+            let stored = (to - (count - 1)).max(table.base + 1)..to;
+            debug_assert!(stored.len() <= table.array.len());
+            for key in stored.rev() {
+                let value = table.array_value(key - 1);
+                table.write_window(key - table.base - 1, value);
+            }
+        } else {
+            // Removal can copy the first stored value one key below the
+            // window. Extending there may add padding, so remember the old
+            // edge and leave the earlier nil-to-nil copies implicit.
+            let edge = table.base;
+            let end = to + count;
+            if (to..end).contains(&edge) && !table.array[0].is_nil() {
+                table.write_outside_window(self.resident, edge, table.array[0])?;
+            }
+            let stored = to.max(edge + 1)..end;
+            debug_assert!(stored.len() <= table.array.len());
+            for key in stored {
+                let value = table.array_value(key + 1);
+                table.write_window(key - table.base - 1, value);
+            }
+        }
+        #[cfg(debug_assertions)]
+        table.debug_assert_invariants();
+        Ok(())
+    }
+
     pub(super) fn array_insert_at_len(
         &mut self,
         pos: usize,
@@ -4551,6 +4598,108 @@ mod tests {
                 table.snapshot_entries(),
                 (2001.max(key), 1, vec![(n(key), Val::boolean(true))])
             );
+        }
+    }
+
+    #[test]
+    fn shift_prefix_matches_scalar_writes_at_every_cut() {
+        fn fixture(first: usize, cleared: usize, tail: usize) -> Table {
+            let mut table = window_table(first, Some(first));
+            for key in first + 1..=8 {
+                table.append(n(key)).unwrap();
+            }
+            for key in 1..=cleared {
+                table.insert(n(key), Val::NIL).unwrap();
+            }
+            if first > 1 || cleared > 0 {
+                table.insert(n(7), Val::NIL).unwrap();
+            }
+            // Either migrate key 10 on append or leave a structural nil
+            // tail so the first copy stays inside the logical array.
+            if tail == 0 {
+                table.insert(n(10), n(10)).unwrap();
+            } else {
+                table.vlen += tail;
+            }
+            assert_eq!(table.array_len(), 8);
+            table
+        }
+
+        // A compact window, a prefix trimmed by the first append, and
+        // a border inside a longer logical array.
+        for (first, cleared, tail) in [(4, 0, 0), (1, 5, 0), (1, 0, 8)] {
+            for (from, to, copies) in [(8, 9, 8), (2, 1, 7), (6, 5, 3)] {
+                let mut scalar = fixture(first, cleared, tail);
+                for count in 1..=copies {
+                    let step = count - 1;
+                    let (src, dst) = if from < to {
+                        (from - step, to - step)
+                    } else {
+                        (from + step, to + step)
+                    };
+                    scalar.insert(n(dst), scalar.get(&n(src))).unwrap();
+
+                    let mut actual = fixture(first, cleared, tail);
+                    let mut resident = ResidentBytes::new(actual.resident_bytes());
+                    actual
+                        .edit(&mut resident, &mut RouteState::default())
+                        .shift_prefix(from, to, count)
+                        .unwrap();
+                    assert_eq!(array_shape(&actual), array_shape(&scalar));
+                    assert_eq!(actual.lead, scalar.lead);
+                    assert_eq!(actual.tally.dense(), scalar.tally.dense());
+                    assert_eq!(actual.hash_migratable, scalar.hash_migratable);
+                    assert_eq!(actual.get(&n(10)), scalar.get(&n(10)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refused_raw_shifts_charge_the_gap_and_copy_only_the_window() {
+        use crate::error::ErrorKind;
+        use crate::{ArgCount, Program, RetCount, State};
+
+        const INSERT: &str = "table.insert(t, 1, false)";
+        const REMOVE: &str = "table.remove(t, 1)";
+        let huge = MAX_ARRAY_LEN / 2;
+        for (source, len, paid, live_keys) in [
+            (INSERT, 5, 0, &[5][..]),
+            (INSERT, 5, 1, &[5, 6][..]),
+            (INSERT, 5, 2, &[6][..]),
+            (REMOVE, 5, 3, &[5][..]),
+            (REMOVE, 5, 4, &[4, 5][..]),
+            (INSERT, huge, huge / 2, &[huge + 1][..]),
+            (REMOVE, huge, huge / 2, &[huge][..]),
+            (INSERT, MAX_ARRAY_LEN, 1, &[MAX_ARRAY_LEN][..]),
+        ] {
+            let mut state = State::new();
+            state.new_table().unwrap();
+            let ptr = state.stack[0].as_table_ptr().unwrap();
+            state
+                .heap
+                .edit_table(ptr)
+                .replace_for_test(window_table(len, Some(len)));
+            state.set_global("t").unwrap();
+            state
+                .load(&Program::compile(source, None).unwrap())
+                .unwrap();
+            state.set_cost_budget(i64::try_from(paid).unwrap()).unwrap();
+            let error = state
+                .call(ArgCount::Fixed(0), RetCount::Fixed(0))
+                .unwrap_err();
+            if len == MAX_ARRAY_LEN {
+                assert!(matches!(error.kind(), ErrorKind::TableGrowthFailed));
+            } else {
+                assert!(matches!(error.kind(), ErrorKind::BudgetExceeded { .. }));
+            }
+            assert_eq!(state.cost_used(), paid as u64);
+            let table = state.heap.table(ptr);
+            assert!(table.array.len() <= 3);
+            assert_eq!(table.array_live, live_keys.len());
+            for &key in live_keys {
+                assert_eq!(table.get(&n(key)), Val::boolean(true));
+            }
         }
     }
 

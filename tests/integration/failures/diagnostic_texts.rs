@@ -9,6 +9,8 @@ use dellingr::error::{
 };
 use dellingr::{ArgCount, LuaType, RetCount, State};
 
+use crate::support::{PushNewRustFn, try_run};
+
 fn run_error(code: &str) -> Error {
     let mut state = State::new();
     dellingr::Program::compile(code, Some(b"t".as_slice()))
@@ -111,6 +113,77 @@ fn numeric_for_control_errors_preserve_the_field_in_the_error_kind() {
         }
         assert!(error.kind().to_string().contains("numeric for loop"));
     }
+}
+
+#[test]
+fn callable_arguments_keep_callee_positions_and_display_source_positions() {
+    fn check_number(state: &mut State) -> dellingr::Result<u8> {
+        let index = *state.user_data::<isize>().expect("the test sets the index");
+        state.check_type(index, LuaType::Number)?;
+        Ok(0)
+    }
+
+    let explicit = "bad argument #1 to 'run' (number expected, got boolean)";
+    let bad_self = "calling 'run' on bad self (number expected, got table)";
+    let first = "bad __call receiver #1 to 'run' (number expected, got table)";
+    let second = "bad __call receiver #2 to 'run' (number expected, got table)";
+    for (call, index, method, expected) in [
+        ("o:run(false)", 3_isize, true, explicit),
+        ("return o:run(false)", 2, true, bad_self),
+        ("o:run(false)", 1, true, first),
+        ("return o:chain(false)", 4, true, explicit),
+        ("o:chain(false)", 3, true, bad_self),
+        ("return o:chain(false)", 2, true, second),
+        ("o.chain(false)", 3, false, explicit),
+        ("return o.chain(false)", 1, false, first),
+        (
+            "o:chain(false)",
+            -1,
+            true,
+            "bad argument #-1 to 'run' (number expected, got boolean)",
+        ),
+    ] {
+        let mut state = State::new();
+        state.set_user_data(index);
+        state
+            .push_named_rust_fn("run", check_number)
+            .expect("room for the handler");
+        state.set_global("handler").expect("room for the global");
+        let code = format!(
+            "local run = setmetatable({{}}, {{__call = handler}})
+             local chain = setmetatable({{}}, {{__call = run}})
+             local o = {{run = run, chain = chain}}
+             {call}"
+        );
+        let error = try_run(&mut state, code).expect_err("the handler rejects the argument");
+        let ErrorKind::ArgError(argument) = error.kind() else {
+            panic!("expected an argument error for {call}, got {error}");
+        };
+        assert_eq!(argument.arg_number(), index, "{call}");
+        assert_eq!(argument.is_method_call(), method, "{call}");
+        assert_eq!(argument.to_string(), expected, "{call}");
+    }
+}
+
+#[test]
+fn callable_method_preserves_inner_callback_numbering() {
+    let error = run_error(
+        "local m = setmetatable({}, {
+            __call = table.concat,
+            __len = function() return string.sub('abc', 1.5) end
+         })
+         local o = {m = m}
+         return o:m()",
+    );
+    let ErrorKind::ArgError(argument) = error.kind() else {
+        panic!("expected an argument error, got {error}");
+    };
+    assert!(!argument.is_method_call());
+    assert_eq!(argument.arg_number(), 2);
+    assert_eq!(
+        argument.to_string(),
+        "bad argument #2 to 'sub' (number has no integer representation)"
+    );
 }
 
 #[test]

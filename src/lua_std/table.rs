@@ -109,13 +109,7 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             let writes = (len + 1 - pos) as u64 + 1;
             let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
             if paid < writes {
-                // The shift's first `paid` writes, top down, then the
-                // refusal: what the hand-written shift leaves.
-                // bounded: fewer writes than the shift, itself bounded by
-                // the table's array part.
-                for step in 0..usize::try_from(paid).expect("fewer writes than the shift") {
-                    state.raw_sequence_move(1, len - step, len + 1 - step)?;
-                }
+                state.raw_sequence_shift(1, len, len + 1, paid)?;
                 return Err(state.budget_exceeded_error());
             }
             state.sequence_insert(1, pos, len)?;
@@ -169,12 +163,7 @@ pub(super) const TABLE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
         let writes = shifted as u64 + 1;
         let paid = state.charge_units_admitted(Charge::TableWrite, writes)?;
         if paid < writes {
-            // The shift's first `paid` writes, bottom up, then the refusal.
-            // bounded: fewer writes than the shift, itself bounded by the
-            // table's array part.
-            for step in 0..usize::try_from(paid).expect("fewer writes than the shift") {
-                state.raw_sequence_move(1, pos + step + 1, pos + step)?;
-            }
+            state.raw_sequence_shift(1, pos + 1, pos, paid)?;
             return Err(state.budget_exceeded_error());
         }
         state.sequence_remove(1, pos, len)?;

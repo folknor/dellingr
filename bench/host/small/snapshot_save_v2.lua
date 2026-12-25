@@ -1,7 +1,7 @@
--- Harness scenario: snapshot_load
--- `State::load_state` of this build's own save of the world graph built
--- below, dropping each restored State (teardown included); a codec change
--- that changes the save changes the input too. Needs the snapshot build.
+-- Harness scenario: snapshot_save_v2
+-- `State::save_state` of the world graph built below, repeated (every save
+-- of the unchanged State must be byte-identical). Compare and free outputs
+-- between WARM batches, then verify a round trip. Needs the snapshot build.
 
 count = 20
 

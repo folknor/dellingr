@@ -1,4 +1,4 @@
-cost_model=9
+cost_model=10
 # kind|name|expected|source or native arguments; source rows decode \n.
 # Comment lines are outside the fingerprint; they carry each row's reasoning.
 #
@@ -43,6 +43,10 @@ error|index_handler_error|5|local t = setmetatable({}, { __index = function(_, k
 error|newindex_handler_error|6|local t = setmetatable({}, { __newindex = function(_, k, v) return v + k end }) local n = 1 local x = n + n t.missing = x
 # Two tables, one initializer write, one caller add and one failing add.
 error|length_handler_error|5|local t = setmetatable({}, { __len = function(t) local n = 1 return n + t end }) local n = 1 local x = n + n local y = #t
+# Math argument errors precede admission. Only the argument's add costs a unit.
+failure|math_invalid_interval|0|return math.random(0)
+failure|math_invalid_base|1|return math.log(1 + 1, false)
+
 # Table library sources: an append is an add and a write, a remove its final
 # clear, a pack its table, its n write and one element per value; unpack is
 # free.

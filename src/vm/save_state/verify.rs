@@ -573,9 +573,9 @@ fn validate_env_table(
         ));
     }
     validate_table_shape(payload, table, index, location)?;
-    // Pins are distinct strings, and only a sealed save has any. The string
-    // arena was checked for equal entries first, so distinct ids are
-    // distinct contents.
+    // The global table never changes objects, so before sealing its slots
+    // suffice. Library roles can already have pins from retired tables.
+    // Distinct string ids imply distinct contents after arena validation.
     let mut seen = BTreeSet::new();
     for (pin_index, pin) in pins.iter().enumerate() {
         let super::SavedVal::Str(id) = pin else {
@@ -585,7 +585,7 @@ fn validate_env_table(
                 location.clone(),
             ));
         };
-        if !payload.globals_sealed {
+        if !payload.globals_sealed && matches!(location, SaveLocation::Globals) {
             return Err(corrupt(
                 CorruptionReason::InvalidPin,
                 pin_index,
@@ -790,9 +790,17 @@ mod tests {
                 ..
             })
         ));
-        // Only a sealed save carries pins, and they are distinct strings.
+        // A retired library can leave pins even before sealing.
+        assert!(
+            verify_payload(payload(
+                vec![env_record("math", Vec::new(), vec![SavedVal::Str(0)])],
+                false,
+            ))
+            .is_ok()
+        );
         for (pins, sealed) in [
-            (vec![SavedVal::Str(0)], false),
+            (vec![SavedVal::Bool(true)], false),
+            (vec![SavedVal::Str(0), SavedVal::Str(0)], false),
             (vec![SavedVal::Bool(true)], true),
             (vec![SavedVal::Str(0), SavedVal::Str(0)], true),
         ] {

@@ -358,6 +358,22 @@ admission.
 
 ## Deferred forward-looking ideas
 
+### An integrity check in the save format
+
+What: a deterministic checksum in the save envelope, so a damaged save fails
+to load instead of loading as a different valid world. Today the envelope
+checks magic, versions, limits, consistency and trailing data, but a flipped
+bit in the RNG state (every `u64` is accepted) or in a stored number gives a
+structurally valid save with a different future. A structural verifier cannot
+tell two valid worlds apart. Detecting replacement by another valid save is a
+separate matter: that needs an expected identity the host keeps itself.
+
+Why deferred: the project does not promise damage detection beyond structure,
+so this is a new guarantee and a format change, not a fix.
+
+Signal: a host that stores or transfers saves over something that can damage
+them.
+
 ### Execution trace hook for a stepping debugger
 
 What: a host-installed hook the VM calls on each new source line (or

@@ -20,6 +20,34 @@ class PoisonContractTests(SourceFixture):
     def problems(self, text):
         return check([self.source(text)])
 
+    def test_public_supertraits_in_private_modules_need_review(self):
+        problems = self.problems('''impl State { pub fn get_top(&self) -> usize { 0 } }
+type Vm = State;
+type Handle = Vm;
+mod sealed {
+ pub trait Encode { fn push(self, state: &mut State); }
+ pub trait Decode { fn decode(state: &Handle, slot: usize) -> Self; }
+ pub trait Safe { fn push(self, args: &mut Arguments<'_>); }
+ pub(crate) trait Internal { fn read(state: &State); }
+}
+pub trait Arg: sealed::Encode {}
+pub trait ResultType: sealed::Decode {}
+''')
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("Encode: review State access", problems[0])
+        self.assertIn("Decode: review State access", problems[1])
+
+    def test_review_covers_only_the_required_lookup_signature(self):
+        source = "impl State { pub fn get_top(&self) -> usize { 0 } }"
+        path = "src/vm/raw_field.rs"
+        declaration = """pub trait ReadFields<'s, K>: Sized {
+            fn read(state: &'s State, table_arg: isize,
+                    at: Lookup<'s>, keys: K) -> Result<Self>;
+        }"""
+        self.assertEqual(check([self.source(source + declaration, path)]), [])
+        changed = declaration.replace("Lookup<'s>", "Option<Lookup<'s>>")
+        self.assertEqual(len(check([self.source(source + changed, path)])), 1)
+
     def test_poison_only_prologue_is_admitted_only_on_reviewed_methods(self):
         source = self.source('''impl State {
  pub fn moves(&mut self) -> Result<()> { self.check_poisoned()?; Ok(()) }

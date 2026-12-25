@@ -1,5 +1,5 @@
--- Harness scenario: invoke_stack
--- The same Rust-to-Lua call as invoke_typed through the stack sequence: push
+-- Harness scenario: invoke_stack_v2
+-- The same Rust-to-Lua call as invoke_typed_v2 through the stack sequence: push
 -- two numbers, `call_anchor`, `to_number`, `pop`. Same `step`, same count.
 
 count = 200000

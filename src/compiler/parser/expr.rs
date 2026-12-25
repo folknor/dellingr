@@ -4,6 +4,7 @@ use super::super::ast::{
 };
 use super::GlobalRef;
 use super::Literal;
+use super::Origin;
 use super::Parser;
 use super::Result;
 use super::SyntaxError;
@@ -22,7 +23,7 @@ pub(super) struct Prefix {
 enum PrefixBase {
     /// A name, resolved and stamped where it was read, with its occurrence
     /// record when it names a global.
-    Var(Variable, u32, Option<GlobalRef>),
+    Var(Variable, Origin, Option<GlobalRef>),
     /// A parenthesized expression.
     Paren(Expr),
 }
@@ -39,16 +40,18 @@ impl Prefix {
     /// The prefix's value.
     pub(super) fn into_expr(self) -> Expr {
         let base = match self.base {
-            PrefixBase::Var(variable, line, _) => variable_read(variable, line),
+            PrefixBase::Var(variable, origin, _) => variable_read(variable, origin),
             PrefixBase::Paren(expr) => expr,
         };
         if self.suffixes.is_empty() {
             base
         } else {
-            Expr::new(ExprKind::Suffixed(Box::new(Suffixed {
+            let origin = base.origin;
+            let suffixed = Suffixed {
                 base,
                 suffixes: self.suffixes,
-            })))
+            };
+            Expr::new(origin, ExprKind::Suffixed(Box::new(suffixed)))
         }
     }
 
@@ -89,14 +92,15 @@ impl Prefix {
     }
 }
 
-/// The read of a resolved variable stamped with `line`.
-pub(super) fn variable_read(variable: Variable, line: u32) -> Expr {
-    Expr::new(match variable {
+/// The read of a resolved variable stamped with `origin`.
+pub(super) fn variable_read(variable: Variable, origin: Origin) -> Expr {
+    let kind = match variable {
         Variable::Local { reg, id } => ExprKind::Local { reg, id },
         Variable::Upval(index) => ExprKind::Upval(index),
-        Variable::Global(name) => ExprKind::Global { name, line },
+        Variable::Global(name) => ExprKind::Global { name },
         Variable::Builtin(builtin) => ExprKind::Builtin(builtin),
-    })
+    };
+    Expr::new(origin, kind)
 }
 
 impl Parser<'_> {
@@ -116,16 +120,7 @@ impl Parser<'_> {
 
     /// Parses a single expression.
     pub(super) fn parse_expr(&mut self) -> Result<Expr> {
-        self.with_syntax_level(1, |parser| {
-            let line = parser.input.peek()?.line;
-            let mut expr = parser.parse_expr_inner()?;
-            expr.line = line;
-            Ok(expr)
-        })
-    }
-
-    fn parse_expr_inner(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.with_syntax_level(1, Self::parse_or)
     }
 
     /// Parses an `or` expression. Precedence 8.
@@ -134,11 +129,12 @@ impl Parser<'_> {
         if !self.input.check_type(TokenKind::Or)? {
             return Ok(first);
         }
+        let origin = first.origin;
         let mut operands = vec![first];
         while self.input.try_pop(TokenKind::Or)?.is_some() {
             operands.push(self.parse_and()?);
         }
-        Ok(Expr::new(ExprKind::Or(operands)))
+        Ok(Expr::new(origin, ExprKind::Or(operands)))
     }
 
     /// Parses `and` expression. Precedence 7.
@@ -147,11 +143,12 @@ impl Parser<'_> {
         if !self.input.check_type(TokenKind::And)? {
             return Ok(first);
         }
+        let origin = first.origin;
         let mut operands = vec![first];
         while self.input.try_pop(TokenKind::And)?.is_some() {
             operands.push(self.parse_comparison()?);
         }
-        Ok(Expr::new(ExprKind::And(operands)))
+        Ok(Expr::new(origin, ExprKind::And(operands)))
     }
 
     /// Parses a comparison expression. Precedence 6.
@@ -170,17 +167,16 @@ impl Parser<'_> {
                 TokenKind::NotEqual => CompareOp::Ne,
                 _ => break,
             };
-            let line = self.input.next()?.line;
+            let origin = self.input.next()?.origin();
             let rhs = self.parse_concat()?;
-            rest.push(CompareLink { op, rhs, line });
+            rest.push(CompareLink { op, rhs, origin });
         }
         if rest.is_empty() {
             Ok(first)
         } else {
-            Ok(Expr::new(ExprKind::Compare(Box::new(CompareChain {
-                first,
-                rest,
-            }))))
+            let origin = first.origin;
+            let chain = CompareChain { first, rest };
+            Ok(Expr::new(origin, ExprKind::Compare(Box::new(chain))))
         }
     }
 
@@ -194,7 +190,7 @@ impl Parser<'_> {
         };
         // A flattened chain reports its first operator, as Lua does when it
         // merges the right-associative concatenation instructions.
-        let line = token.line;
+        let origin = token.origin();
         let mut operands = vec![first, self.parse_addition()?];
         while self.input.try_pop(TokenKind::DotDot)?.is_some() {
             operands.push(self.parse_addition()?);
@@ -202,7 +198,7 @@ impl Parser<'_> {
         if operands.len() > usize::from(MAX_EXPRESSIONS) {
             return Err(self.error_here(SyntaxError::TooManyExpressions));
         }
-        Ok(Expr::new(ExprKind::Concat { operands, line }))
+        Ok(Expr::new(origin, ExprKind::Concat { operands }))
     }
 
     /// Parses an addition expression (`+`, `-`). Precedence 4.
@@ -214,9 +210,9 @@ impl Parser<'_> {
                 TokenKind::Minus => ArithOp::Sub,
                 _ => break,
             };
-            let line = self.input.next()?.line;
+            let origin = self.input.next()?.origin();
             let rhs = self.parse_multiplication()?;
-            chain.push(op, rhs, line);
+            chain.push(op, rhs, origin);
         }
         Ok(chain.finish())
     }
@@ -231,9 +227,9 @@ impl Parser<'_> {
                 TokenKind::Mod => ArithOp::Mod,
                 _ => break,
             };
-            let line = self.input.next()?.line;
+            let origin = self.input.next()?.origin();
             let rhs = self.parse_unary()?;
-            chain.push(op, rhs, line);
+            chain.push(op, rhs, origin);
         }
         Ok(chain.finish())
     }
@@ -251,26 +247,18 @@ impl Parser<'_> {
         ) {
             return self.parse_pow();
         }
-        let line = self.input.next()?.line;
-        let operand = self.parse_unary()?;
-        Ok(match token_type {
-            TokenKind::Not => Expr::new(ExprKind::Not {
-                operand: Box::new(operand),
-                line,
-            }),
-            TokenKind::Hash => Expr::new(ExprKind::Len {
-                operand: Box::new(operand),
-                line,
-            }),
+        let origin = self.input.next()?.origin();
+        let operand = Box::new(self.parse_unary()?);
+        let kind = match token_type {
+            TokenKind::Not => ExprKind::Not { operand },
+            TokenKind::Hash => ExprKind::Len { operand },
             // Never constant-folded, a literal operand included: `-5` is a
             // negation of `5` and charges `Negate` like `-k` does, since the
             // same operation costs the same however it is spelled
             // (docs/budget.md, "Arithmetic").
-            _ => Expr::new(ExprKind::Neg {
-                operand: Box::new(operand),
-                line,
-            }),
-        })
+            _ => ExprKind::Neg { operand },
+        };
+        Ok(Expr::new(origin, kind))
     }
 
     /// Parse an exponentiation expression (`^`). Right-associative, Precedence 1.
@@ -279,11 +267,11 @@ impl Parser<'_> {
         if let Some(token) = self.input.try_pop(TokenKind::Caret)? {
             let exponent = self.parse_unary()?;
             // No operator is constant-folded (see `parse_unary`).
-            return Ok(Expr::new(ExprKind::Pow {
+            let kind = ExprKind::Pow {
                 base: Box::new(base),
                 exponent: Box::new(exponent),
-                line: token.line,
-            }));
+            };
+            return Ok(Expr::new(token.origin(), kind));
         }
         Ok(base)
     }
@@ -306,13 +294,13 @@ impl Parser<'_> {
                 let text = self.get_text(tok)?;
                 self.reject_environment_name(text, tok.start)?;
                 let (variable, global) = self.resolve_identifier(text, tok.start)?;
-                PrefixBase::Var(variable, self.input.last_line(), global)
+                PrefixBase::Var(variable, self.input.last_origin(), global)
             }
             TokenKind::LParen => {
                 let inner = self.parse_expr()?;
                 self.expect(TokenKind::RParen)?;
                 if inner.is_multi() {
-                    PrefixBase::Paren(Expr::new(ExprKind::Paren(Box::new(inner))))
+                    PrefixBase::Paren(Expr::new(tok.origin(), ExprKind::Paren(Box::new(inner))))
                 } else {
                     PrefixBase::Paren(inner)
                 }
@@ -370,42 +358,42 @@ impl Parser<'_> {
                 let name = self.find_or_add_string(field_name)?;
                 Suffix::Field {
                     name,
-                    line: self.input.last_line(),
+                    origin: self.input.last_origin(),
                 }
             }
             TokenKind::LSquare => {
                 self.input.next()?;
                 let key = self.parse_expr()?;
                 self.expect(TokenKind::RSquare)?;
-                let line = self.input.last_line();
+                let origin = self.input.last_origin();
                 // `t["k"]` is `t.k`: a string literal key takes the field
                 // path and its lookup cache. Both spellings resolve through
                 // the same route (docs/limits.md), so only speed differs.
                 match key.kind {
-                    ExprKind::Str(name) => Suffix::Field { name, line },
-                    _ => Suffix::Index { key, line },
+                    ExprKind::Str(name) => Suffix::Field { name, origin },
+                    _ => Suffix::Index { key, origin },
                 }
             }
             TokenKind::LParen | TokenKind::LiteralString | TokenKind::LCurly => {
-                let line = self.input.peek()?.line;
+                let origin = self.input.peek()?.origin();
                 let args = self.parse_call_args()?;
                 self.check_call_width(&args, 0)?;
-                Suffix::Call(CallSuffix { args, line })
+                Suffix::Call(CallSuffix { args, origin })
             }
             TokenKind::Colon => {
-                let line = self.input.peek()?.line;
+                let origin = self.input.peek()?.origin();
                 self.input.next()?; // consume ':'
                 let method_name = self.expect_identifier()?;
                 let name = self.find_or_add_string(method_name)?;
-                let lookup_line = self.input.last_line();
+                let lookup_origin = self.input.last_origin();
                 let args = self.parse_call_args()?;
                 // The receiver is an implicit first argument.
                 self.check_call_width(&args, 1)?;
                 Suffix::Method(MethodSuffix {
                     name,
-                    lookup_line,
+                    lookup_origin,
                     args,
-                    line,
+                    origin,
                 })
             }
             _ => return Ok(None),
@@ -434,7 +422,8 @@ impl Parser<'_> {
         match literal {
             // The value comes from the lexer's one validating conversion.
             Some(Literal::Number(number)) => {
-                return Ok(Expr::new(ExprKind::Num(self.find_or_add_number(number)?)));
+                let index = self.find_or_add_number(number)?;
+                return Ok(Expr::new(tok.origin(), ExprKind::Num(index)));
             }
             Some(Literal::String(contents)) => return self.literal_string(contents),
             None => {}
@@ -443,22 +432,19 @@ impl Parser<'_> {
             TokenKind::LiteralNumber | TokenKind::LiteralString => {
                 return Err(self.literal_without_value(tok));
             }
-            TokenKind::LCurly => self.parse_table(tok.line)?,
+            TokenKind::LCurly => self.parse_table(tok.origin())?,
             TokenKind::Function => {
-                let nested = self.parse_fndef(None, false, tok.line)?;
-                Expr::new(ExprKind::Function {
-                    nested,
-                    line: tok.line,
-                })
+                let nested = self.parse_fndef(None, false, tok.origin())?;
+                Expr::new(tok.origin(), ExprKind::Function { nested })
             }
-            TokenKind::Nil => Expr::new(ExprKind::Nil),
-            TokenKind::False => Expr::new(ExprKind::False),
-            TokenKind::True => Expr::new(ExprKind::True),
+            TokenKind::Nil => Expr::new(tok.origin(), ExprKind::Nil),
+            TokenKind::False => Expr::new(tok.origin(), ExprKind::False),
+            TokenKind::True => Expr::new(tok.origin(), ExprKind::True),
             TokenKind::DotDotDot => {
                 if !self.funcs.chunk.is_vararg {
                     return Err(self.error_at(SyntaxError::VarargOutsideVarargFunction, tok.start));
                 }
-                Expr::new(ExprKind::Vararg { line: tok.line })
+                Expr::new(tok.origin(), ExprKind::Vararg)
             }
             _ => {
                 return Err(self.err_near(tok, |found| SyntaxError::UnexpectedSymbol { found }));
@@ -482,18 +468,20 @@ impl ChainBuilder {
         }
     }
 
-    fn push(&mut self, op: ArithOp, rhs: Expr, line: u32) {
-        self.rest.push(ArithLink { op, rhs, line });
+    fn push(&mut self, op: ArithOp, rhs: Expr, origin: Origin) {
+        self.rest.push(ArithLink { op, rhs, origin });
     }
 
     fn finish(self) -> Expr {
         if self.rest.is_empty() {
             self.first
         } else {
-            Expr::new(ExprKind::Arith(Box::new(ArithChain {
+            let origin = self.first.origin;
+            let chain = ArithChain {
                 first: self.first,
                 rest: self.rest,
-            })))
+            };
+            Expr::new(origin, ExprKind::Arith(Box::new(chain)))
         }
     }
 }

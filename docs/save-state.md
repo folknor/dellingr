@@ -24,8 +24,13 @@ Not saved: call stack, program counter, open upvalues, coroutines, anchors,
 callbacks, host user-data. Values reachable only through anchors are omitted
 from the saved graph; put game state in globals or a graph reachable from
 them if it must survive. `SaveDiagnostics::anchor_count` reports live anchors,
-not which values were omitted, and does not make the save fail. Saving is
-valid only while the VM is quiescent.
+not which values were omitted, and does not make the save fail.
+
+Before calling `State::save_state`, empty the host value stack, let all Lua
+and Rust calls return and exit any `with_restricted_env` scope. A pending
+value (even a loaded chunk awaiting a call), a call in flight or a suspended
+environment causes `SaveError::NotQuiescent`.
+
 The load setup callback configures the rebuilt environment and function
 registrations. Values it leaves on the value stack are discarded before load
 returns; the loaded State starts with an empty stack.
@@ -41,7 +46,9 @@ returns; the loaded State starts with an empty stack.
 - The object-to-token map is refreshed at each successful `open_libs`, not
   read from the live builtin slots. Shadowing a builtin (`math = {}`) cannot
   misclassify the user's table as an environment object. A library table a
-  later `open_libs` replaces is an ordinary table from then on.
+  later `open_libs` replaces is an ordinary table from then on. An alias to
+  it keeps its fields. The history of initialization names stays with the
+  library role, so setup cannot reinstall a field the replacement removed.
 - The global table and every environment table follow one rule, set out for
   globals below: each is saved whole, the save is authoritative for what it
   holds, and load setup contributes only string keys the save mentions
@@ -54,9 +61,9 @@ returns; the loaded State starts with an empty stack.
   Change such a field after `load_state` returns. A setup metatable on a
   library table gives way to the saved one too, as for the global table.
 - A later build adding a field to a library table does not corrupt old
-  saves: setup contributes the field the save never mentions. A build that
-  drops a stock function cannot load a save naming it (`UnknownFunction`), as
-  for any registered function id; every save names every stock function.
+  saves because setup contributes the field the save never mentions.
+  Dropping a stock function affects saves that reference it (see the
+  function registration rules below).
 - A delta against the freshly opened library, the earlier design, could not
   make a load continue the saving State exactly: it cannot tell a key never
   changed from one restored to its stock value after initialization had
@@ -82,22 +89,26 @@ returns; the loaded State starts with an empty stack.
 
 - `State::seal_globals` ends global initialization (see
   [limits](limits.md)). Until then the global table and every environment
-  table keep every tombstone. Sealing records each one's pins: every string
-  key with a slot at that moment, which is every name initialization wrote,
-  including ones it set and then cleared. After sealing, tombstones compact
-  as in any table. A library table `open_libs` builds after sealing is pinned
-  at once. The rest of this section says "globals", and holds for each
-  environment table in the same way.
+  table keep every tombstone. Sealing pins every string key with a slot,
+  including names initialization set and then cleared. After sealing,
+  tombstones compact as in any table.
+- Before sealing, replacing a library table pins its retiring string keys
+  in slot order. At sealing and on each later replacement, the role appends
+  the current table's string keys in slot order, skipping names already
+  pinned. Pins keep the names interned without adding slots to a replacement
+  table. An unsealed save can therefore contain pins for replaced library
+  tables. The global table keeps its identity and has no pins until sealing.
 - The save records whether the State was sealed, and its pins. The loaded
   State takes that phase: a call to `seal_globals` inside the load setup is
-  deferred to it. A pinned name absent from the saved table was deleted and
-  compacted away, so a load keeps it deleted even when setup reinstalls it.
-- A sealed load pins the saved pins followed by every other string key the
-  setup gave a slot, so a deletion inherited from a save survives a setup that
+  deferred to it. A pinned name absent from the saved table stays deleted
+  even when setup reinstalls it.
+- Load keeps the saved pins, then adds any new names from tables setup
+  retired. A sealed load also pins every other string key setup gave a slot,
+  so a deletion inherited from a save survives a setup that
   no longer installs the name, and the resave after it. With a setup that
   replays the saving State's initialization, the loaded pins equal the saved
   ones, the loaded State compacts exactly when the saving one would, and later
-  saves of both stay byte-identical. An unsealed save has no pins.
+  saves of both stay byte-identical.
 
 ## Numbers
 
@@ -135,7 +146,14 @@ returns; the loaded State starts with an empty stack.
 - A save records the rendered identity (`tostring`, `%p`) of every registered
   Rust function that has been printed, including one only the host still
   holds. Passing it back in after a load prints the same `function: 0x...`.
-- On load, a recorded function that setup no longer registers is skipped.
+- A save records function ids for saved values and rendered identities.
+  Registering the catalog alone writes no ids. For example, replacing
+  `math.sin` with a number leaves its id out if no other saved value refers
+  to it and it was never rendered. A raw save can contain no function ids.
+- A saved function value requires its registration on load. A missing id
+  fails the load with `SnapshotError::UnknownFunction`. If the id appears
+  only in a rendered identity record, load skips the missing function and
+  retires its identity.
 - A handle is bound to the State that issued it; a loaded State's setup
   creates its own handles, by registering the same ids. A function added
   without an id has no identity across a save: setup can add it again, but
@@ -157,7 +175,7 @@ returns; the loaded State starts with an empty stack.
   also shows after the load, or that a value collected before the save had
   shown; no two live values share an id.
 - Duplicate keys in the saved global table and duplicate pins are rejected,
-  not silently replaced, as are pins in an unsealed save. So is a string
+  as are global table pins in an unsealed save. So is a string
   stored twice in the save's string arena, which no engine save holds.
 - Strings above `limits::MAX_STRING_BYTES` are rejected, also in saves written
   by earlier builds with the same format version.
@@ -178,7 +196,8 @@ returns; the loaded State starts with an empty stack.
   reserve a table's array storage rejects the load as `InvalidTable` with
   `TableRestoreFailure::GrowthFailed`.
 - A format version other than `FORMAT_VERSION` is rejected while reading the
-  header, before payload decoding.
+  header, before payload decoding. Format 16 permits library pins before
+  sealing. Format 15 readers reject such records as corrupt.
 - The cost model version must match `COST_MODEL_VERSION` exactly.
 - The loaded State is built under the saved costing, so setup runs under the
   saved price list. A State's costing never changes, and a load takes it from
