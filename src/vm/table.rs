@@ -3183,6 +3183,35 @@ impl Table {
         Ok(())
     }
 
+    /// A trimmed prefix starts with nil and must take the generic path.
+    pub(super) fn string_prefix(&self, n: usize) -> Option<&[Val]> {
+        (self.base == 0 && self.array[..n].iter().all(|v| v.is_string())).then(|| &self.array[..n])
+    }
+
+    /// Each key names the source slot for its destination. Finish each
+    /// cycle with one saved value and mark visited slots as fixed points.
+    /// No live slot becomes nil and no storage metadata changes.
+    pub(super) fn permute_strings(&mut self, keys: &mut [(u32, u32)]) {
+        debug_assert_eq!(self.base, 0, "the string prefix starts the window");
+        let slots = &mut self.array[..keys.len()];
+        // bounded: one cycle start per sort key, including fixed points.
+        for start in 0..keys.len() {
+            let first = slots[start];
+            let mut dest = start;
+            // bounded: each edge of the permutation is visited once.
+            while keys[dest].1 as usize != start {
+                let source = keys[dest].1 as usize;
+                slots[dest] = slots[source];
+                keys[dest].1 = u32::try_from(dest).expect("sort length fits i32");
+                dest = source;
+            }
+            slots[dest] = first;
+            keys[dest].1 = u32::try_from(dest).expect("sort length fits i32");
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
     /// Overwrites keys `1..=values.len()` with a permutation of the values
     /// they already hold, as a successful default `table.sort` produces.
     /// That sort compares every element of a range of two or more, and the
