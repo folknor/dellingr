@@ -812,7 +812,7 @@ impl State {
 
     /// Both leaves and callbacks use this plan. A clipped run contains
     /// only copies. A full run includes the final store or clear. Storage
-    /// can refuse before the end of either run, so settle only on return.
+    /// can refuse midway, so settle multi-write runs only on return.
     pub(super) fn raw_shift(
         &mut self,
         ptr: super::object::TablePtr,
@@ -825,6 +825,18 @@ impl State {
         } else {
             (pos + 1, pos, len.saturating_sub(pos))
         };
+        if copies == 0 {
+            // The only write is reached even if storage refuses it. No
+            // prefix to plan, no hole to split and no deferred settlement.
+            self.charge_weight_now(self.charge_weight(Charge::TableWrite))?;
+            let mut table = self.heap.edit_table(ptr);
+            return if let Some(value) = insert {
+                table.array_insert_at_len(pos, len, value)?;
+                Ok(Val::NIL)
+            } else {
+                Ok(table.array_remove_at_len(pos, len)?)
+            };
+        }
         let writes = copies as u64 + 1;
         // The usual full shift needs no division. Still settle only
         // after storage reports how many writes it reached.
@@ -843,7 +855,7 @@ impl State {
         // hole, separate the copies from a potentially fallible final
         // store. On removal this also extends the window only at the copy
         // that needs it. Either way the old value at a hole is nil.
-        let split = copies > 0 && table.shift_starts_at_hole(pos);
+        let split = table.shift_starts_at_hole(pos);
         let result = if admitted < writes || split {
             // At most the append key, so this never saturates.
             let count = crate::saturate::saturating_cast::<usize, u64>(admitted).min(copies);
