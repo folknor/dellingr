@@ -1393,8 +1393,9 @@ impl State {
     /// and three bytes after the common prefix of that rank. Distinct
     /// words already order their groups, even with zero padding.
     fn refine_string_keys(&self, source: &[Val], keys: &mut [(u32, u32)]) -> Result<()> {
-        // Small fixed scratch. Give up before changing any key if the
-        // first words already have variety, as on short decimal strings.
+        // Bound scratch space and the cost of finding groups on diverse
+        // keys. A ninth word leaves all keys unchanged. This also means
+        // that nine long name prefixes still tie within each group.
         let mut groups: [(u32, &[u8]); 8] = [(0, &[]); 8];
         let mut count = 0;
         for (&(word, _), &value) in keys.iter().zip(source) {
@@ -1896,8 +1897,17 @@ mod sort_root_tests {
         let mut state = State::new();
         state.gc_disable_auto();
         let texts = [
-            "player_1235", "enemy_20", "a\0", "player_1234", "enemy_2",
-            "enemy_1", "a", "a\0\0", "player_1234", "enemy_", "player_",
+            "player_1235",
+            "enemy_20",
+            "a\0",
+            "player_1234",
+            "enemy_2",
+            "enemy_1",
+            "a",
+            "a\0\0",
+            "player_1234",
+            "enemy_",
+            "player_",
         ];
         for prefix in ["", "common"] {
             let values = texts.map(|s| state.alloc_string(format!("{prefix}{s}")).unwrap());

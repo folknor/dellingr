@@ -108,12 +108,14 @@ examples/tables.lua|3666b4f7ff5597640e492bc67e0c39f7|5774
 examples/tables/alive_update.lua|e10823264c4551a72d6c8c32764ae278|2712675
 examples/tables/column_key.lua|0201e96abe255a8931d80fff77ee9626|7879970
 examples/tables/deep_stack.lua|dc5dc7e1d88b81db121a650647df800a|468947
+examples/tables/diverse_sort.lua|a2423eb42b8adeec446f41ae6c8767e5|72010
 examples/tables/fill.lua|79bb664bac707da02ad807c7e4f71f39|3287528
 examples/tables/group_sort.lua|be9728ab1a9dc96be8b402d32e09e5e1|28010
 examples/tables/ipairs_store.lua|b0f2305cd2412181deb28058d4056dc6|4013911
 examples/tables/key_sweep.lua|7221c87ea2e3167b3c095fe047770024|7879970
 examples/tables/metamethod_sequence.lua|61159dd099badf6846209df171c4c4b4|226
 examples/tables/mixed.lua|6e1fda379524dfc494ccfb5ea41cb501|4196659
+examples/tables/nine_sort.lua|3610c34eb891a8d7cc07f1579e5ec19b|30020
 examples/tables/numeric_index.lua|9ab22bb480ade0beb44f3b314555ac85|5040255
 examples/tables/object_fields.lua|30b3541ea3934620dec10059be53db3b|1954540
 examples/tables/prefix_sort.lua|a873de0191052105ad0b3bbbeeea3836|26010

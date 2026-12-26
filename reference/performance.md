@@ -17,6 +17,253 @@ an embedder most likely builds dellingr under. See reference/native-calls.md
 "Native stack frames and cycles" below tracks the largest measured cycle
 across both profiles.
 
+## Single writes, shift settlement and grouped names, 2026-12-26
+
+On bygg, release. All builds used `--commit`. Three interleaved rounds
+per recipe, one launch per cell. The plain wall run and layout `none`
+are independent. Tables give medians in ms and faster pairs out of
+three. WARM measures the repeated calls from the sidecar. SETUP includes
+the standalone footer. The five-launch controls below give the spread
+within one binary. Small differences that change direction with alignment
+do not isolate a cause.
+
+### Raw table operations on bygg
+
+Wall d89c4613, layout 2e2436de. The four medians in each column are
+**f76ae47 / d2d3b74 / 3026d25 / 0b48ebb**. Wins are in comparison order:
+
+1. d2d3b74 against 3026d25 (single write against parent).
+2. d2d3b74 against 0b48ebb.
+3. f76ae47 against d2d3b74 (reuse the admitted total against parent).
+4. f76ae47 against 0b48ebb.
+
+`heap_leaves` inserts at the end and removes the last element twice.
+Every call reaches just one write, including a refused storage attempt.
+`raw_shift` copies six elements before each final write. Neither script
+needs the other's branch. `raw_move` uses neither and serves as a control.
+
+**Keep d2d3b74 for single writes.** On heap leaves it won 9/15 count
+and 11/15 finite layout pairs, with median paired changes of -1.2% and
+-1.3%. The evidence is mixed. The default wall gain was under 1% and
+WARM won only one pair per meter. But the f5 and f6 recipes won 12/12 pairs
+on wall and 11/12 on WARM, with 2.9% to 5.7% lower wall medians. The risk
+is f6l64, where it lost every pair by about 10% on medians. That loss
+also disappears in the next commit, whose changed branch this workload
+never takes. The size and even direction of the effect depend on layout.
+There is no evidence here for a uniform saving of the cost of planning.
+
+**Keep f76ae47 for full shifts.** It won all six default raw_shift pairs
+on both wall and WARM and 23/30 layout pairs on wall, 21/30 on WARM.
+The median paired wall gain was 2.1% in count and 2.0% in finite across
+recipes. Both meters lost on `none`. Reusing the successful admission
+avoids repeating the calculation. Failed storage still needs the
+reached prefix, and a run outside the fold still needs exact clipping.
+The heap workload split 16/30 on wall and 16/30 on WARM.
+
+**Remaining cost at f76ae47 against 0b48ebb.** The shift lost every
+layout pair on both wall and WARM. Recipe medians were 3.4% to 7.9%
+higher in count and 3.4% to 8.0% higher in finite. The heap workload
+lost 23/30 wall pairs, but l64 won all six. Its recipe medians ranged
+from -3.2% to +7.0% in count and -3.3% to +6.5% in finite. Layout can
+reverse the heap result. It did not erase the positional loss. Neither
+comparison establishes that the remaining time is required for correct
+charging. In particular these dense shifts do not exercise a refusal
+or a split at a hole. The shared helper still receives the direction
+at run time in source. Whether call-site specialization helps is open.
+
+Raw move changed by at most 0.7% on recipe medians against either
+immediate parent. The finite control had one 807.1 ms launch and the
+count f6 sweep had a 10.3% within-cell spread. The pair signs split.
+There is no consistent move gain or loss attributable to these changes.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---:|---:|---:|
+| heap_leaves | count | wall | 3347.4 / 3337.8 / 3354.9 / 3176.7 | 2 / 0 / 0 / 0 | 1314.7 / 1319.7 / 1308.4 / 1243.0 | 1 / 0 / 1 / 0 |
+| raw_shift | count | wall | 812.0 / 844.7 / 834.8 / 773.8 | 0 / 0 / 3 / 0 | 318.4 / 331.1 / 327.2 / 301.9 | 0 / 0 / 3 / 0 |
+| raw_move | count | wall | 759.8 / 755.4 / 763.8 / 759.4 | 3 / 2 / 1 / 2 | 297.1 / 295.2 / 298.8 / 297.5 | 3 / 2 / 1 / 3 |
+| heap_leaves | finite | wall | 3350.9 / 3335.6 / 3370.2 / 3180.7 | 2 / 0 / 0 / 0 | 1302.7 / 1310.0 / 1316.1 / 1244.7 | 1 / 0 / 2 / 0 |
+| raw_shift | finite | wall | 825.5 / 842.3 / 838.9 / 773.7 | 2 / 0 / 3 / 0 | 326.7 / 329.7 / 328.3 / 302.3 | 2 / 0 / 3 / 0 |
+| raw_move | finite | wall | 758.7 / 757.3 / 763.9 / 755.4 | 3 / 1 / 0 / 0 | 296.8 / 296.0 / 299.1 / 296.2 | 3 / 2 / 0 / 1 |
+| heap_leaves | count | f5 | 3299.4 / 3292.8 / 3425.5 / 3152.0 | 3 / 0 / 1 / 0 | 1290.2 / 1292.6 / 1342.4 / 1234.8 | 3 / 0 / 2 / 0 |
+| raw_shift | count | f5 | 803.3 / 820.5 / 826.3 / 744.5 | 3 / 0 / 3 / 0 | 315.7 / 321.2 / 323.6 / 291.3 | 3 / 0 / 2 / 0 |
+| raw_move | count | f5 | 762.7 / 763.2 / 760.5 / 761.4 | 0 / 1 / 1 / 1 | 298.3 / 298.6 / 297.8 / 298.2 | 1 / 1 / 2 / 1 |
+| heap_leaves | finite | f5 | 3297.2 / 3313.6 / 3411.5 / 3139.5 | 3 / 0 / 3 / 0 | 1292.8 / 1302.8 / 1329.1 / 1228.8 | 2 / 0 / 3 / 0 |
+| raw_shift | finite | f5 | 800.4 / 815.8 / 829.9 / 740.8 | 3 / 0 / 3 / 0 | 314.6 / 318.5 / 324.6 / 289.8 | 3 / 0 / 3 / 0 |
+| raw_move | finite | f5 | 763.9 / 761.1 / 766.5 / 759.2 | 2 / 0 / 1 / 0 | 299.1 / 297.6 / 300.0 / 297.3 | 2 / 1 / 1 / 0 |
+| heap_leaves | count | f6 | 3415.7 / 3286.8 / 3470.2 / 3192.2 | 3 / 0 / 0 / 0 | 1333.1 / 1282.8 / 1359.0 / 1250.6 | 3 / 0 / 0 / 0 |
+| raw_shift | count | f6 | 819.6 / 848.7 / 823.8 / 772.7 | 0 / 0 / 3 / 0 | 320.9 / 332.3 / 322.8 / 301.2 | 0 / 0 / 3 / 0 |
+| raw_move | count | f6 | 764.7 / 763.3 / 762.6 / 763.9 | 2 / 1 / 1 / 2 | 298.9 / 298.7 / 298.5 / 299.1 | 2 / 2 / 1 / 2 |
+| heap_leaves | finite | f6 | 3412.4 / 3287.2 / 3486.8 / 3221.1 | 3 / 0 / 1 / 0 | 1343.7 / 1288.4 / 1365.0 / 1259.7 | 3 / 0 / 0 / 0 |
+| raw_shift | finite | f6 | 818.4 / 848.0 / 827.8 / 779.0 | 0 / 0 / 3 / 0 | 320.1 / 332.0 / 322.9 / 301.4 | 0 / 0 / 3 / 0 |
+| raw_move | finite | f6 | 763.0 / 761.8 / 763.8 / 759.4 | 3 / 1 / 1 / 1 | 298.7 / 298.3 / 299.0 / 297.4 | 3 / 1 / 1 / 1 |
+| heap_leaves | count | f6l64 | 3309.9 / 3683.0 / 3326.9 / 3263.0 | 0 / 0 / 3 / 0 | 1303.7 / 1447.9 / 1302.9 / 1272.9 | 0 / 0 / 3 / 0 |
+| raw_shift | count | f6l64 | 796.7 / 803.7 / 826.0 / 770.7 | 3 / 0 / 3 / 0 | 311.8 / 314.8 / 323.8 / 301.0 | 3 / 0 / 3 / 0 |
+| raw_move | count | f6l64 | 762.2 / 764.3 / 762.7 / 752.2 | 1 / 0 / 1 / 0 | 298.8 / 299.1 / 299.2 / 294.3 | 2 / 0 / 1 / 0 |
+| heap_leaves | finite | f6l64 | 3306.1 / 3707.3 / 3353.6 / 3266.3 | 0 / 0 / 3 / 1 | 1290.7 / 1462.8 / 1312.5 / 1281.5 | 0 / 0 / 3 / 1 |
+| raw_shift | finite | f6l64 | 798.1 / 794.8 / 821.1 / 772.0 | 3 / 0 / 2 / 0 | 312.8 / 311.2 / 321.5 / 301.9 | 3 / 0 / 1 / 0 |
+| raw_move | finite | f6l64 | 762.3 / 763.1 / 762.6 / 749.0 | 2 / 0 / 2 / 0 | 298.2 / 298.5 / 298.7 / 292.5 | 2 / 0 / 2 / 0 |
+| heap_leaves | count | l64 | 3196.1 / 3236.7 / 3238.9 / 3303.4 | 2 / 3 / 2 / 3 | 1251.6 / 1269.0 / 1265.3 / 1291.3 | 1 / 3 / 2 / 3 |
+| raw_shift | count | l64 | 793.4 / 834.8 / 830.9 / 751.3 | 1 / 0 / 3 / 0 | 309.5 / 327.1 / 325.4 / 293.7 | 1 / 0 / 3 / 0 |
+| raw_move | count | l64 | 755.4 / 758.4 / 754.9 / 752.4 | 1 / 0 / 2 / 1 | 295.1 / 296.6 / 295.1 / 294.5 | 1 / 0 / 2 / 1 |
+| heap_leaves | finite | l64 | 3186.9 / 3199.8 / 3224.7 / 3295.2 | 2 / 3 / 2 / 3 | 1252.4 / 1259.0 / 1263.1 / 1290.4 | 2 / 3 / 2 / 3 |
+| raw_shift | finite | l64 | 784.8 / 837.4 / 829.2 / 751.6 | 0 / 0 / 3 / 0 | 306.2 / 328.1 / 324.3 / 293.8 | 0 / 0 / 3 / 0 |
+| raw_move | finite | l64 | 755.4 / 756.5 / 756.4 / 758.8 | 1 / 1 / 2 / 2 | 295.4 / 296.1 / 295.5 / 297.5 | 1 / 1 / 1 / 2 |
+| heap_leaves | count | none | 3351.2 / 3393.1 / 3364.8 / 3179.6 | 1 / 0 / 1 / 0 | 1315.2 / 1322.9 / 1322.2 / 1240.9 | 2 / 0 / 1 / 0 |
+| raw_shift | count | none | 809.2 / 794.1 / 816.5 / 782.6 | 3 / 0 / 0 / 0 | 317.6 / 310.8 / 319.4 / 306.5 | 3 / 0 / 0 / 0 |
+| raw_move | count | none | 758.3 / 755.0 / 759.3 / 755.2 | 3 / 2 / 1 / 1 | 296.4 / 295.5 / 296.8 / 295.3 | 3 / 1 / 1 / 1 |
+| heap_leaves | finite | none | 3367.9 / 3305.7 / 3359.8 / 3162.8 | 3 / 0 / 0 / 0 | 1313.6 / 1298.9 / 1318.9 / 1239.5 | 3 / 0 / 0 / 0 |
+| raw_shift | finite | none | 811.2 / 795.0 / 825.6 / 779.7 | 3 / 0 / 0 / 0 | 316.9 / 311.0 / 322.7 / 306.0 | 3 / 0 / 0 / 0 |
+| raw_move | finite | none | 757.2 / 757.3 / 760.4 / 755.0 | 2 / 1 / 1 / 1 | 296.3 / 296.3 / 297.3 / 295.7 | 2 / 1 / 1 / 2 |
+
+### String sorts on bygg
+
+Wall a1603a6f, layout 850839c6. Medians are **ea9b4ac / f76ae47 /
+0b48ebb**. The two win counts compare ea9b4ac with its parent f76ae47
+and with 0b48ebb, respectively.
+
+**Keep ea9b4ac.** Two interleaved groups won all 30 layout pairs
+against the parent on wall and WARM. Wall medians fell 53.4% to 55.0%.
+Against 0b48ebb they fell 2.9% to 4.7%, winning 30/30 on wall and
+28/30 on WARM. Ranking the two words leaves three bytes for the
+varying suffix. Remaining ties still use the original strings.
+
+All three earlier wins against 0b48ebb held in every layout wall pair.
+Short strings gained 2.8% to 5.7%, the shared prefix 37.9% to 39.1%
+and mixed sort 29.7% to 31.7%. Against f76ae47 these workloads stayed
+within 1.6% either way on recipe medians. Proxy sort uses a different
+path. Its default finite loss against 0b48ebb changed direction across
+recipes, and the finite f6 and none runs included cells with over 7%
+spread. There is no consistent proxy change against the parent.
+
+**The ninth word still matters.** All three name probes use the same
+2,000 decimal suffixes. The first four bytes of each name yield two
+words in group_sort, nine in nine_sort and 1,998 in diverse_sort.
+Both new probes take the early exit when the ninth word arrives.
+Diverse names retained a 21.4% to 23.6% win over 0b48ebb in every
+recipe, winning 30/30 on wall and WARM. Nine groups lost every pair
+on both measures, with wall medians 61.3% to 65.2% higher. The loss
+was already present in f76ae47. Against that parent nine groups split
+15/30 on wall and 16/30 on WARM, within 1.4% on recipe medians. The
+early exit preserves the parent's key words. With nine groups, every
+within-group comparison still ties. The data rule out layout as a
+sufficient explanation for the historical gap. They do not establish
+an optimal cutoff or separate the cost of ties from the other changes
+since 0b48ebb.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---:|---:|---:|
+| group_sort | count | wall | 621.2 / 1380.2 / 645.3 | 3 / 3 | 242.8 / 539.5 / 244.8 | 3 / 2 |
+| prefix_sort | count | wall | 551.7 / 552.4 / 894.0 | 2 / 3 | 215.3 / 215.7 / 348.8 | 1 / 3 |
+| string_sort | count | wall | 623.7 / 632.6 / 642.8 | 3 / 3 | 244.4 / 248.1 / 248.3 | 3 / 3 |
+| sort | count | wall | 1104.1 / 1131.7 / 1620.3 | 3 / 3 | 434.0 / 441.3 / 630.5 | 3 / 3 |
+| sort_proxy | count | wall | 3058.9 / 3060.4 / 3014.9 | 2 / 0 | 1198.2 / 1200.8 / 1182.5 | 2 / 0 |
+| nine_sort | count | wall | 1078.7 / 1083.2 / 658.4 | 3 / 0 | 421.1 / 422.5 / 253.8 | 3 / 0 |
+| diverse_sort | count | wall | 498.9 / 500.9 / 642.9 | 2 / 3 | 194.7 / 194.9 / 246.8 | 2 / 3 |
+| group_sort | finite | wall | 623.2 / 1381.3 / 647.2 | 3 / 3 | 242.9 / 543.2 / 248.9 | 3 / 3 |
+| prefix_sort | finite | wall | 553.6 / 552.9 / 898.2 | 1 / 3 | 215.4 / 215.8 / 350.1 | 2 / 3 |
+| string_sort | finite | wall | 622.9 / 624.9 / 649.8 | 3 / 3 | 243.9 / 243.8 / 249.3 | 1 / 3 |
+| sort | finite | wall | 1108.1 / 1128.1 / 1604.8 | 3 / 3 | 436.1 / 441.8 / 625.3 | 3 / 3 |
+| sort_proxy | finite | wall | 3051.4 / 3049.0 / 3007.5 | 2 / 0 | 1196.9 / 1193.3 / 1178.4 | 2 / 0 |
+| nine_sort | finite | wall | 1080.0 / 1084.2 / 668.5 | 3 / 0 | 420.8 / 426.0 / 255.4 | 3 / 0 |
+| diverse_sort | finite | wall | 496.4 / 501.5 / 649.1 | 3 / 3 | 193.5 / 195.2 / 249.1 | 3 / 3 |
+| group_sort | count | f5 | 629.2 / 1351.1 / 652.0 | 3 / 3 | 243.9 / 527.5 / 246.4 | 3 / 2 |
+| prefix_sort | count | f5 | 554.1 / 549.2 / 902.3 | 1 / 3 | 216.0 / 214.2 / 352.9 | 1 / 3 |
+| string_sort | count | f5 | 624.9 / 621.6 / 645.0 | 0 / 3 | 244.3 / 242.6 / 248.9 | 1 / 3 |
+| sort | count | f5 | 1113.2 / 1113.2 / 1625.6 | 2 / 3 | 440.3 / 434.7 / 631.2 | 1 / 3 |
+| sort_proxy | count | f5 | 3047.3 / 3031.1 / 3029.4 | 0 / 1 | 1196.0 / 1189.7 / 1185.6 | 0 / 1 |
+| nine_sort | count | f5 | 1088.3 / 1073.1 / 673.1 | 0 / 0 | 423.5 / 418.7 / 259.2 | 0 / 0 |
+| diverse_sort | count | f5 | 503.3 / 501.0 / 658.0 | 1 / 3 | 195.7 / 194.8 / 255.4 | 1 / 3 |
+| group_sort | finite | f5 | 624.1 / 1348.8 / 648.0 | 3 / 3 | 243.6 / 527.5 / 246.7 | 3 / 3 |
+| prefix_sort | finite | f5 | 553.3 / 551.8 / 896.2 | 1 / 3 | 216.0 / 214.5 / 350.6 | 0 / 3 |
+| string_sort | finite | f5 | 633.7 / 624.2 / 652.1 | 1 / 3 | 247.4 / 242.7 / 250.1 | 0 / 2 |
+| sort | finite | f5 | 1112.4 / 1117.5 / 1625.6 | 2 / 3 | 434.0 / 432.8 / 640.7 | 1 / 3 |
+| sort_proxy | finite | f5 | 3045.2 / 3029.7 / 3031.3 | 0 / 0 | 1191.4 / 1188.1 / 1187.1 | 0 / 0 |
+| nine_sort | finite | f5 | 1087.7 / 1079.0 / 659.5 | 0 / 0 | 424.6 / 420.7 / 251.8 | 1 / 0 |
+| diverse_sort | finite | f5 | 501.6 / 499.8 / 653.0 | 1 / 3 | 195.5 / 194.6 / 249.9 | 1 / 3 |
+| group_sort | count | f6 | 621.5 / 1381.4 / 652.4 | 3 / 3 | 242.6 / 541.8 / 249.5 | 3 / 3 |
+| prefix_sort | count | f6 | 551.7 / 552.8 / 901.5 | 1 / 3 | 215.9 / 215.8 / 352.0 | 1 / 3 |
+| string_sort | count | f6 | 619.3 / 620.9 / 645.7 | 1 / 3 | 241.3 / 241.6 / 247.8 | 2 / 3 |
+| sort | count | f6 | 1127.8 / 1131.2 / 1619.7 | 3 / 3 | 441.5 / 441.9 / 630.0 | 1 / 3 |
+| sort_proxy | count | f6 | 3004.3 / 3021.9 / 3019.9 | 3 / 2 | 1176.1 / 1182.8 / 1185.8 | 3 / 3 |
+| nine_sort | count | f6 | 1077.4 / 1081.0 / 652.1 | 2 / 0 | 420.1 / 422.5 / 253.2 | 3 / 0 |
+| diverse_sort | count | f6 | 498.4 / 499.9 / 649.3 | 2 / 3 | 194.0 / 193.9 / 249.3 | 2 / 3 |
+| group_sort | finite | f6 | 621.2 / 1381.8 / 644.2 | 3 / 3 | 242.6 / 539.9 / 249.2 | 3 / 2 |
+| prefix_sort | finite | f6 | 547.0 / 550.7 / 898.8 | 2 / 3 | 213.2 / 215.2 / 352.6 | 2 / 3 |
+| string_sort | finite | f6 | 616.7 / 619.7 / 650.3 | 2 / 3 | 240.6 / 241.6 / 250.3 | 2 / 3 |
+| sort | finite | f6 | 1119.9 / 1123.7 / 1621.7 | 1 / 3 | 437.2 / 441.2 / 629.2 | 1 / 3 |
+| sort_proxy | finite | f6 | 3049.5 / 3024.2 / 3024.6 | 1 / 1 | 1195.2 / 1183.4 / 1188.1 | 1 / 1 |
+| nine_sort | finite | f6 | 1077.4 / 1079.6 / 659.5 | 2 / 0 | 421.4 / 421.2 / 252.6 | 1 / 0 |
+| diverse_sort | finite | f6 | 501.4 / 499.5 / 645.1 | 0 / 3 | 194.8 / 194.5 / 247.0 | 2 / 3 |
+| group_sort | count | f6l64 | 626.0 / 1377.8 / 644.7 | 3 / 3 | 245.8 / 539.1 / 246.9 | 3 / 3 |
+| prefix_sort | count | f6l64 | 558.2 / 551.1 / 899.0 | 1 / 3 | 217.9 / 215.0 / 350.4 | 1 / 3 |
+| string_sort | count | f6l64 | 628.4 / 625.0 / 651.5 | 1 / 3 | 245.8 / 245.4 / 250.6 | 2 / 3 |
+| sort | count | f6l64 | 1115.4 / 1117.3 / 1607.2 | 2 / 3 | 436.1 / 437.7 / 623.2 | 2 / 3 |
+| sort_proxy | count | f6l64 | 3046.9 / 3052.5 / 3071.8 | 2 / 3 | 1194.3 / 1196.2 / 1206.4 | 2 / 3 |
+| nine_sort | count | f6l64 | 1069.0 / 1070.3 / 660.2 | 1 / 0 | 417.1 / 418.5 / 254.7 | 1 / 0 |
+| diverse_sort | count | f6l64 | 501.3 / 503.6 / 643.9 | 3 / 3 | 195.3 / 195.9 / 247.4 | 3 / 3 |
+| group_sort | finite | f6l64 | 621.9 / 1379.4 / 651.6 | 3 / 3 | 242.5 / 538.6 / 249.3 | 3 / 3 |
+| prefix_sort | finite | f6l64 | 550.4 / 552.5 / 900.8 | 3 / 3 | 215.1 / 215.9 / 351.1 | 3 / 3 |
+| string_sort | finite | f6l64 | 623.5 / 622.7 / 645.1 | 2 / 3 | 241.8 / 243.5 / 248.4 | 2 / 3 |
+| sort | finite | f6l64 | 1113.1 / 1119.8 / 1595.8 | 2 / 3 | 435.7 / 437.7 / 619.3 | 1 / 3 |
+| sort_proxy | finite | f6l64 | 3048.3 / 3047.8 / 3040.2 | 2 / 1 | 1192.3 / 1195.5 / 1192.1 | 3 / 1 |
+| nine_sort | finite | f6l64 | 1068.9 / 1072.7 / 662.8 | 2 / 0 | 417.7 / 418.9 / 256.0 | 2 / 0 |
+| diverse_sort | finite | f6l64 | 504.0 / 502.6 / 640.9 | 1 / 3 | 196.3 / 195.6 / 246.9 | 1 / 3 |
+| group_sort | count | l64 | 623.9 / 1378.8 / 648.4 | 3 / 3 | 243.2 / 538.9 / 248.4 | 3 / 3 |
+| prefix_sort | count | l64 | 551.1 / 549.9 / 892.8 | 1 / 3 | 215.1 / 215.0 / 348.7 | 1 / 3 |
+| string_sort | count | l64 | 620.3 / 621.9 / 646.9 | 2 / 3 | 242.5 / 244.4 / 247.9 | 2 / 3 |
+| sort | count | l64 | 1119.0 / 1120.0 / 1608.1 | 2 / 3 | 437.7 / 436.9 / 624.4 | 1 / 3 |
+| sort_proxy | count | l64 | 3032.5 / 3017.7 / 3063.6 | 0 / 3 | 1189.4 / 1183.5 / 1201.4 | 0 / 3 |
+| nine_sort | count | l64 | 1070.4 / 1072.6 / 658.9 | 3 / 0 | 418.7 / 419.6 / 251.1 | 3 / 0 |
+| diverse_sort | count | l64 | 499.0 / 500.7 / 648.0 | 3 / 3 | 194.3 / 194.6 / 247.9 | 3 / 3 |
+| group_sort | finite | l64 | 625.8 / 1370.5 / 650.4 | 3 / 3 | 244.5 / 535.7 / 248.0 | 3 / 3 |
+| prefix_sort | finite | l64 | 550.6 / 551.1 / 890.8 | 2 / 3 | 214.8 / 215.4 / 347.1 | 2 / 3 |
+| string_sort | finite | l64 | 628.6 / 618.9 / 648.6 | 0 / 3 | 246.0 / 241.3 / 248.6 | 0 / 2 |
+| sort | finite | l64 | 1129.0 / 1124.8 / 1605.9 | 2 / 3 | 440.4 / 441.9 / 622.8 | 2 / 3 |
+| sort_proxy | finite | l64 | 3025.1 / 3017.2 / 3047.4 | 0 / 3 | 1185.4 / 1181.9 / 1195.5 | 1 / 3 |
+| nine_sort | finite | l64 | 1077.5 / 1070.7 / 656.5 | 1 / 0 | 421.4 / 419.1 / 251.9 | 0 / 0 |
+| diverse_sort | finite | l64 | 499.9 / 501.0 / 642.5 | 2 / 3 | 194.2 / 193.5 / 246.6 | 1 / 3 |
+| group_sort | count | none | 621.6 / 1379.2 / 645.3 | 3 / 3 | 242.1 / 538.4 / 247.8 | 3 / 3 |
+| prefix_sort | count | none | 551.0 / 552.4 / 896.6 | 2 / 3 | 215.6 / 216.2 / 349.4 | 3 / 3 |
+| string_sort | count | none | 616.7 / 623.6 / 654.2 | 3 / 3 | 240.7 / 243.7 / 251.1 | 3 / 3 |
+| sort | count | none | 1103.9 / 1120.4 / 1608.5 | 3 / 3 | 431.4 / 438.1 / 625.4 | 3 / 3 |
+| sort_proxy | count | none | 3043.5 / 3046.0 / 3013.8 | 2 / 0 | 1192.6 / 1193.3 / 1181.5 | 2 / 0 |
+| nine_sort | count | none | 1072.8 / 1083.0 / 659.8 | 3 / 0 | 419.4 / 423.5 / 254.2 | 3 / 0 |
+| diverse_sort | count | none | 498.3 / 500.7 / 652.5 | 1 / 3 | 193.3 / 194.8 / 247.8 | 2 / 3 |
+| group_sort | finite | none | 619.8 / 1376.7 / 639.0 | 3 / 3 | 242.1 / 537.2 / 248.1 | 3 / 3 |
+| prefix_sort | finite | none | 550.7 / 552.0 / 897.4 | 3 / 3 | 214.8 / 215.5 / 349.4 | 3 / 3 |
+| string_sort | finite | none | 621.8 / 625.1 / 642.0 | 2 / 3 | 242.4 / 243.3 / 246.2 | 3 / 3 |
+| sort | finite | none | 1104.4 / 1122.3 / 1616.5 | 3 / 3 | 433.7 / 438.6 / 628.0 | 3 / 3 |
+| sort_proxy | finite | none | 3055.7 / 3067.4 / 3003.4 | 2 / 0 | 1197.8 / 1207.5 / 1176.6 | 2 / 0 |
+| nine_sort | finite | none | 1075.6 / 1077.5 / 661.5 | 1 / 0 | 419.9 / 421.6 / 252.4 | 2 / 0 |
+| diverse_sort | finite | none | 497.1 / 501.9 / 645.6 | 3 / 3 | 193.8 / 194.7 / 248.4 | 2 / 3 |
+
+### Five launches of each binary on bygg
+
+Release, median (minimum to maximum) in ms.
+
+| Commit | Workload | Meter | Wall | WARM | Run |
+|---|---|---|---:|---:|---|
+| f76ae47 | heap_leaves | count | 3372.5 (3344.7 to 3452.9) | 1323.2 (1310.9 to 1358.5) | 954aa4a9 |
+| f76ae47 | raw_shift | count | 808.4 (792.4 to 817.2) | 316.9 (310.7 to 318.0) | e749acd5 |
+| f76ae47 | raw_move | count | 758.7 (755.7 to 759.7) | 296.4 (295.1 to 297.3) | ae67d2f2 |
+| f76ae47 | heap_leaves | finite | 3375.0 (3338.4 to 3375.6) | 1320.8 (1306.6 to 1329.2) | 853c145b |
+| f76ae47 | raw_shift | finite | 809.3 (807.6 to 821.4) | 316.6 (315.7 to 321.4) | 9a402de8 |
+| f76ae47 | raw_move | finite | 757.8 (754.2 to 807.1) | 296.1 (294.2 to 315.3) | c3adcd20 |
+| ea9b4ac | group_sort | count | 622.0 (620.6 to 628.3) | 242.5 (242.1 to 245.1) | 706a8ca9 |
+| ea9b4ac | prefix_sort | count | 551.2 (551.0 to 554.2) | 215.0 (214.6 to 215.9) | 5dd4afce |
+| ea9b4ac | string_sort | count | 627.2 (619.4 to 633.6) | 244.6 (241.5 to 245.3) | fce7d441 |
+| ea9b4ac | sort | count | 1108.9 (1104.6 to 1121.7) | 432.0 (430.7 to 435.7) | 7efcd78e |
+| ea9b4ac | sort_proxy | count | 3034.8 (3025.7 to 3101.7) | 1188.6 (1188.3 to 1215.0) | 0a89b811 |
+| ea9b4ac | nine_sort | count | 1073.0 (1070.5 to 1081.7) | 420.1 (417.5 to 422.4) | 54ccc848 |
+| ea9b4ac | diverse_sort | count | 496.4 (495.8 to 503.0) | 192.9 (192.3 to 195.3) | 319ecfe4 |
+| ea9b4ac | group_sort | finite | 619.3 (617.5 to 624.3) | 242.3 (241.0 to 242.7) | cec431e6 |
+| ea9b4ac | prefix_sort | finite | 549.9 (547.5 to 556.4) | 214.4 (213.3 to 216.9) | 23ca5f5c |
+| ea9b4ac | string_sort | finite | 617.8 (614.8 to 626.3) | 241.1 (240.3 to 244.8) | c43f1e2e |
+| ea9b4ac | sort | finite | 1102.2 (1095.4 to 1119.7) | 430.4 (427.8 to 437.0) | 1d20fc02 |
+| ea9b4ac | sort_proxy | finite | 3032.1 (3015.4 to 3040.2) | 1184.8 (1181.2 to 1191.0) | 0d361af5 |
+| ea9b4ac | nine_sort | finite | 1075.8 (1069.4 to 1082.8) | 420.4 (417.4 to 425.2) | a7968633 |
+| ea9b4ac | diverse_sort | finite | 497.0 (496.1 to 499.1) | 193.2 (192.9 to 194.0) | 4768cfc1 |
+
 ## Skipping shared string prefixes and rechecking heap leaves, 2026-12-26
 
 On bygg, release, three interleaved rounds with all arms built by
