@@ -47,7 +47,8 @@
 //!   a backreference polls once before its scan, which is at most one pass
 //!   over the subject), each first-byte scan window and each candidate
 //!   prefix comparison in a plain substring search, each heap-sort step,
-//!   each string the default sort checks for a shared prefix,
+//!   each shared-prefix check after the first string in a default raw
+//!   sort and each key built on its resolved-slice path,
 //!   each iteration of the library loops whose trip count
 //!   a script chooses by a number (`table.concat`, `table.move`, the
 //!   metamethod paths of `table.insert`, `table.remove` and `table.sort`),

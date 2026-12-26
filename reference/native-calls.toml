@@ -461,6 +461,10 @@ id = "table_sort_default->table_sort_heap:strings"
 excluded = "the string backend compares cached prefix words and borrowed bytes and cannot re-enter Lua"
 
 [[edge]]
+id = "table_sort_default->table_sort_heap:resolved"
+excluded = "the resolved string backend compares borrowed byte slices and cannot re-enter Lua"
+
+[[edge]]
 id = "table_sort_values->table_sort_heap"
 excluded = "no comparator: the generic backend's default comparison cannot re-enter Lua"
 
