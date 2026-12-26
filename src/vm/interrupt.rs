@@ -74,9 +74,9 @@
 //! `docs/budget.md` ("Stopping a script from the host") states the same
 //! contract. The `safepoint-loops` script check
 //! (`scripts/safepoint_loops.py`) covers the standard library, pattern
-//! matcher, dispatch leaves, numeric regions, table operations and the
-//! `math.random` sampler. Each loop polls or records why it is bounded
-//! or where it polls instead.
+//! matcher, dispatch leaves, numeric regions, table storage and operations,
+//! and the `math.random` sampler. Each loop polls or records why it is
+//! bounded or where it polls instead.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,6 +176,8 @@ mod tests {
             "table.move, {1, 2, 3}, 1, 3, 2",
             "table.sort, {3, 1, 2}",
             "table.sort, {'c', 'a', 'b'}",
+            // Seventeen equal names have the 16 repeats that select slices.
+            "table.sort, {'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'}",
             "table.sort, {1, 'a'}",
             "table.concat, {'a', 'b'}",
         ] {

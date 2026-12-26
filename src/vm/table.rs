@@ -2331,7 +2331,8 @@ impl Table {
             return Ok(1);
         }
         let mut end = self.vlen + 1;
-        // bounded: end advances to MAX_ARRAY_LEN at most.
+        // bounded: keys past the append key live only in the hash part, so
+        // each step finds another stored entry.
         while !self.get(&Val::num((end + 1) as f64)).is_nil() {
             if end == MAX_ARRAY_LEN {
                 return Err(TableError::GrowthFailed);

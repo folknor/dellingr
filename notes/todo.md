@@ -44,6 +44,9 @@ stored history).
   workload measures the region call, not a lookup per call
   (reference/performance.md, "Method calls and field leaves in typed loop
   regions").
+- `examples/tables/nine_sort.lua` says its names are "one beyond the cached
+  group limit". The string sort has no group limit any more; it samples the
+  first keys and falls back to resolved slices when many repeat.
 - `bench/patterns.lua` says K is chosen "so one call is ~100ms and the
   standalone run takes a few seconds in a release build". The whole run now
   takes well under a second on bygg.

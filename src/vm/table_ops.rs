@@ -837,9 +837,11 @@ impl State {
     /// can refuse midway, so settle multi-write runs only on return.
     /// Leaves and callbacks know the direction. Inline to specialize the
     /// storage call without duplicating admission. On bygg, bb7147f still
-    /// took 3.7% longer than 0b48ebb on finite raw_shift (release wall).
-    /// The loss held across alignments, but the dense probe cannot price
-    /// the required hole and refusal handling (reference/performance.md).
+    /// took 3.7% longer than 0b48ebb on finite raw_shift (release wall),
+    /// and 1.8% to 9.0% across alignment recipes, slower in every pair.
+    /// That spans every change between the two commits. Neither the cause
+    /// nor the share that correct charging needs is established, and the
+    /// probe reaches no hole or refusal (reference/performance.md).
     #[inline(always)]
     pub(super) fn raw_shift(
         &mut self,
@@ -1427,9 +1429,15 @@ impl State {
 
     /// Estimate how often a word will need a full comparison. Count
     /// repeats in a fixed leading sample, including nonadjacent matches.
-    /// Sixteen repeats fill a quarter of the sample. This is a heuristic:
-    /// a run at the front can be unrepresentative, but costs at most 64
-    /// lookups and a small integer sort, independent of the range length.
+    /// Sixteen repeats fill a quarter of a full sample. Sampling costs at
+    /// most 64 lookups and a small integer sort, whatever the range length.
+    ///
+    /// This is a heuristic, and either choice sorts correctly. The front
+    /// can be unrepresentative: a table already in name order can show
+    /// repeats that the whole range does not bear out, and a varied front
+    /// can hide large families. Sixteen strings or fewer never reach the
+    /// count and keep their words however often they tie. None of these
+    /// cases is timed (reference/performance.md).
     ///
     /// Appending a new family cannot undo a repeat. The sample never
     /// shifts and the common prefix can only shrink, so the word exposes
@@ -1464,7 +1472,8 @@ impl State {
                 keys.try_reserve_exact(n)
                     .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
                 let mut values = Vec::new();
-                values.try_reserve_exact(n)
+                values
+                    .try_reserve_exact(n)
                     .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
                 let bytes = |v: Val| v.as_string(&self.heap).expect("verified string range");
                 for &value in source {

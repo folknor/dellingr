@@ -21,12 +21,6 @@ carries each hunter's account.
 The tooling hunter also ran the Python checkers on synthetic source strings and
 the two Lua bench drivers with in-memory substitutes; entries say where.
 
-## TOOL-030 - The safepoint check does not read src/vm/table.rs
-
-Scope: `tooling`.
-
-`scripts/safepoint_loops.py` leaves `src/vm/table.rs` out of the files it checks, although the string sort now permutes the array there. Those loops are bounded by the sort length, but a later loop in that file would carry neither a poll nor a decision without the gate noticing.
-
 ## TOOL-011 - The safepoint check accepts loops with no poll or decision
 
 Scope: `tooling`.

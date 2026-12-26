@@ -382,10 +382,11 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   inputs. Number conversion can scan, validate and convert the same digits,
   case conversion can scan and then copy a string, and `print` can copy
   each argument into a temporary and then into the message. Default raw
-  sort classifies the range before heap work. For strings it samples
-  up to 64 leading keys after skipping shared bytes. Frequent ties
-  select borrowed byte slices, otherwise it caches four-byte words.
-  Sampling and building the cached words can run between polls. After
+  sort classifies the range before heap work, and copies it unless it
+  holds only strings. For strings it samples up to 64 leading keys, past
+  any shared prefix of four bytes or more. Frequent ties select borrowed
+  byte slices, otherwise it caches four-byte words. Classifying, copying,
+  sampling and building the cached words can run between polls. After
   heap work, the sort can copy the sorted values into a temporary buffer
   and write them back, or permute the original range in place.
 

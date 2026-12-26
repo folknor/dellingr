@@ -17,6 +17,313 @@ an embedder most likely builds dellingr under. See reference/native-calls.md
 "Native stack frames and cycles" below tracks the largest measured cycle
 across both profiles.
 
+## Default string sort and raw shifts: where they stand, 2026-12-26
+
+This section states the outcome of the dated sections below it, down to
+"Unary math and raw table operations". They record the rounds in reverse
+order. Commits named there as reverted or superseded are history. All
+figures are from bygg, release.
+
+**The string sort is the form of bd63f5a.** `table.sort` without a
+comparator, on a range that holds only strings, does the following:
+
+1. It finds the bytes every string shares and skips them if there are at
+   least four.
+2. It takes the next four bytes of each of the first 64 strings as a word
+   and counts repeats.
+3. With fewer than 16 repeats it sorts on cached words. Each key is a
+   four-byte word and a source slot. Equal words look up and compare both
+   strings.
+4. With 16 repeats or more it sorts on byte slices, resolved once per
+   string and carried with the value.
+
+Every form runs the same heap sort and gives the same order. The baseline
+is 0b48ebb, the last commit before 383e208 made the sort look up both
+strings at every comparison and doubled its time. 0b48ebb also sorted on
+slices resolved once, without skipping a shared prefix. The table gives
+the median paired wall change over 15 pairs, five alignment recipes, with
+the finite meter, the one the game uses. Negative is faster. 3d0f877 is
+the alternative that was turned down: cached words refined by a rank for
+each distinct word, up to eight of them.
+
+| Workload | Input | bd63f5a, kept | 3d0f877 |
+|---|---|---:|---:|
+| sort | numbers, and short strings | -29.2% | -30.1% |
+| prefix_sort | one long shared prefix | -37.2% | -37.8% |
+| diverse_sort | names with distinct starts | -19.5% | -21.6% |
+| string_sort | short strings | -2.3% | -5.2% |
+| group_sort | names in two families | +0.1% | -3.2% |
+| nine_sort | names in nine families | +0.2% | +63.0% |
+| sort_proxy | numbers through metamethods | +0.3% | +0.4% |
+
+**Why this form.** 3d0f877 is 1% to 4% faster than bd63f5a wherever its
+ranks or words suffice, and over 60% slower than the baseline from the
+ninth family on. That loss is in the changed code, held in every pair
+under every recipe, and nine kinds of names in one table is an ordinary
+input. Sampling has no such step at nine families.
+
+**The sort_proxy result does not decide it.** The plain build of bd63f5a
+lost all 16 matched wall pairs on sort_proxy, by about 5%. The workload
+never enters the string sort. The five-launch controls ran the same
+binary, by artifact hash, with the same arguments, and took 3006 to 3053
+ms, where the matched medians were 3154 to 3173 ms for it and 2999 to
+3013 ms for 0b48ebb. One binary spans most of the difference, so the
+loss is not a fixed property of the code.
+What separates the two groups of runs is unknown. The controls had no
+baseline arm, so they do not show parity either. Nor does going back
+clear the bar of no loss on any workload: 3d0f877 won only 2 of the same
+16 pairs against 0b48ebb, with repeat medians 1.4% and 1.9% higher.
+
+**Known limits of the string sort, none of them timed:**
+
+- The sample is the front of the table. A table already in name order puts
+  equal starts together, so it can take slices where words would do. That
+  gives up some or all of the gain of the words. The all-slices e0a8fe9
+  ran 1% to 4% slower than 0b48ebb on the inputs it lost.
+- A varied front followed by large families selects words. Each tie then
+  looks up both strings, as on nine_sort under 3d0f877.
+- 16 repeats need at least 17 strings, and more with more families: the
+  first 24 names of nine_sort have 15. Smaller tables always use words,
+  even if every pair ties. Every string probe sorts 2,000 strings, so
+  nothing here prices small tables.
+
+A change to the sample or its threshold needs all seven sort workloads
+again under every recipe, plus probes for the input it targets.
+
+**Raw positional shifts keep a loss.** `table.insert` and `table.remove`
+in the middle of a raw table were last measured at bb7147f, on raw_shift.
+They took 4.1% longer than 0b48ebb in count and 3.7% in finite on the
+plain build, and 1.1% to 9.0% across recipe medians, slower in every pair.
+The comparison spans every change between the two commits. It does not say
+which of them costs the time, or how much of it correct charging needs.
+
+## Sampling string sort keys, 2026-12-26
+
+On bygg, release, all arms built from commits. Three interleaved
+rounds with one launch per cell on wall (5ed0b7dd) and under all five
+alignment recipes (c10fcd14). Five more interleaved wall rounds on
+sort_proxy and string_sort (a6be04ec) check the two borderline results.
+
+**Keep bd63f5a.** The fallback fixes nine groups and keeps the two
+group case near parity. The section above gives the reason for the
+choice. On sort_proxy the default build lost all 16 wall and WARM pairs
+against both 0b48ebb and 3d0f877 across the two wall invocations. Against
+0b48ebb the repeat medians rose 5.3% in count and 5.0% in finite. Against
+3d0f877 they rose 3.8% and 3.0%. The none recipe lost all six pairs
+against both references. It injects no flags and ran the same bd63f5a
+artifact, so it repeats the default result and adds no second build.
+
+This proxy sorts numbers through metamethods and never runs the string
+selector. The loss changes direction with layout. Across all recipes
+the median paired difference against 0b48ebb was only +0.03% in count
+and +0.34% in finite, with 11 of 30 pairs won. The five-launch controls
+at bd63f5a, taken before the matched runs, ran the same artifact
+(f5cc43c2) with the same arguments. Their medians were 3019.6 and 3031.2
+ms, about 4% to 5% below the matched ones. The result repeats in matched
+comparisons and is absent from the controls, so build layout alone does
+not explain it either. The cause is not established.
+
+Short strings also gave back much of the earlier gain. Against 0b48ebb
+they won 26/30 layout wall pairs but only 16/30 WARM pairs. Median
+paired WARM gains were 0.07% in count and 0.16% in finite. Against
+3d0f877 they lost 30/30 on wall and 29/30 on WARM. The five-round
+repeat won 7/10 wall pairs and 3/10 WARM pairs against 0b48ebb.
+Mixed sort, diverse names and the shared prefix retained clear wins,
+each taking all 30 layout pairs on wall and WARM against 0b48ebb.
+A 13.5% spread in one count diverse_sort cell on plain wall did not
+change the direction of the historical comparison.
+
+**What 3d0f877 costs.** When a ninth distinct word stops
+group refinement, comparisons within each family still tie. On
+nine_sort, 3d0f877 lost all 30 layout pairs against 0b48ebb on both
+wall and WARM. Wall medians were 61.3% to 65.2% higher in count and
+61.3% to 66.1% higher in finite. The sampled sort beat its parent in
+all 30 pairs on both measures. On two groups the ranks of 3d0f877 won
+every layout wall pair against 0b48ebb, a gain of about 3% that bd63f5a
+gives up. Both group probes stay: they were written for the two sides of
+the group limit, which the header of nine_sort still names, and now
+check two degrees of repetition on the slice path.
+
+### Paired wall differences against 0b48ebb on bygg
+
+Median percentage change over 15 pairs per meter across the five
+alignment recipes. Negative is faster. Wins count faster pairs for
+bd63f5a against 0b48ebb, out of 15.
+
+| Workload | Meter | 3d0f877 | bd63f5a | Wall wins | WARM wins |
+|---|---|---:|---:|---:|---:|
+| diverse_sort | count | -22.20% | -20.05% | 15 | 15 |
+| diverse_sort | finite | -21.64% | -19.51% | 15 | 15 |
+| group_sort | count | -3.10% | +0.54% | 7 | 6 |
+| group_sort | finite | -3.20% | +0.13% | 6 | 7 |
+| nine_sort | count | +62.64% | -0.02% | 8 | 7 |
+| nine_sort | finite | +62.99% | +0.16% | 7 | 7 |
+| prefix_sort | count | -38.17% | -37.45% | 15 | 15 |
+| prefix_sort | finite | -37.83% | -37.21% | 15 | 15 |
+| sort | count | -30.27% | -28.91% | 15 | 15 |
+| sort | finite | -30.09% | -29.22% | 15 | 15 |
+| sort_proxy | count | +0.04% | +0.03% | 7 | 7 |
+| sort_proxy | finite | +0.42% | +0.34% | 4 | 4 |
+| string_sort | count | -3.65% | -1.07% | 11 | 8 |
+| string_sort | finite | -5.17% | -2.25% | 15 | 8 |
+
+### Sample bias on bygg at bd63f5a
+
+This is an input calculation, with no timing of reordered inputs.
+After the common-prefix skip, sort the first 64 four-byte words and
+count equal adjacent pairs. At least 16 repeats select resolved slices.
+The counts below use the same generated strings in the registered
+order, then in ascending and descending byte order.
+
+| Probe | Original | Ascending | Descending |
+|---|---:|---:|---:|
+| group_sort | 62 | 63 | 63 |
+| nine_sort | 55 | 63 | 63 |
+| diverse_sort | 0 | 0 | 0 |
+| prefix_sort | 0 | 12 | 7 |
+| string_sort and the string half of sort | 0 | 39 | 11 |
+
+Repeatedly sorting a name list can change the path. The short decimal
+names illustrate it. Sorting puts strings with the same leading digits
+together. A concentrated beginning can select slices even if most
+comparisons elsewhere would be decided by the word. That costs a second
+buffer, wider swaps and byte comparisons throughout. The earlier
+e0a8fe9 measurements on bygg show the risk of losing the cached advantage
+on diverse names. They used a different implementation and input order,
+so they cannot price this particular mistake.
+
+The count of 16 is absolute. A range of 16 strings or fewer has at most
+15 repeats and always uses cached words. The first 24 names of nine_sort
+have 15 repeats and use them too. No probe sorts a small table.
+
+Conversely, a diverse beginning followed by a few large families can
+select cached words. Each tied comparison then needs two arena lookups.
+The nine_sort comparison below shows the cost of those ties at 3d0f877
+when its ninth group disabled refinement. It illustrates the downside
+but does not time a misleading sample at bd63f5a. No registered probe
+forces either misclassification. A new family appended beyond the sample
+cannot erase observed ties, but an unrepresentative sample can persist.
+
+### Sampled string sort on bygg, all comparisons
+
+All medians in ms, **bd63f5a / 3d0f877 / 0b48ebb**. Wins in each
+column compare bd63f5a with 3d0f877, bd63f5a with 0b48ebb, then 3d0f877
+with 0b48ebb. Each count is out of three except the repeat, out of five.
+WARM is the repeated-call sidecar span. SETUP includes the standalone
+footer. Wall and layout none are separate runs of the same build.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---|---:|---|
+| group_sort | count | wall | 642.7 / 622.9 / 636.0 | 0 / 0 / 3 | 246.4 / 242.8 / 245.3 | 0 / 0 / 2 |
+| prefix_sort | count | wall | 560.2 / 552.5 / 894.1 | 0 / 3 / 3 | 218.3 / 215.3 / 348.1 | 0 / 3 / 3 |
+| string_sort | count | wall | 637.2 / 618.1 / 644.6 | 0 / 3 / 3 | 248.7 / 241.1 / 248.1 | 0 / 1 / 3 |
+| sort | count | wall | 1142.0 / 1112.9 / 1620.1 | 0 / 3 / 3 | 444.2 / 434.7 / 628.8 | 0 / 3 / 3 |
+| sort_proxy | count | wall | 3157.5 / 3065.8 / 2998.8 | 0 / 0 / 0 | 1239.2 / 1199.5 / 1175.7 | 0 / 0 / 0 |
+| nine_sort | count | wall | 661.3 / 1065.2 / 655.8 | 3 / 1 / 0 | 254.3 / 416.2 / 253.2 | 3 / 1 / 0 |
+| diverse_sort | count | wall | 513.9 / 498.1 / 642.9 | 1 / 3 / 3 | 200.1 / 193.8 / 246.5 | 1 / 3 / 3 |
+| group_sort | finite | wall | 642.1 / 621.7 / 640.4 | 0 / 2 / 3 | 243.8 / 242.7 / 245.7 | 0 / 3 / 3 |
+| prefix_sort | finite | wall | 564.1 / 553.0 / 898.3 | 0 / 3 / 3 | 220.3 / 215.0 / 349.6 | 0 / 3 / 3 |
+| string_sort | finite | wall | 638.4 / 617.5 / 642.9 | 0 / 3 / 3 | 249.1 / 241.3 / 247.6 | 0 / 1 / 3 |
+| sort | finite | wall | 1131.3 / 1116.5 / 1614.9 | 0 / 3 / 3 | 440.7 / 436.9 / 627.8 | 0 / 3 / 3 |
+| sort_proxy | finite | wall | 3156.8 / 3050.4 / 3008.3 | 0 / 0 / 0 | 1237.2 / 1195.6 / 1178.9 | 0 / 0 / 0 |
+| nine_sort | finite | wall | 658.7 / 1070.0 / 657.7 | 3 / 2 / 0 | 253.8 / 419.0 / 253.1 | 3 / 1 / 0 |
+| diverse_sort | finite | wall | 516.5 / 499.6 / 645.7 | 0 / 3 / 3 | 200.4 / 194.2 / 249.7 | 0 / 3 / 3 |
+| sort_proxy | count | repeat | 3173.1 / 3055.8 / 3013.4 | 0 / 0 / 1 | 1241.7 / 1198.2 / 1181.3 | 0 / 0 / 1 |
+| string_sort | count | repeat | 636.9 / 619.4 / 641.9 | 0 / 4 / 5 | 248.6 / 241.8 / 246.9 | 0 / 1 / 5 |
+| sort_proxy | finite | repeat | 3154.0 / 3061.2 / 3003.2 | 0 / 0 / 1 | 1236.0 / 1199.6 / 1177.1 | 0 / 0 / 1 |
+| string_sort | finite | repeat | 636.0 / 623.6 / 653.1 | 0 / 3 / 5 | 248.5 / 242.8 / 248.6 | 0 / 2 / 5 |
+| group_sort | count | f5 | 643.1 / 627.3 / 645.4 | 0 / 2 / 3 | 246.1 / 245.6 / 246.7 | 1 / 2 / 1 |
+| prefix_sort | count | f5 | 561.7 / 554.4 / 902.8 | 1 / 3 / 3 | 219.1 / 216.3 / 352.9 | 1 / 3 / 3 |
+| string_sort | count | f5 | 635.3 / 625.4 / 646.5 | 0 / 3 / 3 | 247.5 / 245.4 / 247.8 | 0 / 3 / 3 |
+| sort | count | f5 | 1138.1 / 1115.9 / 1610.6 | 0 / 3 / 3 | 445.1 / 436.0 / 626.0 | 0 / 3 / 3 |
+| sort_proxy | count | f5 | 3040.4 / 3027.6 / 3029.0 | 1 / 1 / 1 | 1191.4 / 1185.5 / 1184.2 | 0 / 1 / 1 |
+| nine_sort | count | f5 | 648.3 / 1073.9 / 658.7 | 3 / 2 / 0 | 248.6 / 419.6 / 252.1 | 3 / 2 / 0 |
+| diverse_sort | count | f5 | 517.6 / 502.9 / 646.6 | 0 / 3 / 3 | 200.8 / 195.7 / 248.7 | 0 / 3 / 3 |
+| group_sort | finite | f5 | 642.2 / 623.9 / 660.2 | 0 / 2 / 3 | 247.3 / 243.4 / 256.3 | 0 / 2 / 3 |
+| prefix_sort | finite | f5 | 565.8 / 554.5 / 891.2 | 0 / 3 / 3 | 221.2 / 216.2 / 347.7 | 0 / 3 / 3 |
+| string_sort | finite | f5 | 635.2 / 631.8 / 656.8 | 0 / 3 / 3 | 247.5 / 247.4 / 254.7 | 1 / 3 / 3 |
+| sort | finite | f5 | 1122.1 / 1121.7 / 1609.0 | 1 / 3 / 3 | 438.0 / 437.1 / 625.9 | 0 / 3 / 3 |
+| sort_proxy | finite | f5 | 3028.7 / 3027.9 / 3015.3 | 2 / 0 / 0 | 1186.8 / 1187.2 / 1182.0 | 2 / 0 / 0 |
+| nine_sort | finite | f5 | 654.7 / 1078.7 / 663.7 | 3 / 3 / 0 | 254.1 / 420.9 / 257.3 | 3 / 3 / 0 |
+| diverse_sort | finite | f5 | 514.1 / 503.6 / 644.3 | 0 / 3 / 3 | 200.0 / 196.2 / 248.1 | 0 / 3 / 3 |
+| group_sort | count | f6 | 652.4 / 627.1 / 638.6 | 0 / 1 / 3 | 251.9 / 244.6 / 245.0 | 0 / 0 / 2 |
+| prefix_sort | count | f6 | 560.3 / 557.3 / 894.2 | 1 / 3 / 3 | 218.6 / 217.1 / 349.6 | 1 / 3 / 3 |
+| string_sort | count | f6 | 643.3 / 623.2 / 645.5 | 0 / 1 / 3 | 250.8 / 243.3 / 251.8 | 0 / 1 / 3 |
+| sort | count | f6 | 1146.6 / 1122.5 / 1610.7 | 0 / 3 / 3 | 447.9 / 438.7 / 624.0 | 0 / 3 / 3 |
+| sort_proxy | count | f6 | 3028.6 / 3025.3 / 3040.9 | 1 / 3 / 3 | 1187.5 / 1185.7 / 1192.3 | 1 / 3 / 3 |
+| nine_sort | count | f6 | 658.1 / 1079.6 / 656.7 | 3 / 2 / 0 | 252.7 / 421.2 / 253.6 | 3 / 2 / 0 |
+| diverse_sort | count | f6 | 512.1 / 502.5 / 642.2 | 0 / 3 / 3 | 198.7 / 195.4 / 247.4 | 0 / 3 / 3 |
+| group_sort | finite | f6 | 649.2 / 632.8 / 646.5 | 0 / 1 / 3 | 249.1 / 246.7 / 246.3 | 0 / 1 / 2 |
+| prefix_sort | finite | f6 | 561.3 / 555.8 / 890.0 | 0 / 3 / 3 | 219.1 / 216.7 / 347.6 | 0 / 3 / 3 |
+| string_sort | finite | f6 | 642.1 / 626.3 / 647.7 | 0 / 3 / 3 | 250.3 / 244.3 / 246.5 | 0 / 0 / 3 |
+| sort | finite | f6 | 1148.1 / 1136.5 / 1619.2 | 0 / 3 / 3 | 448.1 / 444.7 / 626.7 | 0 / 3 / 3 |
+| sort_proxy | finite | f6 | 3030.7 / 3014.3 / 3045.4 | 0 / 2 / 3 | 1187.4 / 1181.5 / 1194.8 | 0 / 2 / 2 |
+| nine_sort | finite | f6 | 647.5 / 1089.4 / 655.8 | 3 / 2 / 0 | 248.6 / 425.1 / 253.8 | 3 / 2 / 0 |
+| diverse_sort | finite | f6 | 510.8 / 501.7 / 646.6 | 0 / 3 / 3 | 198.9 / 195.5 / 249.4 | 0 / 3 / 3 |
+| group_sort | count | f6l64 | 648.9 / 620.8 / 641.7 | 0 / 2 / 3 | 248.3 / 242.4 / 247.8 | 0 / 2 / 3 |
+| prefix_sort | count | f6l64 | 558.3 / 551.9 / 896.1 | 0 / 3 / 3 | 218.1 / 215.1 / 349.0 | 0 / 3 / 3 |
+| string_sort | count | f6l64 | 637.1 / 623.3 / 653.1 | 0 / 3 / 3 | 248.7 / 242.7 / 250.6 | 0 / 2 / 3 |
+| sort | count | f6l64 | 1142.0 / 1123.1 / 1595.3 | 0 / 3 / 3 | 446.2 / 437.8 / 621.8 | 0 / 3 / 3 |
+| sort_proxy | count | f6l64 | 3037.1 / 3047.0 / 3060.0 | 2 / 3 / 2 | 1189.8 / 1193.4 / 1198.9 | 2 / 3 / 2 |
+| nine_sort | count | f6l64 | 673.1 / 1073.6 / 661.5 | 3 / 1 / 0 | 255.9 / 418.3 / 253.8 | 3 / 1 / 0 |
+| diverse_sort | count | f6l64 | 520.5 / 505.4 / 651.2 | 0 / 3 / 3 | 202.7 / 197.6 / 248.8 | 0 / 3 / 3 |
+| group_sort | finite | f6l64 | 652.8 / 624.1 / 650.5 | 0 / 1 / 3 | 250.6 / 243.6 / 249.1 | 0 / 1 / 3 |
+| prefix_sort | finite | f6l64 | 558.1 / 553.5 / 898.8 | 0 / 3 / 3 | 217.0 / 216.4 / 350.5 | 0 / 3 / 3 |
+| string_sort | finite | f6l64 | 634.1 / 620.4 / 658.2 | 0 / 3 / 3 | 248.2 / 240.4 / 252.2 | 0 / 2 / 3 |
+| sort | finite | f6l64 | 1151.5 / 1117.6 / 1596.9 | 0 / 3 / 3 | 447.9 / 437.2 / 620.5 | 0 / 3 / 3 |
+| sort_proxy | finite | f6l64 | 3030.5 / 3054.8 / 3065.4 | 2 / 2 / 2 | 1187.6 / 1197.0 / 1200.3 | 2 / 2 / 2 |
+| nine_sort | finite | f6l64 | 663.1 / 1070.9 / 664.0 | 3 / 1 / 0 | 254.2 / 417.9 / 255.6 | 3 / 2 / 0 |
+| diverse_sort | finite | f6l64 | 519.6 / 508.3 / 645.2 | 0 / 3 / 3 | 202.7 / 197.8 / 246.5 | 0 / 3 / 3 |
+| group_sort | count | l64 | 648.3 / 624.6 / 643.1 | 0 / 0 / 3 | 249.9 / 244.5 / 248.9 | 0 / 1 / 2 |
+| prefix_sort | count | l64 | 564.0 / 551.0 / 894.1 | 1 / 3 / 3 | 220.3 / 214.7 / 347.0 | 1 / 3 / 3 |
+| string_sort | count | l64 | 639.1 / 620.4 / 644.1 | 0 / 3 / 3 | 249.3 / 241.3 / 248.6 | 0 / 1 / 3 |
+| sort | count | l64 | 1146.1 / 1123.6 / 1591.5 | 0 / 3 / 3 | 448.4 / 440.3 / 619.7 | 0 / 3 / 3 |
+| sort_proxy | count | l64 | 3036.1 / 3031.8 / 3027.0 | 1 / 0 / 1 | 1189.4 / 1187.5 / 1186.1 | 1 / 0 / 2 |
+| nine_sort | count | l64 | 664.2 / 1077.2 / 652.0 | 3 / 0 / 0 | 254.7 / 418.5 / 250.8 | 3 / 0 / 0 |
+| diverse_sort | count | l64 | 522.1 / 508.9 / 653.5 | 0 / 3 / 3 | 203.1 / 198.0 / 248.1 | 0 / 3 / 3 |
+| group_sort | finite | l64 | 649.9 / 624.1 / 646.2 | 0 / 0 / 3 | 248.7 / 242.8 / 248.1 | 0 / 1 / 3 |
+| prefix_sort | finite | l64 | 561.1 / 553.0 / 891.5 | 0 / 3 / 3 | 219.1 / 215.9 / 348.0 | 0 / 3 / 3 |
+| string_sort | finite | l64 | 644.9 / 622.8 / 654.8 | 0 / 3 / 3 | 252.1 / 242.9 / 249.1 | 0 / 1 / 3 |
+| sort | finite | l64 | 1150.1 / 1119.7 / 1587.7 | 0 / 3 / 3 | 449.6 / 436.7 / 617.3 | 0 / 3 / 3 |
+| sort_proxy | finite | l64 | 3040.3 / 3051.2 / 3024.5 | 3 / 0 / 0 | 1191.6 / 1188.9 / 1183.7 | 1 / 0 / 0 |
+| nine_sort | finite | l64 | 672.8 / 1081.5 / 653.3 | 3 / 0 / 0 | 256.6 / 422.2 / 252.4 | 3 / 0 / 0 |
+| diverse_sort | finite | l64 | 522.1 / 507.9 / 642.5 | 0 / 3 / 3 | 203.5 / 197.7 / 247.5 | 0 / 3 / 3 |
+| group_sort | count | none | 645.2 / 622.2 / 646.6 | 0 / 2 / 3 | 247.7 / 242.2 / 245.4 | 0 / 1 / 3 |
+| prefix_sort | count | none | 565.8 / 552.0 / 893.0 | 0 / 3 / 3 | 220.8 / 215.5 / 349.9 | 0 / 3 / 3 |
+| string_sort | count | none | 647.9 / 618.3 / 641.0 | 0 / 1 / 3 | 253.6 / 241.2 / 245.1 | 0 / 1 / 3 |
+| sort | count | none | 1127.6 / 1113.6 / 1618.0 | 1 / 3 / 3 | 442.0 / 435.9 / 630.6 | 1 / 3 / 3 |
+| sort_proxy | count | none | 3167.3 / 3037.2 / 3005.4 | 0 / 0 / 0 | 1240.0 / 1190.2 / 1172.2 | 0 / 0 / 0 |
+| nine_sort | count | none | 657.7 / 1067.1 / 661.4 | 3 / 3 / 0 | 252.7 / 416.3 / 252.6 | 3 / 2 / 0 |
+| diverse_sort | count | none | 516.7 / 496.1 / 638.3 | 0 / 3 / 3 | 200.9 / 193.2 / 246.0 | 0 / 3 / 3 |
+| group_sort | finite | none | 643.3 / 621.8 / 642.6 | 0 / 2 / 3 | 248.1 / 242.5 / 247.2 | 0 / 2 / 3 |
+| prefix_sort | finite | none | 560.8 / 549.9 / 899.0 | 0 / 3 / 3 | 218.6 / 214.9 / 350.0 | 0 / 3 / 3 |
+| string_sort | finite | none | 638.6 / 616.4 / 652.2 | 0 / 3 / 3 | 249.3 / 240.8 / 249.6 | 0 / 2 / 3 |
+| sort | finite | none | 1133.2 / 1102.2 / 1610.3 | 0 / 3 / 3 | 446.2 / 430.3 / 626.4 | 0 / 3 / 3 |
+| sort_proxy | finite | none | 3150.0 / 3063.1 / 2994.2 | 0 / 0 / 0 | 1234.7 / 1196.7 / 1173.6 | 0 / 0 / 0 |
+| nine_sort | finite | none | 660.5 / 1066.0 / 655.1 | 3 / 1 / 0 | 255.0 / 416.2 / 249.6 | 3 / 0 / 0 |
+| diverse_sort | finite | none | 516.0 / 499.5 / 636.9 | 0 / 3 / 3 | 200.4 / 194.0 / 245.0 | 0 / 3 / 3 |
+
+### Five-launch controls for the sampled sort on bygg
+
+Release, median (minimum to maximum) in ms.
+
+| Commit | Workload | Meter | Wall | WARM | Run |
+|---|---|---|---|---|---|
+| bd63f5a | group_sort | count | 643.4 (639.0 to 663.2) | 247.9 (244.9 to 251.5) | d041b2dd |
+| bd63f5a | prefix_sort | count | 562.1 (561.8 to 569.8) | 219.3 (219.1 to 222.4) | 25b6e5eb |
+| bd63f5a | string_sort | count | 646.7 (636.4 to 648.0) | 252.4 (248.2 to 253.9) | ce674722 |
+| bd63f5a | sort | count | 1126.9 (1122.9 to 1135.5) | 439.1 (437.6 to 441.6) | 4474e5a5 |
+| bd63f5a | sort_proxy | count | 3019.6 (3009.2 to 3020.3) | 1182.7 (1180.3 to 1183.9) | a802a6b2 |
+| bd63f5a | nine_sort | count | 659.1 (653.4 to 670.3) | 254.8 (250.7 to 257.7) | c34ecef9 |
+| bd63f5a | diverse_sort | count | 514.1 (513.3 to 519.3) | 199.8 (199.3 to 202.2) | 19de1c96 |
+| bd63f5a | group_sort | finite | 648.0 (643.1 to 648.2) | 248.1 (245.6 to 249.7) | 223fc02d |
+| bd63f5a | prefix_sort | finite | 562.0 (560.3 to 564.3) | 219.4 (218.2 to 220.2) | 85816d62 |
+| bd63f5a | string_sort | finite | 643.5 (636.2 to 648.7) | 252.2 (248.1 to 253.7) | 6c96c469 |
+| bd63f5a | sort | finite | 1127.9 (1122.9 to 1133.6) | 440.4 (438.1 to 446.5) | 5efafce7 |
+| bd63f5a | sort_proxy | finite | 3031.2 (3006.4 to 3052.6) | 1188.3 (1181.8 to 1197.0) | a038fc0b |
+| bd63f5a | nine_sort | finite | 664.1 (657.8 to 667.4) | 256.0 (252.1 to 257.9) | 0ebf76bc |
+| bd63f5a | diverse_sort | finite | 516.3 (515.0 to 522.7) | 200.6 (200.2 to 202.8) | 1a5e869f |
+
 ## Resolved string slices against cached words, 2026-12-26
 
 On bygg, release, three interleaved rounds, one launch per cell, every
@@ -223,8 +530,9 @@ medians were 1.1% to 8.6% higher in count and 1.8% to 9.0% in finite.
 Alignment changes the size but did not reverse the loss. The current
 plan must distinguish holes and settle only writes reached when storage
 can fail. The dense probe never takes those failure paths. This
-comparison spans other changes and does not establish how much of the
-remaining cost is necessary, or which instructions account for it.
+comparison spans every other change since 0b48ebb. It does not establish
+that the shift code causes the whole loss, how much of the remaining
+cost is necessary, or which instructions account for it.
 
 Raw move uses neither shift path. Against the parent it won 11/30
 layout pairs on wall and 12/30 on WARM. Recipe wall medians differed

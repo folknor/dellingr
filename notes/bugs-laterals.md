@@ -33,19 +33,13 @@ Scopes: `fast-paths`; in the performance hunt, `loop-regions`.
 
 eval treats every non-arithmetic variant as a copy. The runner relies on shape flags and match guards to ensure only Copy reaches that fallback. A future misclassification could silently compute a value. Give pure operations a distinct representation or make impossible operations fail at plan construction with an exhaustive check.
 
-## LAT-020 - A string sort may be slow when prefixes are shared only within groups
+## LAT-020 - The string sort's sample is untimed on small and already sorted tables
 
 Scope: `tables`.
 
-The default string sort skips the bytes every string in the range shares, then caches four bytes of each key. When names share a prefix only within a group, `enemy_...` beside `player_...`, nothing is skipped, and every comparison inside a group ties on the cached word and falls back to looking up both strings. With every key tied, 5b1fc19 took about twice as long as 0b48ebb on `prefix_sort`; the skip added in 61b6b4e covers only the fully shared case. The grouped case is unmeasured and likely in game scripts. Register a workload for it and measure against 0b48ebb with the finite meter before changing anything.
+The default string sort samples up to 64 cached key words and falls back to byte slices resolved once when at least 16 repeat. Every registered string probe sorts 2,000 names, so two likely inputs have no measurement:
 
-## LAT-019 - Raw positional shifts and heap_leaves are slower since the shared admission
+- A small table of grouped names. With 16 strings or fewer the fallback cannot trigger, and the first 24 names of `nine_sort` have only 15 repeats, so these sort on cached words even when every pair ties.
+- A table already in name order. Its first names resemble each other, so the sample can choose the slower form for names that are diverse as a whole.
 
-Scope: `tables`, `fast-paths`.
-
-`table.insert` and `table.remove` charge only the writes a shift reaches, through one admission shared by the leaves and the callbacks, and that costs time. Measured on bygg, release, matched pairs under every alignment recipe (`reference/performance.md` has the runs):
-
-- `raw_shift` at dc88f61 is 5 to 10 percent slower than at 0b48ebb with either meter, after a first fix won part of the loss back.
-- `heap_leaves` at 4a1c67f is 6.8 percent slower than at 0b48ebb with the count meter and 5.2 percent with the finite one, and lost 29 of 30 alignment pairs. The same fix made it slower than its own parent in the default build, but that part changed direction with alignment.
-
-The comparison spans every commit in between, so the share owed to shift admission is not established. Isolate it first. Finding holes and settling the charge after storage that can fail are needed for the behaviour; the rest may not be. Keep the charges, the refusal points and the one definition.
+Register a probe for each and measure against 0b48ebb with the finite meter before changing the rule. A threshold in proportion to the table would let one added name undo the choice, which the fixed count rules out.
