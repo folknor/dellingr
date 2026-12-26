@@ -38,7 +38,7 @@ impl<'a> Parser<'a> {
         if let UpvalueDesc::Local(slot) = desc {
             // Recorded in the frame that owns the local, so its scopes keep
             // the close that gives this capture its own lifetime, and its
-            // code generation knows a callback can write the local. The
+            // code generation assumes a callback can write the local. The
             // record names the capturing child by the index it will take in
             // the owner's nested list: the owner's list grows only when the
             // child being parsed now finishes.

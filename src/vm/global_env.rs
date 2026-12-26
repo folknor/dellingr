@@ -561,8 +561,10 @@ impl GlobalEnv {
             })
     }
 
-    /// Suspend this environment: the whitelisted globals become the table's
-    /// whole contents, sealed, and the previous contents are returned.
+    /// Suspend the current contents and seal a shallow copy of whitelisted
+    /// raw entries. The metatable stays shared, so field access can still
+    /// follow __index and __newindex. Restoring the contents leaves mutations
+    /// to referenced tables and redirected writes to other tables in place.
     pub(super) fn restrict(&mut self, heap: &mut GcHeap, whitelist: &[&str]) -> SuspendedEnv {
         let outer = self.contents(heap);
         let mut restricted = Table::with_capacity(INITIAL_GLOBAL_SLOTS.max(whitelist.len()));

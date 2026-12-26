@@ -48,7 +48,8 @@ impl VmRng {
         ((self.next_u64() >> 11) as f64) * SCALE
     }
 
-    /// Uniform integer in the inclusive range `[start, end]`.
+    /// Integer in `[start, end]` with equal counts per value over a full
+    /// period of raw words at a fixed nondegenerate span.
     ///
     /// Degenerate or inverted ranges collapse to `start` rather than wrapping a
     /// negative span into a huge modulus.
@@ -66,7 +67,7 @@ impl VmRng {
     /// every u64 once and at most `threshold` (under 2^63) draws in a row are
     /// rejected. That bound is finite but not small, and the draws are not
     /// independent, so no shorter worst case is claimed: a script can pick
-    /// the largest threshold (`math.random(math.mininteger, 0)`) and a host
+    /// the largest threshold (`math.random(-2^63, 0)`) and a host
     /// seed or snapshot any start. Each retry is therefore an interrupt
     /// safepoint. The first draw is covered by the callback-entry poll; after
     /// a rejection `interrupt` is polled before the next draw, and `None`

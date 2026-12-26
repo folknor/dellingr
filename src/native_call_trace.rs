@@ -29,13 +29,24 @@ pub fn record(edge: &'static str) -> ActiveEdge {
 /// Keeps a marker live until its call expression returns or unwinds.
 /// Only the recording thread owns the slot.
 ///
-/// ```compile_fail
+/// The caller can obtain and drop a guard on this thread.
+///
+/// ```
+/// let guard: dellingr::native_call_trace::ActiveEdge =
+///     dellingr::native_call_trace::record("edge");
+/// drop(guard);
+/// ```
+///
+/// ```compile_fail,E0277
 /// let guard = dellingr::native_call_trace::record("edge");
 /// std::thread::spawn(move || drop(guard));
 /// ```
 ///
-/// ```compile_fail
-/// let guard = dellingr::native_call_trace::ActiveEdge;
+/// ```compile_fail,E0451
+/// let guard = dellingr::native_call_trace::ActiveEdge {
+///     slot: 0,
+///     _thread: std::marker::PhantomData,
+/// };
 /// ```
 #[doc(hidden)]
 #[must_use = "the marker is live only while its guard is held"]

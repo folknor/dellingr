@@ -815,8 +815,9 @@ struct Leaf {
 
 const LEAVES: &[Leaf] = &[
     Leaf {
-        // The matcher at MAXCCALLS - 1 active calls through each recursive
-        // item kind, once more under a string-replacement gsub's frames,
+        // The matcher at MAXCCALLS levels, the initial match and
+        // MAXCCALLS - 1 recursive calls, through each recursive item kind,
+        // once more under a string-replacement gsub's frames,
         // then a collection that walks the deepest chunk tree.
         name: "accept",
         headroom: 0,

@@ -308,10 +308,10 @@ impl State {
 
     /// A call made by the dispatch loop's `OP_CALL`. A Rust callee runs to
     /// completion here and `false` is returned. A Lua callee is admitted
-    /// (activation record pushed, frame slots laid out, with chain charges
-    /// handed to the record by begin_callable_call) and `true` is returned.
-    /// The loop exits to its driver, which pushes the callee's frame and runs
-    /// it without native recursion.
+    /// (activation record pushed, frame slots laid out) and `true` is returned.
+    /// For a Lua handler, `resolve_callable` transfers the `__call` chain
+    /// charges to the record. `Frame::eval_batched` pushes the callee's
+    /// frame and runs it without native recursion.
     ///
     /// Out of line on purpose: inlined, the call machinery grew the dispatch
     /// loop's code and register pressure enough to slow every opcode.
@@ -1417,14 +1417,9 @@ impl State {
     /// Pop the innermost activation record and its varargs, releasing the
     /// `__call` chain charges the record held.
     ///
-    /// The release comes first, and stays inside: the record owns the
-    /// units, so popping it is what releases them, and a count returned for
-    /// the caller to release would be live across the record's drop (an
-    /// `Arc` decrement) in a callee-saved register.
-    /// In `run_invocation`, inlined into `call_unguarded`, that one extra
-    /// live value spilled `old_stack_bottom` and split the result slot
-    /// `Frame::run` and `begin_callable_call` had shared, growing a frame
-    /// that is live across every native re-entry by 32 bytes in release.
+    /// Release the units while the record still holds the count. Returning
+    /// it for the caller to release previously grew the native frame live
+    /// across every re-entry in `call_unguarded`.
     fn pop_activation(&mut self) {
         let len = self.in_flight.call_stack.len();
         let info = &self.in_flight.call_stack[len - 1];

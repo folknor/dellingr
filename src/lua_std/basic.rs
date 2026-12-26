@@ -461,7 +461,9 @@ pub(super) const BASE_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
 
         // Any string starting with "#" selects the argument count form.
         if state.typ(1) == LuaType::String && state.to_bytes(1)?.first() == Some(&b'#') {
-            // Return count of remaining args
+            // Return count of remaining args. Free even over an unpacked
+            // range, where the count equals an arithmetic result
+            // (docs/budget.md, "The event schedule").
             state.set_top(0)?;
             state.push_number((num_args - 1) as f64)?;
             return Ok(1);

@@ -3,17 +3,39 @@ use dellingr::{ArgCount, RetCount, State};
 use crate::support;
 use crate::support::PushNewRustFn;
 
+fn check_filter_in_place(key: &str) {
+    for size in [4_u32, 5] {
+        let code = format!(
+            "local t = {{}}
+             for i = 1, {size} do t[{key}] = i end
+             local visited = 0
+             for k, v in pairs(t) do
+                 visited = visited + 1
+                 if v ~= visited then error('unexpected visit') end
+                 if v % 2 == 0 then t[k] = nil end
+             end
+             if visited ~= {size} then error('incomplete traversal') end
+             local kept = 0
+             for _, v in pairs(t) do
+                 kept = kept + 1
+                 if v ~= 2 * kept - 1 then error('unexpected survivor') end
+             end
+             return kept"
+        );
+        assert_eq!(support::eval_number(&code), f64::from(size.div_ceil(2)));
+    }
+}
+
+#[test]
+fn filter_in_place_survives_array_deletions() {
+    check_filter_in_place("i");
+}
+
 #[test]
 fn filter_in_place_survives_inline_and_map_tombstones() {
-    for size in [4, 5] {
-        let code = format!(
-            "local t = {{}}; for i = 1, {size} do t[i] = i end; for k in pairs(t) do if k % 2 == 0 then t[k] = nil end end; local total = 0; for _, v in pairs(t) do total = total + v end; return total"
-        );
-        assert_eq!(
-            support::eval_number(&code),
-            (1..=size).filter(|i| i % 2 != 0).sum::<usize>() as f64
-        );
-    }
+    // Fractional keys never enter the array. Four fit inline and the
+    // fifth promotes the hash part to a map before traversal starts.
+    check_filter_in_place("i + 0.5");
 }
 
 #[test]

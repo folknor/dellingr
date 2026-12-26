@@ -127,7 +127,10 @@ fn room(limit: i64, used: u64) -> u64 {
 
 /// The live cost balance: one counter every charge site, dispatch and native
 /// alike, reads and debits in place, so no charge is ever pending anywhere
-/// else and every reader sees an exact meter.
+/// else. Used cost saturates at `u64::MAX`. For a finite budget the reported
+/// remainder subtracts that count from the limit, saturating at `i64::MIN`.
+/// A saturated count exhausts any finite budget and still admits count-only
+/// charges.
 ///
 /// `fuel` counts down from `cap`, and `used = base + (cap - fuel)`. A rebase
 /// (construction, a budget, a snapshot load, any charge that reaches the cold

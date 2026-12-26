@@ -35,9 +35,11 @@ Each event is one `Charge`, weight 1 under the default model:
   `math.abs` makes.
 - **Table write** (`TableWrite`): constructor fields, indexed and field
   stores, global stores (`x = v` writes `_G` as `_G.x = v` does), `rawset`,
-  and every write a library call makes.
+  and library writes, except the writeback `TableSort` covers and the
+  elements `table.pack` stores (`ArrayElement`).
 - **New table** and **array element** (`NewTable`, `ArrayElement`): a
-  constructor, and the elements its array batch stores (all at once).
+  constructor or `table.pack`, and the elements its array batch stores (all
+  at once).
 - **Number to text** (`NumberToText`): a number rendered as text, wherever
   it happens: `tostring(n)`, each number operand of `..`, a numeric
   `string.format` directive or `%s` of a number, a number argument to the
@@ -99,9 +101,12 @@ the same operation. The one exception is the two-argument
 Outside the rule by its own terms: comparing a string against constant
 prefixes identifies its first byte for free (`sub(s, 1, 1)` costs 1), and
 branch trees and lookup tables compute anything from free comparisons and
-reads. "The same work" is the same specified operations, and comparisons,
-reads and control flow are not spellings of priced events, so the schedule
-does not price this and does not try to.
+reads. Likewise `unpack` and counting are free, so with a plain empty table
+`E`, `select("#", unpack(E, b, a))` gives `a - b + 1` for free when the range
+is nonempty and fits the result cap. "The same work" is the same specified
+operations, and comparisons, reads, counting and control flow are not
+spellings of priced events, so the schedule does not price this and does not
+try to.
 
 ## Mechanics
 
@@ -109,13 +114,20 @@ does not price this and does not try to.
   budget; without one, cost is counted only. `set_cost_budget` returns
   `ErrorKind::CostingOff`, changing nothing, on a State whose costing is off
   (see "Configuring costs").
-- The counter is signed. The operation that crosses the budget completes; the
-  next costed operation fails.
+- The finite limit and remaining balance are signed (`i64`). The operation
+  that crosses the budget completes; the next costed operation fails.
+- `cost_used` saturates at `u64::MAX`. With a finite budget,
+  `cost_remaining` subtracts that reported total from the limit, saturating
+  at `i64::MIN`. Without a budget it returns `i64::MAX`. For example, a
+  count-only meter accepts `consume_cost(u64::MAX)` followed by
+  `consume_cost(1)`. A fresh budget of 2 admits 1 followed by `u64::MAX`
+  because the second charge starts with room left. Both report
+  `u64::MAX` used. Only the finite budget blocks the next positive charge.
 - Every charge, opcode and native alike, is debited from one live balance as
   it is made; nothing is held back to settle later. `cost_used` after a
   failed callback counts every executed costed opcode, and the meter read at
   any point (from a Rust callback, a metamethod handler or an iterator, or
-  after an error) is exact.
+  after an error) includes all charges up to the saturation limit.
 - `set_cost_budget` also zeroes `cost_used`. Calling it from a Rust callback
   mid-run is supported: the reset sees every charge made before it, and the
   Lua caller continues against the new budget.
@@ -136,8 +148,9 @@ does not price this and does not try to.
   or a template's position capture, is charged before checking whether the
   rendered piece fits. A size error keeps that charge. A spent budget
   refuses the conversion first.
-- A library write is admitted before it is made. A shift stopped partway
-  by the budget leaves the writes it paid for, as the hand-written loop would.
+- A library write that pays a `TableWrite` is admitted before it is made. A
+  shift stopped partway by the budget leaves the writes it paid for, as the
+  hand-written loop would.
 - Loading a snapshot restores the saved counters. Call `set_cost_budget`
   afterwards.
 - Stack-cap enforcement charges nothing.
@@ -179,7 +192,7 @@ extra budget), and Lua has no `pcall` to catch the error.
   the whole outer call to fail propagates the nested error.
 - **Exposing the remaining budget to scripts.** The VM has no script-side
   accessor. A host that wants one registers its own function that returns
-  `State::cost_remaining()`. Read from a Rust callback it is exact: every
+  `State::cost_remaining()`. A Rust callback sees the live balance because every
   opcode the caller ran has already been charged.
 
 ## Static opcode charges
@@ -248,9 +261,12 @@ events.
 Why this rule:
 
 - **The same work costs the same.** `"x=" .. n`, `"x=" .. tostring(n)`,
-  `string.format("x=%d", n)` and `table.concat({"x=", n})` render one number
-  and join two pieces, so each costs 2. Charging the bytes instead would
-  reward spelling a string out by hand, since `..` reads and writes them all.
+  `string.format("x=%d", n)` and `table.concat(parts)` with a prebuilt
+  `parts = {"x=", n}` each render one number and join two pieces for an
+  integer `n`. Each pays one `NumberToText` and one `Join`. Building the
+  table inline also pays for the new table and both array elements.
+  Charging the bytes instead would reward spelling a string out by hand,
+  since `..` reads and writes them all.
 - **Conversions are priced.** Free text-number conversions turn strings into
   a free calculator (negation as `tonumber("-" .. tostring(x))`, digit-wise
   arithmetic by reading `tostring(x)`, unary counting by appending and taking
@@ -495,12 +511,13 @@ Table library:
 - `sort`: the length of the original range (at least 1), charged after the
   size check and before reserving or copying the range. A spent budget
   wins over a copy allocation failure. An admitted sort keeps its charge
-  if allocation fails. A Lua comparator also incurs its normal execution
-  cost, as do sequence-library metamethod handlers.
+  if allocation fails. `TableSort` covers the writeback even through
+  `__newindex`, with no separate `TableWrite` for those stores.
+  A Lua comparator also incurs its normal execution cost, as do
+  sequence-library metamethod handlers.
 
-Every library write is admitted before it is made. A failed source read
-or a stack failure preparing a copy costs no write for that copy. A storage
-refusal costs the attempted write and leaves earlier copies in place.
+A failed source read or a stack failure preparing a copy costs no write for
+that copy. A storage refusal costs the attempted write and leaves earlier copies in place.
 Later writes cost nothing. This includes shifts across implicit nil slots
 and an insert whose final store needs to grow the array downward.
 A raw shift whose writes the budget admits only in part makes the admitted

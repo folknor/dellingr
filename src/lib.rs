@@ -250,7 +250,8 @@ impl Program {
     /// name. Names exceeding [`limits::MAX_SOURCE_NAME_BYTES`] are rejected
     /// before the source is examined.
     ///
-    /// Compilation parses numerals and folds constant arithmetic, so an
+    /// Arithmetic on literals such as `60 * 1000` is charged at runtime.
+    /// Compilation converts numerals to floating-point values, so an
     /// unsupported floating-point environment on the calling thread is
     /// refused with [`error::ErrorKind::UnsupportedFloatEnvironment`] before
     /// parsing starts (after `source.as_ref()`, which is caller code).

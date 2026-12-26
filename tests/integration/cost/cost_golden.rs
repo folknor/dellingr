@@ -228,7 +228,7 @@ fn fixture_fingerprint(fixture: &str) -> u64 {
 const COST_MODEL_HISTORY: &[(u16, u64)] = &[
     (8, 0x7731_8aae_9088_6a97),
     (9, 0x68f2_3709_6230_e689),
-    (10, 0x96af_cbef_882c_86f9),
+    (10, 0x7bab_2476_da6f_41cf),
 ];
 
 const PIN_CONSUMER_SOURCES: &[(&str, &str)] = &[
@@ -369,7 +369,7 @@ fn changelog_declares_the_current_cost_model_once() {
 /// meter, and `cost_used` afterwards counts only post-reset work, whatever
 /// the prefix (a typed region's folded passes included).
 #[test]
-fn mid_run_budget_reset_sees_a_flushed_meter() {
+fn mid_run_budget_reset_sees_all_prior_charges() {
     fn reset(state: &mut State) -> dellingr::Result<u8> {
         let expected = *state
             .user_data::<u64>()

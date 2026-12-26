@@ -756,14 +756,15 @@ impl State {
         }
     }
 
-    /// Returns the total cost consumed since the last budget reset. Always 0
-    /// when costing is off.
+    /// Returns the total cost consumed since the last budget reset, saturating
+    /// at `u64::MAX`. Always 0 when costing is off.
     pub fn cost_used(&self) -> u64 {
         self.cost.used()
     }
 
     /// Returns the cost remaining in the budget.
-    /// Can be negative if the last action pushed over budget.
+    /// Can be negative if the last action pushed over budget, saturating at
+    /// `i64::MIN`.
     /// Without a configured budget, and when costing is off, returns the
     /// unbounded sentinel `i64::MAX`.
     pub fn cost_remaining(&self) -> i64 {
@@ -827,7 +828,7 @@ impl State {
         self.charge_cost(cost)
     }
 
-    /// [`State::consume_cost`] without the poison check.
+    /// [`State::consume_cost`] without the poison and environment checks.
     #[inline(always)]
     pub(crate) fn charge_cost(&mut self, cost: u64) -> Result<()> {
         if self.cost.fuel.consume(cost) {
@@ -1179,11 +1180,11 @@ impl State {
     /// helper that restores the previous value on every exit, unwinding
     /// included. A callback then takes the world from that slot and reads its
     /// arguments (`to_bytes`, `raw_field` as `&str`) while mutating it, since
-    /// the two borrows are independent. The slot is a loan: a callback takes
-    /// it out while it uses the world and puts it back before it calls into
-    /// any State, so a nested callback sees it empty rather than aliasing
-    /// it, and a host running several States decides which of them see which
-    /// world.
+    /// the two borrows are independent. To let nested callbacks borrow the
+    /// world, end the borrow and put it back in the slot before calling into
+    /// any State. To deny nested access, keep the world out of the slot
+    /// across the call and have nested callbacks handle an empty slot.
+    /// In either case, restore the loan on unwind as well.
     //
     // A VM-held borrowed context was weighed and not added: a context
     // parameter on `RustFunc` would change every library function's ABI, and
@@ -1220,7 +1221,9 @@ impl State {
 
     /// Get a mutable reference to the host callbacks.
     ///
-    /// Use this to retrieve collected print output or other callback state.
+    /// This exposes only the methods of `HostCallbacks`. To read collected
+    /// output, have `on_print` append to a shared buffer such as an
+    /// `Arc<Mutex<Vec<u8>>>` and keep a clone of the `Arc` in the host.
     pub fn callbacks_mut(&mut self) -> &mut dyn HostCallbacks {
         self.callbacks.as_mut()
     }
@@ -1847,6 +1850,10 @@ impl State {
     /// whitelisted globals, so `_G` (when whitelisted) and every reference to
     /// the table taken before the call see the restricted environment, and
     /// whatever `f` stores in it, raw keys included, is discarded with it.
+    /// The restriction is shallow. The global table keeps its metatable, so
+    /// if the host installed `__index` or `__newindex` there, field access
+    /// through `_G` still follows them. Changes `f` makes to any other table
+    /// it reaches persist.
     /// [`State::open_libs`] is refused inside `f` with
     /// [`ErrorKind::OpenLibsInRestrictedEnv`].
     /// `State::set_global_named_rust_fn` is refused with
@@ -1898,15 +1905,10 @@ impl State {
         !self.suspended_envs.is_empty()
     }
 
-    /// The prologue of every public fallible method: refuse a poisoned State,
-    /// then an unsupported floating-point environment on the calling thread
-    /// (`fp_env`). One predictable branch and one control-register read; the
-    /// error construction is out of line. Poison takes precedence: it is
-    /// permanent, the environment is the host's to fix.
-    ///
-    /// The standard library calls public methods too, so it re-checks inside
-    /// a call. That is redundant, since only host code changes the
-    /// environment, but harmless: the read changes nothing.
+    /// Refuse a poisoned State first. For direct host calls and calls from
+    /// host functions, also check the calling thread's floating-point
+    /// environment. Calls from standard-library functions skip the register
+    /// read while the active Rust function is a library function.
     #[inline(always)]
     pub(crate) fn check_usable(&self) -> Result<()> {
         if self.poisoned || (self.host_code_active() && crate::fp_env::unsupported()) {
@@ -1918,11 +1920,11 @@ impl State {
     /// The prologue of a public fallible method whose outcome cannot depend
     /// on the floating-point environment: it moves values, validates integer
     /// indices and handles, or reads tags and bytes, and runs no Lua, host
-    /// code, compilation, heap allocation or floating-point instruction on
-    /// a value. It refuses a poisoned State and reads no control register.
-    /// Nothing such a method does is computed, so the refusal of a bad
-    /// environment comes at the next method that computes, or at the
-    /// callback's return, before any Lua runs (`docs/determinism.md`).
+    /// code, compilation or floating-point operations on values. Growing
+    /// the stack can reallocate its backing buffer. These methods allocate
+    /// no Lua GC objects and check only for poison. Host code can encounter
+    /// an environment refusal at the next checked entry or on callback
+    /// return (`docs/determinism.md`).
     ///
     /// The register read is the cost this saves: about 5.6 ns a call on
     /// x86_64 (`stmxcsr` waits for in-flight floating-point work, since

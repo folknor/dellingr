@@ -1,4 +1,4 @@
-//! Call-site traceback and batched-cost behavior for callback-capable opcodes.
+//! Call-site traceback and live meter behavior for callback-capable opcodes.
 
 use dellingr::error::ErrorKind;
 use dellingr::{ArgCount, RetCount, State};
@@ -140,9 +140,8 @@ fn reentering_opcodes_preserve_call_sites_and_cost_prefixes() {
             .call(ArgCount::Fixed(0), RetCount::Fixed(0))
             .expect("metatable setup succeeds");
 
-        // The first addition leaves one cost unit pending. Table writes add a
-        // second unit before their callback; budgets leave two further units
-        // for the callback so the flush at the re-entry boundary is exercised.
+        // The addition costs one unit and a table write costs another.
+        // Each budget leaves two units when the callback starts.
         state
             .set_cost_budget(case.budget)
             .expect("the State is metered");

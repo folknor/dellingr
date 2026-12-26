@@ -607,10 +607,10 @@ pub(crate) fn validate_bytecode(view: &impl BytecodeView) -> Result<(), Bytecode
     // Uncached operands are accepted anywhere and consume no slot. Sequential
     // allocation plus the final count equality prove every admitted slot is
     // below its family's declared count, which the runtime cache vectors are
-    // sized from. A cache slot owns one site: cache hits trust the slot to
-    // describe this site's key, so two sites must never share one. (A
-    // GET_TABLE hint re-checks its key on every use, so for it the rule is
-    // addressing only.)
+    // sized from. Cached GET_GLOBALs of the same string literal index share
+    // one slot. Every other cached site, including each SET_GLOBAL, gets a
+    // fresh slot. Key-dependent hits rely on this allocation to prevent
+    // cross-key reuse. GET_TABLE hints recheck the key on every use.
     let sequential = |pc: usize,
                       slot: Option<u8>,
                       next: &mut usize,

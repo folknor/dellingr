@@ -8,7 +8,8 @@
 //! coverage before release optimization. The dedicated libm_symbols target
 //! checks the release binaries in both release sweeps.
 //! `support::dellingr_bin()` also verifies that the CLI binary has the
-//! integration harness's snapshot feature shape.
+//! integration harness's snapshot feature shape, and says what that one probe
+//! assumes about the file this test reopens.
 
 #[path = "../../common/libm_symbols.rs"]
 mod common;

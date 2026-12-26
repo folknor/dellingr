@@ -26,7 +26,9 @@ pub(super) struct FuncState<'a> {
     /// function, one entry per first capture by each nested function. A scope
     /// whose log suffix holds no slot at or above its close boundary cannot
     /// have an open upvalue there, so it closes nothing. Never deduplicate by
-    /// slot: a later local reusing a slot needs its own entry.
+    /// slot: a later local reusing a slot needs its own entry. Scope exits
+    /// are emitted before value captures are selected, so a close can cover
+    /// a slot for which no shared cell was ever opened.
     pub(super) captures: Vec<u8>,
     /// Each local of this function a direct child captured, by the child's
     /// index in `chunk.nested`, the child's upvalue index and the local's

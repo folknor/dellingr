@@ -772,10 +772,13 @@ fn format_float(
     // default NaN has the sign bit set, aarch64's does not), and NaNs reach
     // the VM from many producers: runtime `/` and `%`, `sqrt`, the
     // `crmath` functions behind `math.*` and `^`, and host `push_number`.
-    // Dropping the sign here makes formatted NaNs identical on every host. `tostring` also prints unsigned `nan`, `%q` prints
-    // `(0/0)`, NaN never compares equal and cannot be a table key, and
-    // snapshots canonicalise its bits. Reference C Lua prints
-    // `-nan` for `0/0` on x86-64; dellingr always prints `nan`.
+    // Ignoring that hardware sign bit here makes formatted NaNs identical on
+    // every host. The conversion still applies its own sign flag and case
+    // (`%+f` gives `+nan`, `%G` gives `NAN`). `tostring` also prints
+    // unsigned `nan`, `%q` prints `(0/0)`, NaN never compares equal and
+    // cannot be a table key, and snapshots canonicalise its bits. Reference
+    // C Lua prints `-nan` for `0/0` on x86-64; dellingr never takes a NaN's
+    // sign from its bits.
     let negative = number.is_sign_negative() && !number.is_nan();
     let magnitude = number.abs();
     let uppercase = matches!(

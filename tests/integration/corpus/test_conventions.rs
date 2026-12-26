@@ -588,6 +588,21 @@ fn process_global_constructs_are_marked() {
     }
 }
 
+#[test]
+fn trace_guard_doctests_have_a_debug_lane() {
+    let document = crate::support::brokkr_config();
+    let check = document["check"]
+        .as_array()
+        .expect("brokkr.toml should list check shapes")
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("docs-native-call-trace"))
+        .and_then(toml::Value::as_table)
+        .expect("the trace guard examples need their feature enabled");
+    require_build(check, "dev", &["native-call-trace"]);
+    assert_eq!(check["profile_required"].as_bool(), Some(true));
+    assert_eq!(check["doc_only"].as_bool(), Some(true));
+}
+
 /// Source supplies the obligations, never evidence that a test runs.
 /// Give every required test its own full-path filter. brokkr checks each
 /// filter against the selected binaries' runnable libtest lists for that

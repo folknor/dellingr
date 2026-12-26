@@ -269,7 +269,7 @@ fn budget_stops_at_the_first_operation_after_exhaustion() {
 }
 
 #[test]
-fn budget_flushes_pending_caller_cost_before_nested_call() {
+fn budget_spent_by_the_caller_refuses_the_nested_call() {
     let mut state = State::new();
     // The two global writes and the add before the call spend the budget.
     state.set_cost_budget(3).expect("the State is metered");
@@ -280,7 +280,7 @@ fn budget_flushes_pending_caller_cost_before_nested_call() {
 
     let err = state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
-        .expect_err("callee must observe the caller's pending cost");
+        .expect_err("callee must observe the caller's charges");
     assert!(matches!(err.kind(), ErrorKind::BudgetExceeded { .. }));
     state.get_global("x").unwrap();
     assert_eq!(state.to_number(-1).expect("x should be numeric"), 1.0);
@@ -289,7 +289,7 @@ fn budget_flushes_pending_caller_cost_before_nested_call() {
 }
 
 #[test]
-fn cost_remaining_read_by_a_callback_counts_the_callers_pending_opcodes() {
+fn cost_remaining_read_by_a_callback_counts_the_callers_opcodes() {
     let mut state = State::new();
     state
         .push_new_rust_fn(|state| {
@@ -300,7 +300,7 @@ fn cost_remaining_read_by_a_callback_counts_the_callers_pending_opcodes() {
         .unwrap();
     state.set_global("remaining").unwrap();
     state.set_cost_budget(100).expect("the State is metered");
-    // Three adds stay in the dispatch loop's batch until the call flushes it.
+    // Each of the three adds is debited before the callback reads the meter.
     support::load(
         &mut state,
         "local a = 0\na = a + 1\na = a + 1\na = a + 1\nleft = remaining()",

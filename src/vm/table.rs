@@ -798,11 +798,11 @@ impl TombstonesAndDense {
 /// construction hashes and probes no key. The copy keeps the slot order, the
 /// index layout and the reserved capacity of a fresh build, so `pairs`
 /// order, snapshots and the backing charged to the collector are those of
-/// building the map key by key. The copies share the prototype's index
-/// allocation copy-on-write (`hash_slots::Index`), which moves no charge,
-/// since no index is charged by its own size. The slot vector, keys
-/// included, stays per table: a field
-/// hit reads its key and value from one slot, and a key-free value block
+/// reserving the same dead slots key by key. The copies share the
+/// prototype's index allocation copy-on-write (`hash_slots::Index`). This
+/// moves no charge since no index is charged by its own size. The slot
+/// vector, keys included, stays per table: a field hit reads its key and
+/// value from one slot, and a key-free value block
 /// beside a shared key list would split them.
 ///
 /// Source compilation selects this layout only for unique, all-named
@@ -811,6 +811,11 @@ impl TombstonesAndDense {
 /// insert to compact the reserved tombstones before those writes. The
 /// general insert path still handles other table mutations and a missed
 /// pinned lookup.
+///
+/// A pinned nil initializer leaves a named dead slot. Ordinary insertion
+/// of nil for an absent key creates none (for example with a computed
+/// field or an exhausted template quota). See `Table::next_with_index` for
+/// the replay-visible difference.
 #[derive(Debug)]
 pub(super) struct TemplatePrototype {
     slots: HashSlots,
@@ -1689,7 +1694,8 @@ impl Table {
     /// The snapshot form of `snapshot_entries`, borrowed instead of copied:
     /// entry `i` is computed from the live array span or the hash slots on
     /// demand. The save walker reads tables through this, so a save copies
-    /// no per-table entry list.
+    /// no per-table entry list. Keep even never-live template names in the
+    /// hash part so a restored `next` accepts the same controls.
     #[cfg(feature = "snapshot")]
     pub(super) fn snapshot_view(&self) -> SnapshotView<'_> {
         let live = |value: &Val| !value.is_nil();
@@ -2541,8 +2547,8 @@ impl Table {
     /// After the array grew, move any live hash entries for the keys that now
     /// follow it into the array, restoring "no live hash entry at the append
     /// key". Each migrated entry leaves a tombstone, exactly as a removal does,
-    /// so no cached hash index moves; the tombstones are compacted once they
-    /// outnumber the live entries.
+    /// so no cached hash index moves; after the run the tombstones are compacted
+    /// if they have reached the live entries' count.
     fn migrate_from_hash(&mut self) {
         if self.hash_migratable == 0 {
             #[cfg(debug_assertions)]
@@ -3273,7 +3279,11 @@ impl Table {
     }
 
     /// Advance from `control`, retaining physical storage indices. A dead
-    /// control slot remains valid, matching Lua's `next` behaviour here.
+    /// control slot remains valid. This includes a template slot that was
+    /// never live: `next({a=nil,b=1,c=2,d=3,e=4}, 'a')` resumes at b, while
+    /// spelling the first field `['a']=nil` leaves no slot and gives an
+    /// invalid control. Never-live keys have no validity guarantee. Keep
+    /// the distinction since changing either result would affect replays.
     ///
     /// `hint` is a cursor's index from an earlier step (the TFOR_CALL `next`
     /// cursor). It can only spare the hash lookup, so it is consulted after
@@ -3363,7 +3373,8 @@ impl Table {
                 }
             }
             TableStorage::Map(map, _) => {
-                // A vacant slot's nil key and value mark nothing.
+                // A vacant slot's nil key and value mark nothing. A pinned
+                // nil field still owns its name as a possible `next` control.
                 for (key, value) in map.slots() {
                     key.mark_reachable(heap, worklist);
                     value.mark_reachable(heap, worklist);

@@ -119,8 +119,8 @@ fn every_unsupported_control_is_refused_and_diagnosed() {
             // before any work. The others also create a State, which must
             // succeed: creation is not checked.
             let traps = unmasked.contains(&mxcsr);
-            // A push computes nothing, so it refuses poison only and is
-            // accepted; a push that allocates still refuses.
+            // Pushing a number checks only for poison and is
+            // accepted; pushing a string still checks the environment.
             let (created, compiled, moved, pushed, called) = under(mxcsr, || {
                 let created = (!traps).then(State::new);
                 let compiled = Program::compile("return 1.5 + 2", None).map(drop);
@@ -198,8 +198,8 @@ fn flip_and_fail(_state: &mut State) -> dellingr::Result<u8> {
     )))
 }
 
-/// Turns on FTZ, records whether an allocating push is refused, restores the default
-/// and returns a value.
+/// Turns on FTZ, records whether pushing a string is refused, restores
+/// the default environment and returns a value.
 fn flip_push_and_restore(state: &mut State) -> dellingr::Result<u8> {
     write_mxcsr(DEFAULT | FTZ);
     let refused = state.push_string("refused");

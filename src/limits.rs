@@ -18,10 +18,9 @@
 //! a test-only or doc-hidden override: a lowerable cap would be a path
 //! production code could reach and a replay hazard, so boundary tests drive
 //! the real values and keep their cost down through fixture shape (fill
-//! once, compute heights) instead. Internal
-//! batching, cache, GC-default, and allocation-capacity tuning lives in the
-//! crate-private `tuning` module. The existing public paths for its cost-batch
-//! interval and pattern-cache capacities remain as forwarding constants below.
+//! once, compute heights) instead. Internal cache, GC-default and allocation-capacity
+//! tuning lives in the crate-private `tuning` module. The public pattern-cache
+//! constants below forward to that module.
 
 use crate::Result;
 use crate::error::{Error, ErrorKind};
@@ -57,8 +56,7 @@ pub const SYNTAX_SUFFIX_COST: u32 = 2;
 
 // Bound compile-time scanning and line-index storage. This build-time policy
 // cap also keeps lexer token lengths and one-based line numbers within u32.
-/// Maximum source bytes accepted by one compilation. Matches the Lua string
-/// limit so `load` can compile any otherwise valid VM string.
+/// Maximum source bytes accepted by one compilation. The cap equals [`MAX_STRING_BYTES`].
 pub const MAX_SOURCE_BYTES: usize = MAX_STRING_BYTES;
 
 // Token lengths and the EOF line (at most source bytes + 1) must fit u32.
@@ -192,10 +190,10 @@ const _: () = assert!(MAX_RESULTS == u8::MAX);
 
 // Reference-pinned library limits. Keep these values and their error paths
 // aligned with the selected Lua library behavior.
-/// Reference Lua pattern matcher's maximum recursive call count.
+/// Maximum logical pattern match levels, including the initial match.
 ///
-/// Reaching this active depth raises the existing `pattern too complex`
-/// pattern error. This is Lua's `MAXCCALLS` guard, not a VM call-depth limit.
+/// Capture transitions consume levels even without native recursion.
+/// Attempting another level beyond this limit raises `pattern too complex`.
 pub const MAXCCALLS: usize = 200;
 
 /// Maximum captures accepted by the Lua pattern compiler, including position

@@ -74,7 +74,7 @@ impl State {
     /// `MAX_NATIVE_CALL_DEPTH` refuses that recursion first. That is
     /// deliberate and matches reference Lua, whose C call limit bounds the
     /// same recursion near 200. A `__call` function handler is exempt (see
-    /// `State::begin_callable_call`) because guarding it would also cap
+    /// `State::resolve_callable`) because guarding it would also cap
     /// ordinary recursion through callable objects, which reference Lua does
     /// not limit this way.
     ///

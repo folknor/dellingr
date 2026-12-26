@@ -2,16 +2,15 @@
 //!
 //! Every handler works on the registers in place: operands are read from
 //! their registers (or the literal pool) and the result is written straight
-//! into the destination register. Nothing is copied above the frame. The
-//! table and length instructions try an inline fast path, then an outlined
+//! into the destination register.
+//! The table and length instructions try an inline fast path, then an outlined
 //! resolver that calls nothing (`State::resolve_index`,
 //! `State::store_field`, `State::resolve_length`); only when that resolver
 //! ends at a function handler, with the call window pushed, does a small
 //! outlined call function (`index_call`, `newindex_call`, `len_call`) make
-//! the call. The window is the only stack an instruction uses above its
-//! frame, and admission reserves room for the largest one
-//! (`State::admit_lua_call`), so none of these instructions can fail the
-//! stack cap itself.
+//! the call. Admission reserves room above the frame for the largest
+//! handler window (`State::admit_lua_call`). An open `...` can extend past
+//! the frame, so `State::reg_vararg` checks the stack cap before extending the stack.
 
 use std::sync::Arc;
 

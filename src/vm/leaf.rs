@@ -24,8 +24,9 @@
 //!   on a clipped budget or growth error. A pack commits only when all
 //!   its events fit together, otherwise the callback admits them in order.
 //! - A committed leaf takes the callback's steps in the callback's order: the
-//!   entry interrupt poll `invoke_rust_fn` takes, then its charge (as
-//!   `State::charge`, whose poison and environment checks cannot fail while
+//!   entry interrupt poll `invoke_rust_fn` takes, then its weighted charge
+//!   (`State::charge_cost`, or `State::charge_run` for a raw shift's writes;
+//!   the poison and environment checks `State::charge` adds cannot fail while
 //!   dispatch runs library code), then the computation (except where the
 //!   computation is the argument validation itself, `math.min` and
 //!   `math.max`'s comparison fold, or a free lookup, `rawget`: both are
@@ -459,9 +460,18 @@ fn callback_forced() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::FORCE_CALLBACK;
+    use super::{FORCE_CALLBACK, Val, ValKind};
     use crate::State;
     use crate::instr::{ArgCount, RetCount};
+    use crate::vm::table::TableNext;
+
+    struct RestoreCallback(bool);
+
+    impl Drop for RestoreCallback {
+        fn drop(&mut self) {
+            FORCE_CALLBACK.set(self.0);
+        }
+    }
 
     /// Lua that calls each leaf on its success path and off it: wrong and
     /// missing arguments, extra arguments, method calls, tail calls, open
@@ -553,30 +563,93 @@ mod tests {
         "local o = {p = table.pack, s = select, i = table.insert, r = table.remove, w = rawset} local t = {} o:i(1) o.i(t, 2) return o:p(1).n, o.s(1, o), o.r(t), o:w(1, 2) == o",
         "local o = {s = select} return o:s(1)",
         "local o = {i = table.insert} return o:i(1, 2, 3)",
+        "return select(1, 1, '1', 'a,b', '', '\\255', nil, 1 + 2^-52)",
+        // Keep the target reachable even when a shift or a later call fails.
+        "saved = {1, 2, 3} table.insert(saved, 1, 4) return table.remove(saved, 2)",
+        "saved = {a = 1} rawset(saved, 'a', nil) return rawset(saved, -0.0, 3)",
+        "saved = {} saved.p = table.pack(saved, nil, 'x') return saved.p, saved",
     ];
 
-    const SHOW: &str = "local function show(...) \
-        local s = tostring(select('#', ...)) \
-        for i = 1, select('#', ...) do s = s .. ',' .. tostring((select(i, ...))) end \
-        return s end ";
+    // This observer is separate from the one in vm/cache_differential.rs on
+    // purpose. That one needs a feature-gated build and compares what a host
+    // sees over the corpus: prints, charge sites and save bytes. This one
+    // runs in every library test build, under budget and refusal sweeps, and
+    // reads table contents, heap counts and fault events directly. It does
+    // not compare metatables: no leaf sets one.
+    //
+    // Assign identities in encounter order within one run. Record a table
+    // before visiting its entries so aliases and cycles terminate.
+    #[derive(Debug, PartialEq)]
+    enum Value {
+        Nil,
+        Boolean(bool),
+        Number(u64),
+        String(Vec<u8>),
+        RustFn(crate::vm::RustFnId),
+        Object(crate::LuaType, usize),
+        Table(usize, Vec<(Value, Value)>),
+    }
 
-    /// What one run of a case leaves behind: its result or error, the cost
-    /// used and the next draw of the random stream, with the structural
-    /// events when fault injection records them.
+    fn value(state: &State, seen: &mut Vec<Val>, v: Val) -> Value {
+        match v.kind() {
+            ValKind::Nil => Value::Nil,
+            ValKind::Bool(b) => Value::Boolean(b),
+            ValKind::Num(n) => Value::Number(n.to_bits()),
+            ValKind::Str(ptr) => Value::String(state.heap.get_string(ptr).to_vec()),
+            ValKind::RustFn(id) => Value::RustFn(id),
+            ValKind::Obj(_) => {
+                if let Some(index) = seen.iter().position(|&other| other == v) {
+                    return Value::Object(v.typ(), index);
+                }
+                let index = seen.len();
+                seen.push(v);
+                let Some(ptr) = v.as_table_ptr() else {
+                    return Value::Object(v.typ(), index);
+                };
+                let table = state.heap.table(ptr);
+                let mut entries = Vec::new();
+                let mut control = Val::NIL;
+                loop {
+                    match table.next(&control) {
+                        TableNext::Pair(k, item) => {
+                            entries.push((value(state, seen, k), value(state, seen, item)));
+                            control = k;
+                        }
+                        TableNext::End => break,
+                        TableNext::InvalidKey => panic!("a live key must resume iteration"),
+                    }
+                }
+                Value::Table(table.array_len(), entries)
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Observation {
+        outcome: Result<Vec<Value>, String>,
+        // The retained target and both globals the rawset cases modify.
+        globals: [Option<Value>; 3],
+        cost: u64,
+        next: u64,
+        objects: usize,
+        strings: usize,
+        #[cfg(feature = "fault-injection")]
+        events: Vec<crate::FaultEvent>,
+    }
+
     fn observe(
         case: &str,
         forced: bool,
         budget: Option<i64>,
         fault: Option<Option<u32>>,
-    ) -> String {
+    ) -> Observation {
         // Leaves decline while inline-cache hits are off; the comparison
         // needs them on.
         let _hits = crate::vm::caches::HitMode::required();
-        FORCE_CALLBACK.set(forced);
+        let _restore = RestoreCallback(FORCE_CALLBACK.replace(forced));
         let mut state = State::new();
         state.set_rng_seed(7);
-        let source = format!("{SHOW} return show((function() {case} end)())");
-        let program = crate::Program::compile(&source, None).expect("the case compiles");
+        let program = crate::Program::compile(case, None).expect("the case compiles");
         state.load(&program).expect("the case loads");
         if let Some(budget) = budget {
             state.set_cost_budget(budget).expect("the State is metered");
@@ -587,41 +660,51 @@ mod tests {
         }
         #[cfg(not(feature = "fault-injection"))]
         assert!(fault.is_none(), "fault injection is not built");
-        let outcome = match state.call(ArgCount::Fixed(0), RetCount::Fixed(1)) {
-            Ok(()) => String::from_utf8_lossy(state.to_bytes(-1).expect("a string")).into_owned(),
-            Err(error) => format!("error {:?}: {error}", error.kind()),
-        };
+        let result = state.call(ArgCount::Fixed(0), RetCount::All);
         #[cfg(feature = "fault-injection")]
-        let events = if fault.is_some() {
-            format!("{:?}", state.finish_fault_injection())
-        } else {
-            String::new()
+        let events = {
+            let events = state.finish_fault_injection();
+            if let Some(Some(target)) = fault {
+                assert!(
+                    events.iter().any(|event| event.fired),
+                    "{case} missed refusal {target}"
+                );
+            }
+            events
         };
-        #[cfg(not(feature = "fault-injection"))]
-        let events = String::new();
-        let cost = state.cost_used();
-        state.set_top(0).expect("the stack clears");
-        if budget.is_some() {
-            state
-                .set_cost_budget(i64::MAX)
-                .expect("the State is metered");
+        if result.is_err() {
+            assert_eq!(state.get_top(), 0, "failed call leaked results: {case}");
         }
-        let next = crate::Program::compile("return math.random()", None)
-            .and_then(|program| state.load(&program))
-            .and_then(|()| state.call(ArgCount::Fixed(0), RetCount::Fixed(1)))
-            .and_then(|()| state.to_number(-1));
-        FORCE_CALLBACK.set(false);
-        format!("{outcome} / cost {cost} / next {next:?} / events {events}")
-    }
 
-    fn cost_of(observation: &str) -> i64 {
-        observation
-            .split(" / cost ")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-            .expect("the observation carries the cost")
-            .parse()
-            .expect("the cost is an integer")
+        // Keep returns and any surviving writes rooted across a full sweep.
+        // Reading raw values adds no Lua work or structural checks.
+        state.gc_collect();
+        let mut seen = Vec::new();
+        let outcome = result
+            .map(|()| {
+                state
+                    .stack
+                    .iter()
+                    .map(|&v| value(&state, &mut seen, v))
+                    .collect()
+            })
+            .map_err(|error| format!("error {:?}: {error}", error.kind()));
+        let globals = ["saved", "leaf_g", "print"].map(|name| {
+            state
+                .global_env
+                .get(&state.heap, name)
+                .map(|v| value(&state, &mut seen, v))
+        });
+        Observation {
+            outcome,
+            globals,
+            cost: state.cost_used(),
+            next: state.rng.random_f64().to_bits(),
+            objects: state.object_count(),
+            strings: state.string_count(),
+            #[cfg(feature = "fault-injection")]
+            events,
+        }
     }
 
     #[test]
@@ -640,13 +723,61 @@ mod tests {
     #[test]
     fn leaves_cross_the_budget_where_their_callbacks_do() {
         for case in CASES {
-            let cost = cost_of(&observe(case, true, None, None));
+            let cost = i64::try_from(observe(case, true, None, None).cost)
+                .expect("case cost fits a budget");
             for budget in 0..=cost {
                 assert_eq!(
                     observe(case, false, Some(budget), None),
                     observe(case, true, Some(budget), None),
                     "{case} with budget {budget}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn allocating_leaves_keep_the_callback_roots() {
+        let _hits = crate::vm::caches::HitMode::required();
+        for pack in [false, true] {
+            for leaf in [false, true] {
+                let mut state = State::new();
+                if pack {
+                    state.get_global("table").unwrap();
+                    state.push_string("pack").unwrap();
+                    state.get_table_raw(1).unwrap();
+                    state.remove(1).unwrap();
+                } else {
+                    state.get_global("type").unwrap();
+                }
+                state.gc_collect();
+                let baseline = state.object_count();
+                state.gc_disable_auto();
+                state.new_table().unwrap(); // Argument rooted only by the call window.
+                state.new_table().unwrap();
+                state.pop(1).unwrap(); // Garbage witnesses a collection even for pack.
+                assert_eq!(state.object_count(), baseline + 2);
+
+                // Collect before each allocation, including the intern of
+                // "n" while the new pack table itself needs a root.
+                state.gc_set_threshold(0);
+                if leaf {
+                    assert_eq!(state.call_leaf(0, 1).unwrap(), Some(1));
+                } else {
+                    state.call(ArgCount::Fixed(1), RetCount::All).unwrap();
+                }
+                assert_eq!(state.get_top(), 1);
+                // Check before any further allocation or explicit sweep.
+                if pack {
+                    assert_eq!(state.object_count(), baseline + 2);
+                    let packed = state.stack[0].as_table_ptr().unwrap();
+                    let first = state.heap.table(packed).get(&Val::num(1.0));
+                    let argument = first.as_table_ptr().expect("pack keeps its table argument");
+                    assert_ne!(argument, packed);
+                    assert_eq!(state.heap.table(argument).array_len(), 0);
+                } else {
+                    assert_eq!(state.object_count(), baseline);
+                    assert_eq!(state.to_bytes(1).unwrap(), b"table");
+                }
             }
         }
     }
@@ -689,7 +820,11 @@ mod tests {
         for case in CASES {
             let baseline = observe(case, true, None, Some(None));
             assert_eq!(observe(case, false, None, Some(None)), baseline, "{case}");
-            let eligible = baseline.matches("eligible: true").count();
+            let eligible = baseline
+                .events
+                .iter()
+                .filter(|event| event.eligible)
+                .count();
             for target in 1..=u32::try_from(eligible).expect("few events") {
                 assert_eq!(
                     observe(case, false, None, Some(Some(target))),

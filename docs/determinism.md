@@ -81,8 +81,11 @@ restore it. See `budget.md`.
   every exception masked), which is also what Rust assumes. x87-only targets
   (32-bit x86 without SSE2) are not supported. See "Floating-point
   environment" below for how this is enforced.
-- Verification covers the developer's own machines, which are x86_64: every
-  sweep and golden runs on that one target, optimized and unoptimized.
+- On the developer's x86_64 machines, `brokkr check` runs the math goldens
+  through forced FMA backends and the production math paths in dev and
+  release builds. The release oracle check runs only `golden_matches_oracle`.
+  The gate compiles and lints the long oracle sweeps. Run them separately
+  with `brokkr test <name> --sweep crmath-oracle`.
   The aarch64 code (the hardware FMA instance, each kernel's aarch64 arm and
   the `FPCR` reader) follows the same contract but is not compiled, linted or
   run by the gate, and counts as unverified. musl, 32-bit targets with SSE2 and
@@ -131,8 +134,9 @@ refuses to compute in such an environment instead.
   may be created on one thread and run on another.
 - Refusing poison only, not the environment: the fallible methods whose
   outcome cannot depend on it, because they move values, validate integer
-  indices and handles, or read tags and bytes, and run no Lua, host code,
-  compilation, heap allocation or floating-point instruction on a value:
+  indices and handles, or read tags and bytes. They run no Lua, host code,
+  compilation or floating-point operation on a value and allocate no Lua GC
+  object, though growing the stack can reallocate its backing buffer:
   `push_nil`, `push_boolean`, `push_number`, `push_value`, `push_anchor`,
   `push_rust_fn`, `pop`, `set_top`, `insert`, `remove`, `replace`,
   `copy_val`, `to_number`, `to_bytes`, `try_to_boolean` and `try_typ`
@@ -164,10 +168,12 @@ refuses to compute in such an environment instead.
 
 ## Number rendering
 
-- `tostring` and `string.format` render numbers with `%.14g`, independent of
-  platform: `0.3`, `1e+15`, `-0`.
-- NaN renders unsigned (`nan`) everywhere. No script can observe the sign or
-  payload of a NaN.
+- Default number conversion, including `tostring` and bare `%s` in
+  `string.format`, uses `%.14g` on every platform (`0.3`, `1e+15`, `-0`).
+  Bare `%g` uses six significant digits.
+- Formatting ignores the NaN sign bit and payload. `tostring` prints `nan`.
+  In `string.format`, `%+f` prints `+nan`, `%G` prints `NAN` and `%q` prints
+  `(0/0)`.
 - Snapshots write every NaN as one canonical NaN. See `save-state.md`.
 - The host receives every NaN as that same canonical quiet NaN
   (`0x7ff8_0000_0000_0000`): `State::to_number`, `State::raw_field` and

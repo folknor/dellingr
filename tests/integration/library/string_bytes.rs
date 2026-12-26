@@ -488,8 +488,9 @@ fn gmatch_refused_push_preserves_the_next_match() {
             state.get_global("iterator").unwrap();
             state.call(ArgCount::Fixed(0), RetCount::All).unwrap();
             if pattern == "%a*" || expected.len() == 32 {
-                assert_eq!(state.typ(1), dellingr::LuaType::Nil, "target {target}");
+                assert_eq!(state.get_top(), 0, "target {target}");
             } else {
+                assert_eq!(state.get_top(), 1, "target {target}");
                 let next: &[u8] = if pattern.is_empty() { b"" } else { b"b" };
                 assert_eq!(state.to_bytes(1).unwrap(), next, "target {target}");
             }

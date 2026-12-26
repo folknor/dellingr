@@ -286,6 +286,9 @@ fn gsub_rejects_an_invalid_replacement_before_charging() {
     for source in [
         "return string.gsub('subject', 'pattern')",
         "return string.gsub('subject', 'pattern', false)",
+        // Replacement validation precedes both numeric renderings and the call unit.
+        "return string.gsub(12, 'x', false)",
+        "return string.gsub('subject', 12, false)",
     ] {
         let mut state = State::new();
         state.set_cost_budget(0).expect("the State is metered");

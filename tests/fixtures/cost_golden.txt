@@ -34,9 +34,8 @@ error|index_nil_after_add|2|x = 2 local a = 1 + x local t = nil local b = t.k
 error|write_nil_after_add|2|local a = 1 local x = a + a local t = nil t.k = x
 # One caller add, one successful callee add and one failing add.
 error|nested_arith_error|3|local function f(a) local x = a + a return x + nil end local a = 1 local x = a + a f(x)
-# 65 loop adds, 65 loop steps and the failing add, spanning the 64-unit batch
-# boundary.
-error|arith_error_after_batch_flush|131|local n = 0 for i = 1, 65 do n = n + 1 end return n + nil
+# 65 loop adds, 65 loop steps and the failing add.
+error|arith_error_after_loop|131|local n = 0 for i = 1, 65 do n = n + 1 end return n + nil
 # Two tables, one initializer write, one caller add and one failing add.
 error|index_handler_error|5|local t = setmetatable({}, { __index = function(_, k) local n = 1 return n + k end }) local n = 1 local x = n + n local y = t.missing
 # As above, plus the field write that invokes __newindex.
@@ -94,7 +93,7 @@ failure|concat_invalid_value|4|return table.concat({'a', false, 'bb'}, ',')
 pin|gmatch_subject_doubling|768|string_charges::gmatch_full_scan_is_linear_in_its_subject
 pin|match_captures|200|string_charges::captures_have_a_constant_cost_delta_independent_of_subject_size
 # Post-reset table creation, two writes and one add.
-pin|mid_run_budget_reset|4|cost_golden::mid_run_budget_reset_sees_a_flushed_meter
+pin|mid_run_budget_reset|4|cost_golden::mid_run_budget_reset_sees_all_prior_charges
 # Two tables, one field initializer and the failing handler add; the lookup
 # itself adds no native charge.
 pin|unpack_failed_lookup|4|cost_golden::unpack_charges_nothing_for_lookups_reached_before_an_index_error

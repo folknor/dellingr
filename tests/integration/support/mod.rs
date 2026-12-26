@@ -69,7 +69,10 @@ pub(crate) mod examples {
 /// is kept: concurrent corpus tests waiting on it all see the same failure at
 /// once instead of each re-running a probe that hung.
 pub(crate) fn dellingr_bin() -> &'static str {
-    // The binary and the harness's feature shape are fixed for the process.
+    // Only the snapshot bit is checked, so a matching revision or profile
+    // is not guaranteed. Later spawns and dev symbol reads reopen the path.
+    // We assume no concurrent build replaces it during the run. Probing
+    // again would still leave a gap before each open.
     // process-global: a write-once record of the shape probe's verdict.
     static PROBED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     let binary = env!("CARGO_BIN_EXE_dellingr");

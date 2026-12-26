@@ -201,9 +201,9 @@ use crate::numeral::{lua_add, lua_div, lua_modulo, lua_mul, lua_sub};
 mod paths {
     use std::cell::RefCell;
 
-    use super::State;
+    use super::{Frame, State};
 
-    type Events = Vec<(&'static str, usize)>;
+    type Events = Vec<(&'static str, usize, Option<u32>)>;
 
     struct Trace {
         regions: bool,
@@ -225,9 +225,11 @@ mod paths {
     }
 
     impl State {
-        /// Select numeric execution paths for a test and record events with
-        /// zero-based bytecode PCs. A region fallback names the next opcode
-        /// to dispatch, a leaf fallback the CALL that needs an activation.
+        /// Record each event with its zero-based bytecode PC. Region events
+        /// also carry the one-based source line, since PCs repeat across
+        /// functions. A pass names its loop step, including a step inside
+        /// an enclosing region. A region fallback names the next opcode to
+        /// dispatch, a leaf fallback the CALL that needs an activation.
         #[doc(hidden)]
         pub fn with_numeric_paths<T>(
             regions: bool,
@@ -271,7 +273,7 @@ mod paths {
                 return None;
             }
             let pc = call_pc(state);
-            record("leaf entry", pc);
+            record("leaf entry", pc, None);
             Some(Self {
                 pc,
                 outcome: "leaf fallback",
@@ -281,14 +283,18 @@ mod paths {
 
     impl Drop for Attempt {
         fn drop(&mut self) {
-            record(self.outcome, self.pc);
+            record(self.outcome, self.pc, None);
         }
     }
 
-    pub(super) fn record(event: &'static str, pc: usize) {
+    pub(super) fn region_event(event: &'static str, frame: &Frame, pc: usize) {
+        record(event, pc, frame.bytecode().line_info.get(pc).copied());
+    }
+
+    fn record(event: &'static str, pc: usize, line: Option<u32>) {
         TRACE.with_borrow_mut(|trace| {
             if let Some(trace) = trace {
-                trace.events.push((event, pc));
+                trace.events.push((event, pc, line));
             }
         });
     }
@@ -3291,7 +3297,7 @@ impl State {
             if !paths::regions() {
                 return Ok(());
             }
-            paths::record("region entry", *ip);
+            paths::region_event("region entry", frame, *ip);
         }
         let result = if region.body.control {
             match region.head {
@@ -3305,7 +3311,7 @@ impl State {
         };
         #[cfg(feature = "cost-fold-cap")]
         if result.is_ok() && *ip != region.step_pc + 1 {
-            paths::record("region fallback", *ip);
+            paths::region_event("region fallback", frame, *ip);
         }
         result
     }
@@ -3559,7 +3565,7 @@ impl State {
                                 }
                             };
                             #[cfg(feature = "cost-fold-cap")]
-                            paths::record("region call", site.pc);
+                            paths::region_event("region call", frame, site.pc);
                             if !fast {
                                 // bounded: one leaf body's charge sites plus its tail charge
                                 for &(cursor, charge) in callee
@@ -3608,7 +3614,7 @@ impl State {
             }
 
             #[cfg(feature = "cost-fold-cap")]
-            paths::record("region pass", step_pc);
+            paths::region_event("region pass", frame, step_pc);
             // FOR_LOOP, from the mirror's controls.
             *ip = step_pc + 1;
             let step = x[2];
@@ -3655,11 +3661,13 @@ impl State {
     ///
     /// Beyond the straight-line runner's argument:
     /// - Each indexed read's receiver is read once at entry and must be a
-    ///   table: it is an upvalue or a register the body never writes, and
-    ///   nothing in the region stores, so the table and its contents stay
-    ///   fixed. Each read is a raw get with the number key, as `GET_TABLE`
-    ///   makes first; a number result is the canonical result even under a
-    ///   metatable, which only a raw nil consults. Anything else publishes
+    ///   table: it is an upvalue or a register the body never writes, so the
+    ///   binding stays fixed. The region's only table stores (records' and
+    ///   field leaves') overwrite live slots under string keys, so they
+    ///   change no numeric element. Each read is a raw get with the number
+    ///   key, as `GET_TABLE` makes first; a number result is the canonical
+    ///   result even under a metatable, which only a raw nil consults.
+    ///   Anything else publishes
     ///   the mirror and exits with the cursor on the read's first
     ///   instruction, both of whose instructions are free, so canonical
     ///   dispatch makes the read with its full semantics.
@@ -4083,6 +4091,8 @@ impl State {
                         }
                         OpKind::Step if NESTED => {
                             let inner = &body.inner[usize::from(op.b)];
+                            #[cfg(feature = "cost-fold-cap")]
+                            paths::region_event("region pass", frame, inner.step_pc);
                             let [counter, limit, step, visible] = inner.controls;
                             let by = x[at(step)];
                             let next = x[at(counter)] + by;
@@ -4197,7 +4207,7 @@ impl State {
                                 Some(fields) => self.run_leaf_fields(leaf, seed, fields, argument),
                             };
                             #[cfg(feature = "cost-fold-cap")]
-                            paths::record("region call", site.pc);
+                            paths::region_event("region call", frame, site.pc);
                             // The leaf's whole weight bounded the segment or
                             // was admitted; the charges made are the path's.
                             if fast {
@@ -4236,7 +4246,7 @@ impl State {
             }
             #[cfg(feature = "cost-fold-cap")]
             if IPAIRS {
-                paths::record("ipairs pass", step_pc);
+                paths::region_event("ipairs pass", frame, step_pc);
             }
             // Tested again rather than carried from the last segment, though
             // the segment's bound includes the tail and carrying it is exact:
@@ -4339,7 +4349,7 @@ impl State {
             }
 
             #[cfg(feature = "cost-fold-cap")]
-            paths::record("region pass", step_pc);
+            paths::region_event("region pass", frame, step_pc);
             // FOR_LOOP, from the mirror's controls.
             *ip = step_pc + 1;
             let step = x[2];
@@ -5555,9 +5565,9 @@ impl NumericLeaf {
     /// The leaf's result with `argument(register)` as each parameter it
     /// reads, which the caller has checked is a number it passes, and the
     /// operations it ran.
-    #[inline(always)]
     /// `CONTROL` must be the body's `control`: compiled apart, so a
     /// straight-line body keeps its loop free of the branch arms.
+    #[inline(always)]
     fn eval<const CONTROL: bool>(
         &self,
         seed: &[f64],

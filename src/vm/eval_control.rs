@@ -98,10 +98,9 @@ impl State {
     /// entries of `next` and the `ipairs` iterator, the same identity `Val`
     /// equality and snapshot naming use. The fast paths are semantically
     /// transparent: each does what its entry's function does. They invoke
-    /// no iterator or callback, read no meter, record no call site and cannot
-    /// fail, so the step needs neither a call-site record nor a published
-    /// cost batch; the dispatch arm charges an `ipairs` step's index advance
-    /// (`Add`) through its batch, as the iterator callback charges it.
+    /// no iterator or callback, read no meter and cannot fail. The dispatch
+    /// arm calls `Frame::charge_fixed` for the `ipairs` index advance (`Add`)
+    /// before writing the results. Only a declined step needs a call site.
     ///
     /// Forced inline only when debug assertions are off: measured in
     /// `native_bytes_per_level` cycles, forcing it cost the dev build 48

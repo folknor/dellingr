@@ -8,10 +8,15 @@ policy is a separate per-State setting, described below.
 
 ## Source limits
 
-Violations are reported as errors at load time, never silently truncated.
+Compilation rejects oversized source text and source names. The compiler
+shortens diagnostic function names without rejecting the program.
 
 - `MAX_SOURCE_BYTES`: source text per load. Longer source is rejected with
   `SourceSizeExceeded` before tokenising.
+- `MAX_SOURCE_NAME_BYTES`: source name supplied to the compiler. Longer
+  names raise `SourceNameSizeExceeded`.
+- `MAX_CHUNK_NAME_BYTES`: bytes retained per diagnostic function name.
+  The compiler truncates longer names at a UTF-8 character boundary.
 - `MAX_SYNTAX_DEPTH`: budget, in units, charged by active recursive parsers.
   When it is exhausted the parser raises `chunk has too many syntax levels`.
   - It is a recursion budget, not a source nesting depth. The statement,
@@ -76,6 +81,13 @@ Violations are reported as errors at load time, never silently truncated.
 - Jump distance: a branch or loop may span fewer than 2^23 instructions of
   one function's bytecode; a longer one fails to compile with `JumpTooFar`.
 
+## Snapshot metadata limits
+
+- `MAX_SAVE_IDENTIFIER_BYTES` bounds the UTF-8 byte length of a registered
+  snapshot function identifier.
+- `MAX_ENGINE_VERSION_BYTES` bounds the engine version in bytes.
+- `MAX_ENVIRONMENT_TOKEN_BYTES` bounds the external environment token in bytes.
+
 ## Runtime limits
 
 - `MAX_STRING_BYTES`: size of any Lua string.
@@ -119,8 +131,9 @@ Violations are reported as errors at load time, never silently truncated.
 
 These values preserve the current Lua library behavior and error paths:
 
-- `MAXCCALLS`: pattern matching raises `pattern too complex` when recursive
-  matching reaches 200 active calls.
+- `MAXCCALLS`: maximum logical match levels, including the initial match.
+  Capture transitions consume levels even without native recursion.
+  Attempting to exceed the limit raises `pattern too complex`.
 - `LUA_MAXCAPTURES`: patterns allow 32 captures, including position captures.
   The next capture raises `too many captures`.
 - `MAX_FORMAT_LEN`: one `string.format` directive is limited to 22 bytes. This
@@ -253,9 +266,20 @@ capacity.
   have all been cleared, in any order, is released at the next append or
   array write outside it. The window cannot skip
   holes: one old key that stays alive keeps every slot from it to the
-  newest key stored, and nil writes alone never release anything. The hash
-  part of an ordinary map compacts its tombstones on insertion once they
-  reach its live count. A tombstone keeps its key alive, so a cleared key's
+  newest key stored, and nil writes alone never release anything.
+
+  Deletion alone never triggers hash compaction.
+
+  In an ordinary table, a map checks for at least as many dead hash slots
+  (including vacancies) as live hash entries before appending a new or
+  re-added key. If so, it drops all dead slots. Inline storage checks the
+  same ratio for a new key but also compacts whenever full. Re-adding an
+  inline key removes its old slot and appends it. Moving a run of hash keys
+  into the array can also trigger compaction immediately after the run if
+  the ratio holds. Compaction invalidates deleted `next` controls that
+  depend on a hash tombstone.
+
+  A tombstone keeps its key alive, so a cleared key's
   string or object survives collections. A collection does not compact a live
   table, so one rooted table can retain large storage while counting as one
   heap object.
@@ -284,10 +308,11 @@ capacity.
   that writes computed names through `_G` before the host seals grows the
   table without bound. Sealing records those names as pins (with the
   `snapshot` feature), and from then on the table's tombstones compact as in
-  any table: once they reach its live entries, the next new key compacts them.
+  an ordinary map. A new hash key can trigger compaction before insertion,
+  and migration into the array can trigger it after the run.
   The table's allocated capacity stays at its peak. Clearing and redefining
   the same global always reuses its slot before sealing; after sealing, it
-  keeps the slot until a later new global compacts its tombstone, after which
+  keeps the slot until compaction removes its tombstone, after which
   redefining it appends it at the end. The library tables `open_libs` built
   (`math`, `string`, `table`, the global table's metatable and the string
   metatable) follow the same rule for the same reason, keys of any type
@@ -315,8 +340,11 @@ capacity.
 
 - Every path that can grow the stack is checked, batch-preflighted, or
   net-neutral. Exceeding the cap produces a catchable `StackOverflow` error.
-- A rejected operation leaves the stack, the string pool and the function
-  registry unchanged.
+- A stack capacity refusal leaves the stack, string pool and function
+  registry as they were before that individual stack operation. A call can
+  complete several pushes before a later push fails. Even after the call
+  boundary removes the failed call's stack window, strings interned by
+  earlier pushes can remain until collection.
 - The host methods `push_*`, `new_table`, `get_global` and `open_libs` are
   fallible for this reason.
 - A Lua call reserves its function's whole register frame when it is
@@ -424,9 +452,9 @@ callback calling the host API), with an `__index` or `__newindex` table
 chain held across them so the metamethod depth is at `MAX_METAMETHOD_DEPTH`,
 and at the deepest point any one of:
 
-- a pattern match one call short of `MAXCCALLS` through each recursive item
-  kind (optional, greedy and minimal repetition), or its rejection at
-  `MAXCCALLS` through each of those kinds;
+- a pattern match using all `MAXCCALLS` levels through each recursive item
+  kind (optional, greedy and minimal repetition), or its rejection at the
+  next level through each of those kinds;
 - a collection with a chunk tree nested to `MAX_CHUNK_NESTING` alive;
 - `string.gmatch` creating, calling and looping over an iterator at the
   deepest level (none of it calls into Lua, so it needs no native level);

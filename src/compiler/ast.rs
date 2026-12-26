@@ -27,8 +27,11 @@ pub(super) type LocalId = u32;
 /// Per-declaration facts the parser learns while parsing the function.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LocalDecl {
-    /// A nested function captures this local, so a callback can write it
-    /// and its scope's exit must close its upvalue.
+    /// A nested function captures this local. Codegen conservatively assumes
+    /// a callback may write it even when the parser later selects a value
+    /// capture for a local with no writes after declaration. Dropping the
+    /// copies this forces would change register contents, which are GC roots,
+    /// so it is a replay-visible change (see the `codegen` module doc).
     pub(super) captured: bool,
     /// Some statement writes this local after its declaration: a bare
     /// assignment target (multiple targets included) or a `function name()`

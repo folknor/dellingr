@@ -70,8 +70,9 @@ NON_EXECUTING = {"add_rust_fn", "register_rust_fn", "set_global_named_rust_fn"}
 
 # Public fallible methods whose outcome cannot depend on the floating-point
 # environment: they move values, validate integer indices and handles, or
-# read tags and bytes, and run no Lua, host code, compilation, heap
-# allocation or floating-point instruction on a value. They refuse poison
+# read tags and bytes. They run no Lua, host code, compilation or
+# floating-point operation on a value and allocate no Lua GC object, though
+# growing the stack can reallocate its backing buffer. They refuse poison
 # only (`State::check_poisoned`); the environment is refused at the next
 # method that computes or at a callback's return (docs/determinism.md).
 # Membership is this review's claim: the script enforces the prologue shape,

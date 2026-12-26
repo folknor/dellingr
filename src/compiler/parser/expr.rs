@@ -275,7 +275,7 @@ impl Parser<'_> {
             // Never constant-folded, a literal operand included: `-5` is a
             // negation of `5` and charges `Negate` like `-k` does, since the
             // same operation costs the same however it is spelled
-            // (docs/budget.md, "Arithmetic").
+            // (docs/budget.md, "The event schedule").
             _ => ExprKind::Neg { operand },
         };
         Ok(Expr::new(origin, kind))

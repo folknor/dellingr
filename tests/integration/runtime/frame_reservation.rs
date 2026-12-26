@@ -171,9 +171,9 @@ fn a_handler_call_can_still_be_refused_at_the_cap() {
 
 #[test]
 fn a_handler_call_after_a_call_in_a_wide_frame_is_refused_where_it_was() {
-    // A return restores only what the code after the call needs, except
-    // before an instruction that can open a handler window: that window
-    // must start at the frame top, or its callee would pass the cap here.
+    // A fixed return restores the full caller frame. Restoring only the
+    // live registers here would let the handler window start too low and
+    // its callee pass the stack cap.
     let wide = (1..=30)
         .map(|i| format!("w{i}"))
         .collect::<Vec<_>>()

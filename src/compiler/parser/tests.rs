@@ -1670,7 +1670,7 @@ fn loops_inside_and_around_nested_functions_keep_their_own_breaks() {
 #[test]
 fn literal_arithmetic_runs_and_charges_at_runtime() {
     // Nothing folds: an operator over literals is the same charged operation
-    // as over locals (docs/budget.md, "Arithmetic").
+    // as over locals (docs/budget.md, "The event schedule").
     for (source, op) in [
         ("return 60 * 1000", ArithOp::Mul),
         ("return 1 + 2 + 3", ArithOp::Add),

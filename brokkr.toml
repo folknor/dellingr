@@ -182,7 +182,7 @@ only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::
 parallel = { budget = "cores" }
 feature_unification = "workspace"
 
-# Explicit dev lanes keep doctests out of instrumentation and release probes.
+# Explicit dev lanes keep doctests separate from the binary probes.
 [[check]]
 name = "docs-default"
 doc_only = true
@@ -193,6 +193,15 @@ name = "docs-snapshot"
 features = ["snapshot"]
 doc_only = true
 feature_unification = "workspace"
+
+# The curated native_stack lane selects a binary and owes no derived
+# doctest pass. Only this feature exposes the thread-bound marker guard.
+[[check]]
+name = "docs-native-call-trace"
+profile = "dev"
+profile_required = true
+features = ["native-call-trace"]
+doc_only = true
 
 # Compile and lint instrumentation and refusal hooks in one extra dev shape.
 # Run only refusal tests: the ordinary sweeps already cover the corpus, and

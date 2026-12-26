@@ -11,8 +11,8 @@
 //! comparisons, `sqrt`, and `math.random` are bit-stable across platforms too.
 //! The sign and payload of a NaN any of them produce are not (x86-64's
 //! default NaN is negative, aarch64's positive), but no Lua operation observes
-//! those bits: `string.format` and `tostring` both canonicalise NaN to an
-//! unsigned `nan`, and `%q` prints `(0/0)`.
+//! those bits. `tostring` prints `nan`. In `string.format`, the directive
+//! determines the spelling (`+nan` for `%+f`, `NAN` for `%G`, `(0/0)` for `%q`).
 
 use super::{MATH_LIBRARY_CAPACITY, check_number_named};
 use crate::cost_model::Charge;
@@ -309,7 +309,10 @@ fn modf_of(x: f64) -> (f64, f64) {
 fn draw_range(state: &mut State, m: i64, n: i64) -> Result<f64> {
     let flag = state.heap.interrupt().flag();
     match state.rng.random_range_i64(m, n, flag) {
-        // The i64 draw is unbiased. Beyond +-2^53 its f64 rounding can
+        // At fixed span each residue occurs equally often among accepted
+        // words over a full period. First draws across seeds can differ in
+        // frequency: for span 3 only raw zero retries, giving the seed that
+        // drew zero the same result as seed zero. Beyond +-2^53, rounding can
         // skew the distribution, but cannot leave the interval: both
         // bounds came from f64 and round-to-nearest is monotonic.
         Some(v) => Ok(v as f64),

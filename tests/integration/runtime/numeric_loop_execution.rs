@@ -46,36 +46,66 @@ fn region_program(twin: &str) -> String {
                 k = 7
                 sum = -sum
                 {twin}
-            end
+            end -- expect region pass
             return sum
         end
         "#
     )
 }
 
+// Each marked instruction occupies its own source line in this chunk,
+// including its nested functions. FOR_LOOP belongs to end, TFOR_LOOP to
+// do, and CALL to the call expression. Count the markers independently
+// so removing one from a multi-loop fixture cannot silently drop coverage.
+type Site = (&'static str, u32);
+
+fn compile_regions(source: impl AsRef<str>, expected: usize) -> (Program, Vec<Site>) {
+    let source = source.as_ref();
+    let sites: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let (_, marker) = line.split_once("-- expect ")?;
+            let event = match marker {
+                "region pass" => "region pass",
+                "region call" => "region call",
+                "ipairs pass" => "ipairs pass",
+                _ => panic!("unknown path marker {marker}"),
+            };
+            let line = u32::try_from(index + 1).expect("small Lua fixture");
+            Some((event, line))
+        })
+        .collect();
+    assert_eq!(sites.len(), expected, "{source}");
+    (support::compile(source), sites)
+}
+
 #[derive(Clone, Copy, Debug)]
-enum Path {
+enum Path<'a> {
     Canonical,
     Leaf,
     ShortBranch,
-    StoringCalls,
-    Region,
-    RegionCall,
-    Ipairs,
-    Handoff,
+    StoringCalls(Site),
+    Regions(&'a [Site]),
+    Handoff(Site),
 }
 
-impl Path {
+impl Path<'_> {
     // Observe only run(), excluding the setup chunk and peek(). Low
     // budgets can refuse before entry or force a first-pass handoff.
     fn call(self, state: &mut State, budget: i64) -> Ending {
+        match self {
+            Self::Regions(sites) => assert!(!sites.is_empty()),
+            Self::StoringCalls(site) | Self::Handoff(site) => assert_eq!(site.0, "region call"),
+            _ => {}
+        }
         let call = |state: &mut State| state.call(ArgCount::Fixed(0), RetCount::Fixed(1));
         #[cfg(feature = "cost-fold-cap")]
         let result = {
             let regions = !matches!(self, Self::Canonical | Self::Leaf | Self::ShortBranch);
             let leaves = !matches!(self, Self::Canonical);
             let (result, events) = State::with_numeric_paths(regions, leaves, || call(state));
-            let saw = |name| events.iter().any(|&(event, _)| event == name);
+            let saw = |name| events.iter().any(|&(event, ..)| event == name);
             if !regions {
                 assert!(!saw("region entry"), "{self:?}: {events:?}");
             }
@@ -87,26 +117,34 @@ impl Path {
                     feature = "disable-inline-caches"
                 ))
             {
+                let hits = |(name, line): Site| {
+                    events
+                        .iter()
+                        .filter(|&&(event, _, at)| event == name && at == Some(line))
+                        .count()
+                };
                 let observed = match self {
                     Self::Canonical => unreachable!(),
                     Self::Leaf => saw("leaf entry") && saw("leaf commit"),
                     Self::ShortBranch => saw("path commit"),
-                    Self::StoringCalls => {
-                        events
-                            .iter()
-                            .filter(|(name, _)| *name == "region call")
-                            .count()
-                            == 5
+                    Self::StoringCalls(site) => hits(site) == 5,
+                    Self::Regions(sites) => {
+                        for &site in sites {
+                            assert!(hits(site) > 0, "missing {site:?}: {events:?}");
+                        }
+                        true
                     }
-                    Self::Region => saw("region pass"),
-                    Self::RegionCall => saw("region call"),
-                    Self::Ipairs => saw("ipairs pass") && saw("region call"),
-                    Self::Handoff => {
+                    Self::Handoff((_, line)) => {
                         !saw("region call")
                             && matches!(
                                 events.as_slice(),
-                                [("region entry", _), ("region fallback", pc), ("leaf entry", call), ..]
-                                    if pc == call
+                                [
+                                    ("region entry", ..),
+                                    ("region fallback", pc, Some(at)),
+                                    ("leaf entry", call, _),
+                                    ..
+                                ]
+                                    if pc == call && *at == line
                             )
                     }
                 };
@@ -157,8 +195,8 @@ fn sweep<T: PartialEq + std::fmt::Debug>(
     model: &CostModel,
     fast: &Program,
     twin: &Program,
-    path: Path,
-    outcome: impl Fn(&Program, Path, i64) -> (Ending, u64, T),
+    path: Path<'_>,
+    outcome: impl Fn(&Program, Path<'_>, i64) -> (Ending, u64, T),
 ) -> T {
     let oracle = reference(fast, twin);
     let whole = outcome(oracle, Path::Canonical, i64::MAX);
@@ -183,7 +221,7 @@ fn compare(
     model: &CostModel,
     fast: &Program,
     twin: &Program,
-    path: Path,
+    path: Path<'_>,
     collecting: bool,
 ) -> [u64; 3] {
     sweep(model, fast, twin, path, |program, mode, budget| {
@@ -206,7 +244,7 @@ fn compare(
 fn region_outcome(
     model: &CostModel,
     program: &Program,
-    path: Path,
+    path: Path<'_>,
     budget: i64,
     collecting: bool,
 ) -> (Ending, u64, [u64; 3]) {
@@ -250,7 +288,7 @@ fn region_outcome(
 
 #[test]
 fn numeric_loop_region_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(region_program(""));
+    let (region, sites) = compile_regions(region_program(""), 1);
     let canonical = support::compile(region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -261,7 +299,7 @@ fn numeric_loop_region_matches_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -290,7 +328,7 @@ fn literal_region_program(twin: &str) -> String {
                 i = 2 ^ 0.5
                 sum = sum * 0.5 + i
                 {twin}
-            end
+            end -- expect region pass
             return sum
         end
         "#
@@ -299,7 +337,7 @@ fn literal_region_program(twin: &str) -> String {
 
 #[test]
 fn literal_region_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(literal_region_program(""));
+    let (region, sites) = compile_regions(literal_region_program(""), 1);
     let canonical = support::compile(literal_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -310,7 +348,7 @@ fn literal_region_matches_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -333,7 +371,7 @@ fn nan_region_program(twin: &str) -> String {
                 k = (-sum) % 2 * i - sum
                 sum = sum * -1.5
                 {twin}
-            end
+            end -- expect region pass
             return last
         end
         "#
@@ -342,7 +380,7 @@ fn nan_region_program(twin: &str) -> String {
 
 #[test]
 fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
-    let region = support::compile(nan_region_program(""));
+    let (region, sites) = compile_regions(nan_region_program(""), 1);
     let canonical = support::compile(nan_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -352,7 +390,7 @@ fn nan_region_matches_canonical_dispatch_bits_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -375,7 +413,7 @@ fn field_region_program(twin: &str) -> String {
                 last = bias
                 k = sum * obj.gain
                 {twin}
-            end
+            end -- expect region pass
             return sum
         end
         "#
@@ -384,7 +422,7 @@ fn field_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_field_reads_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(field_region_program(""));
+    let (region, sites) = compile_regions(field_region_program(""), 1);
     let canonical = support::compile(field_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -394,7 +432,7 @@ fn numeric_loop_region_with_field_reads_matches_canonical_dispatch_at_every_budg
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -460,7 +498,7 @@ fn upvalue_write_program(twin: &str, open: bool) -> String {
                     end
                     d = d + old
                     {twin}
-                end
+                end -- expect region pass
                 return d
             end
             -- Not `return step()`: a tail call closes `run`'s cells first.
@@ -481,12 +519,12 @@ fn numeric_loop_region_writing_upvalues_matches_canonical_dispatch_at_every_budg
         CostModel::zero(),
     ];
     for open in [false, true] {
-        let region = support::compile(upvalue_write_program("", open));
+        let (region, sites) = compile_regions(upvalue_write_program("", open), 1);
         let canonical = support::compile(upvalue_write_program("local _u = up", open));
         for model in &models {
-            compare(model, &region, &canonical, Path::Region, false);
+            compare(model, &region, &canonical, Path::Regions(&sites), false);
             // Collect at the first back edge with the entry value still in the cell.
-            compare(model, &region, &canonical, Path::Region, true);
+            compare(model, &region, &canonical, Path::Regions(&sites), true);
         }
     }
 }
@@ -520,7 +558,7 @@ fn control_region_program(twin: &str) -> String {
                 if a ~= 3 then k = k + 1 end
                 sum = -sum
                 {twin}
-            end
+            end -- expect region pass
             return sum
         end
         "#
@@ -529,7 +567,7 @@ fn control_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_branches_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(control_region_program(""));
+    let (region, sites) = compile_regions(control_region_program(""), 1);
     let canonical = support::compile(control_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -540,7 +578,7 @@ fn numeric_loop_region_with_branches_matches_canonical_dispatch_at_every_budget(
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -572,7 +610,7 @@ fn decided_region_program(twin: &str) -> String {
                     if gone == nil then wraps = wraps + 0.5 end
                     if flag then sum = sum * 0.5 end
                     {twin}
-                end
+                end -- expect region pass
             end
             step("on", true, nil)
             mode = "clamp"
@@ -587,7 +625,7 @@ fn decided_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_decided_tests_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(decided_region_program(""));
+    let (region, sites) = compile_regions(decided_region_program(""), 1);
     let canonical = support::compile(decided_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -598,7 +636,13 @@ fn numeric_loop_region_with_decided_tests_matches_canonical_dispatch_at_every_bu
     ];
     for model in &models {
         for collecting in [false, true] {
-            compare(model, &region, &canonical, Path::Region, collecting);
+            compare(
+                model,
+                &region,
+                &canonical,
+                Path::Regions(&sites),
+                collecting,
+            );
         }
     }
 }
@@ -822,12 +866,12 @@ fn captured_region_program(twin: &str) -> String {
                 local sum, last, k = 0.5, 0, 0
                 peek = function() return sum, last, k end
                 for i = 1, 30 do
-                    sum = sum + fa(i)
+                    sum = sum + fa(i) -- expect region call
                     last = fb(i) + shifted(i)
                     {twin}
                 end
                 for i = 1, 20 do
-                    k = p:dot(i)
+                    k = p:dot(i) -- expect region call
                     stash(i)
                     {twin}
                 end
@@ -844,7 +888,7 @@ fn captured_region_program(twin: &str) -> String {
 
 #[test]
 fn region_calling_captured_number_leaves_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(captured_region_program(""));
+    let (region, sites) = compile_regions(captured_region_program(""), 2);
     let canonical = support::compile(captured_region_program("local _u = false"));
     let models = [
         CostModel::default(),
@@ -854,7 +898,7 @@ fn region_calling_captured_number_leaves_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -875,7 +919,8 @@ fn captured_table_error(expression: &str, tail: bool) {
         let result = {
             let (result, events) = State::with_numeric_paths(false, enabled, || call(&mut state));
             if enabled && !tail && !cfg!(feature = "fault-injection") {
-                let [("leaf entry", call), ("capture fallback", resume)] = events.as_slice() else {
+                let [("leaf entry", call, _), ("capture fallback", resume, _)] = events.as_slice()
+                else {
                     panic!("expected a capture refusal: {events:?}");
                 };
                 assert_eq!(call, resume);
@@ -932,7 +977,7 @@ fn global_call_program(twin: &str) -> String {
             peek = function() return sum, last, k end
             for i = 1, 40 do
                 last = i * 2
-                sum = scale(sum, i * 3 - 1)
+                sum = scale(sum, i * 3 - 1) -- expect region call
                 k = shift(sum) / 2
             end
             return sum
@@ -943,7 +988,7 @@ fn global_call_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_leaf_calls_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(global_call_program(""));
+    let (region, sites) = compile_regions(global_call_program(""), 1);
     let canonical = support::compile(global_call_program("local _u = false"));
     let models = [
         CostModel::default(),
@@ -954,7 +999,7 @@ fn numeric_loop_region_with_leaf_calls_matches_canonical_dispatch_at_every_budge
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1088,19 +1133,20 @@ fn field_leaf_matches_canonical_call_at_every_budget() {
 #[test]
 fn region_calls_storing_field_leaf_on_every_pass() {
     // Capture acc: a global load inside g would exclude it from leaf plans.
-    let program = support::compile(
+    let (program, sites) = compile_regions(
         r#"
         local acc = { v = 0 }
         function g(x) acc.v = acc.v + x return x end
         function run()
             local s = 0
-            for i = 1, 5 do s = g(i) end
+            for i = 1, 5 do s = g(i) end -- expect region call
             return s + acc.v
         end
         "#,
+        1,
     );
     // The second run reuses the warmed call and field sites.
-    let run = |path: Path| {
+    let run = |path: Path<'_>| {
         let mut state = State::new();
         support::run_program(&mut state, &program);
         [20.0_f64, 35.0].map(|expected| {
@@ -1112,7 +1158,7 @@ fn region_calls_storing_field_leaf_on_every_pass() {
             state.cost_used()
         })
     };
-    let used = run(Path::StoringCalls);
+    let used = run(Path::StoringCalls(sites[0]));
     if cfg!(feature = "cost-fold-cap") {
         assert_eq!(used, run(Path::Canonical));
     }
@@ -1197,7 +1243,7 @@ fn method_region_program(twin: &str) -> String {
         function run()
             local sum, k = 0, 0
             for i = 1, 30 do
-                sum = c:inc(i)
+                sum = c:inc(i) -- expect region call
                 c:damage(i * 0.5)
                 bump(1)
                 k = k + c:inc(1) - sum
@@ -1210,7 +1256,7 @@ fn method_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_method_calls_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(method_region_program(""));
+    let (region, sites) = compile_regions(method_region_program(""), 1);
     let canonical = support::compile(method_region_program("local _u = false"));
     let models = [
         CostModel::default(),
@@ -1221,7 +1267,7 @@ fn numeric_loop_region_with_method_calls_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1348,7 +1394,7 @@ fn record_method_program(twin: &str, leaf_twin: &str) -> String {
                 for i = 1, 9 do
                     if round == 3 and i == 6 then break end
                     local s = shapes[i]
-                    local area = s:area()
+                    local area = s:area() -- expect region call
                     sum = sum + area
                     if sum > 40 then sum = sum - 40 end
                     k = k + i
@@ -1364,7 +1410,7 @@ fn record_method_program(twin: &str, leaf_twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_method_calls_on_records_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(record_method_program("", ""));
+    let (region, sites) = compile_regions(record_method_program("", ""), 1);
     let canonical = support::compile(record_method_program("local _u = up", "local _u = false"));
     let models = [
         CostModel::default(),
@@ -1375,12 +1421,12 @@ fn numeric_loop_region_with_method_calls_on_records_matches_canonical_dispatch_a
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
 /// Method calls on records whose leaves read captured numbers, so each
-/// class binding at the one `s:step(i)` site carries its own capture seed:
+/// class binding at the one `items[i]:step(i)` site carries its own capture seed:
 /// `A:step` reads `gain`, a closed cell the outer loop rewrites between
 /// region entries (a seed is read per entry, not per run of the program);
 /// two classes made by `scaled` share one function literal but capture
@@ -1391,6 +1437,9 @@ fn numeric_loop_region_with_method_calls_on_records_matches_canonical_dispatch_a
 /// lookup (a stale seed or stack read would show in `sum`). `{twin}` keeps
 /// the loop canonical and `{leaf_twin}` every leaf; neither changes a
 /// charge, and each sits on its own line so every location is shared.
+/// Index inline here and in the flip loop below. The compiler copies the
+/// captured sum before evaluating the index, leaving GET_TABLE and SELF
+/// adjacent. Naming the record first would put the copy between them.
 fn captured_method_program(twin: &str, leaf_twin: &str) -> String {
     format!(
         r#"
@@ -1429,7 +1478,7 @@ fn captured_method_program(twin: &str, leaf_twin: &str) -> String {
             for round = 1, 4 do
                 for i = 1, 8 do
                     bias = bias + 1
-                    sum = sum + items[i]:step(i)
+                    sum = sum + items[i]:step(i) -- expect region call
                     if sum > 50 then sum = sum - 50 end
                     k = k + i
                     {twin}
@@ -1448,7 +1497,7 @@ fn captured_method_program(twin: &str, leaf_twin: &str) -> String {
 
 #[test]
 fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_budget() {
-    let region = support::compile(captured_method_program("", ""));
+    let (region, sites) = compile_regions(captured_method_program("", ""), 1);
     let direct = support::compile(captured_method_program("local _u = up", ""));
     let direct = reference(&region, &direct);
     let canonical = support::compile(captured_method_program("local _u = up", "local _u = false"));
@@ -1461,7 +1510,7 @@ fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::RegionCall, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
         compare(model, direct, &canonical, Path::Leaf, false);
     }
 }
@@ -1469,7 +1518,10 @@ fn region_method_leaves_with_captured_numbers_match_canonical_dispatch_at_every_
 /// Field leaves with forward branches: a guard on a field's truthiness (a
 /// boolean, a number the leaf itself stores into the tested field first, a
 /// table), compare-branches with an `else`, called from canonical dispatch
-/// and from a region over records, with charges that differ per path.
+/// and from a region over records, with charges that differ per path. A
+/// region runs a leaf only on a record holding every field the leaf names,
+/// so every body but one starts with each tested field: body 7 lacks
+/// `alive` and body 8 `tag`, which end their loop's region at that call.
 /// `{leaf_twin}` keeps every leaf canonical and `{twin}` the region.
 fn branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
     format!(
@@ -1493,10 +1545,11 @@ fn branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
         end
         local bodies = {{}}
         for i = 1, 8 do
-            bodies[i] = setmetatable({{ alive = i % 3 ~= 0, x = i, vx = i % 4 - 1, age = 0, mark = false }}, Body)
+            bodies[i] = setmetatable({{ alive = i % 3 ~= 0, x = i, vx = i % 4 - 1, age = 0, mark = false, tag = false }}, Body)
         end
         bodies[5].tag = bodies
         bodies[7].alive = nil
+        bodies[8].tag = nil
         function run()
             local sum, k = 0.5, 0
             peek = function()
@@ -1506,11 +1559,11 @@ fn branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
             end
             for round = 1, 4 do
                 for i = 1, 8 do
-                    bodies[i]:step(2)
+                    bodies[i]:step(2) -- expect region call
                     {twin}
                 end
                 for i = 1, 8 do
-                    sum = sum + bodies[i]:flip(round)
+                    sum = sum + bodies[i]:flip(round) -- expect region call
                 end
                 k = k + round
             end
@@ -1522,7 +1575,7 @@ fn branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
 
 #[test]
 fn branching_field_leaves_match_canonical_dispatch_at_every_budget() {
-    let fast = support::compile(branching_leaf_program("", ""));
+    let (fast, sites) = compile_regions(branching_leaf_program("", ""), 2);
     let canonical = support::compile(branching_leaf_program("local _u = up", "local _u = false"));
     let models = [
         CostModel::default(),
@@ -1533,7 +1586,7 @@ fn branching_field_leaves_match_canonical_dispatch_at_every_budget() {
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &fast, &canonical, Path::RegionCall, false);
+        compare(model, &fast, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1565,7 +1618,7 @@ fn straight_branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
             peek = function() return sum, last, k + b.x end
             arm()
             for i = 1, 40 do
-                sum = clamp(sum + i, 30)
+                sum = clamp(sum + i, 30) -- expect region call
                 last = b:pull(i % 5)
                 k = k + last * 0.5
                 {twin}
@@ -1578,7 +1631,7 @@ fn straight_branching_leaf_program(twin: &str, leaf_twin: &str) -> String {
 
 #[test]
 fn straight_line_loops_calling_branching_leaves_match_canonical_dispatch_at_every_budget() {
-    let fast = support::compile(straight_branching_leaf_program("", ""));
+    let (fast, sites) = compile_regions(straight_branching_leaf_program("", ""), 1);
     let canonical = support::compile(straight_branching_leaf_program(
         "local _u = up",
         "local _u = false",
@@ -1592,9 +1645,9 @@ fn straight_line_loops_calling_branching_leaves_match_canonical_dispatch_at_ever
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &fast, &canonical, Path::RegionCall, false);
+        compare(model, &fast, &canonical, Path::Regions(&sites), false);
         // Armed pressure hands the first clamp call back to dispatch.
-        compare(model, &fast, &canonical, Path::Handoff, true);
+        compare(model, &fast, &canonical, Path::Handoff(sites[0]), true);
     }
 }
 
@@ -1619,11 +1672,11 @@ fn nested_region_program(twin: &str) -> String {
                     for k = 1, j % 3 do
                         sum = sum + k * a - j
                         {twin}
-                    end
+                    end -- expect region pass
                     hits = hits + 1
-                end
+                end -- expect region pass
                 last = i + a
-            end
+            end -- expect region pass
             return sum
         end
         "#
@@ -1632,7 +1685,7 @@ fn nested_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_nested_loops_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(nested_region_program(""));
+    let (region, sites) = compile_regions(nested_region_program(""), 3);
     let canonical = support::compile(nested_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -1642,7 +1695,7 @@ fn numeric_loop_region_with_nested_loops_matches_canonical_dispatch_at_every_bud
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1688,7 +1741,7 @@ fn record_region_program(twin: &str) -> String {
                     u.hp = i
                     k = i
                     {twin}
-                end
+                end -- expect region pass
             end
             return sum
         end
@@ -1698,7 +1751,7 @@ fn record_region_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_records_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(record_region_program(""));
+    let (region, sites) = compile_regions(record_region_program(""), 1);
     let canonical = support::compile(record_region_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -1708,7 +1761,7 @@ fn numeric_loop_region_with_records_matches_canonical_dispatch_at_every_budget()
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1760,17 +1813,17 @@ fn ipairs_record_program(twin: &str) -> String {
                 if round == 2 then us[5] = true end
                 us[7] = nil
                 arm()
-                for i, u in ipairs(us) do
+                for i, u in ipairs(us) do -- expect ipairs pass
                     if i ~= 5 then
                         u.x = u.x + u.vx
-                        sum = sum + u:speed()
+                        sum = sum + u:speed() -- expect region call
                     end
                     k = k + i
                     {twin}
                 end
                 us[7] = us
                 arm()
-                for i, u in ipairs(us) do
+                for i, u in ipairs(us) do -- expect ipairs pass
                     if i ~= 5 then
                         u.vx = u.vx + 1
                         sum = sum + u.x * 0.5
@@ -1786,7 +1839,7 @@ fn ipairs_record_program(twin: &str) -> String {
 
 #[test]
 fn ipairs_region_with_records_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(ipairs_record_program(""));
+    let (region, sites) = compile_regions(ipairs_record_program(""), 3);
     let canonical = support::compile(ipairs_record_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -1797,7 +1850,13 @@ fn ipairs_region_with_records_matches_canonical_dispatch_at_every_budget() {
     ];
     for model in &models {
         for collecting in [false, true] {
-            compare(model, &region, &canonical, Path::Ipairs, collecting);
+            compare(
+                model,
+                &region,
+                &canonical,
+                Path::Regions(&sites),
+                collecting,
+            );
         }
     }
 }
@@ -1842,7 +1901,7 @@ fn keyed_record_program(twin: &str) -> String {
                     u.x = u[key] + u.x
                     sum = sum + u[key]
                     {twin}
-                end
+                end -- expect region pass
             end
             return sum
         end
@@ -1852,7 +1911,7 @@ fn keyed_record_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_keyed_records_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(keyed_record_program(""));
+    let (region, sites) = compile_regions(keyed_record_program(""), 1);
     let canonical = support::compile(keyed_record_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -1862,7 +1921,7 @@ fn numeric_loop_region_with_keyed_records_matches_canonical_dispatch_at_every_bu
         CostModel::zero(),
     ];
     for model in &models {
-        compare(model, &region, &canonical, Path::Region, false);
+        compare(model, &region, &canonical, Path::Regions(&sites), false);
     }
 }
 
@@ -1908,7 +1967,7 @@ fn record_test_program(twin: &str) -> String {
                     end
                     k = i
                     {twin}
-                end
+                end -- expect region pass
             end
             return sum
         end
@@ -1918,7 +1977,7 @@ fn record_test_program(twin: &str) -> String {
 
 #[test]
 fn numeric_loop_region_with_record_tests_matches_canonical_dispatch_at_every_budget() {
-    let region = support::compile(record_test_program(""));
+    let (region, sites) = compile_regions(record_test_program(""), 1);
     let canonical = support::compile(record_test_program("local _u = up"));
     let models = [
         CostModel::default(),
@@ -1929,7 +1988,13 @@ fn numeric_loop_region_with_record_tests_matches_canonical_dispatch_at_every_bud
     ];
     for model in &models {
         for collecting in [false, true] {
-            compare(model, &region, &canonical, Path::Region, collecting);
+            compare(
+                model,
+                &region,
+                &canonical,
+                Path::Regions(&sites),
+                collecting,
+            );
         }
     }
 }
@@ -1962,7 +2027,7 @@ fn record_test_root_program(twin: &str) -> String {
                     if a then u.alive = i end
                     {twin}
                     k = i
-                end
+                end -- expect region pass
                 seen = seen + census()
                 refill(us)
                 for i = 1, 12 do
@@ -1973,7 +2038,7 @@ fn record_test_root_program(twin: &str) -> String {
                     sum = sum + a
                     {twin}
                     k = i
-                end
+                end -- expect region pass
                 seen = seen + census()
             end
             return sum + seen
@@ -1990,7 +2055,7 @@ fn record_test_root_program(twin: &str) -> String {
 fn rooted_outcome(
     model: &CostModel,
     program: &Program,
-    path: Path,
+    path: Path<'_>,
     budget: i64,
 ) -> (Ending, u64, usize) {
     let mut state = State::builder()
@@ -2015,7 +2080,7 @@ fn rooted_outcome(
 
 #[test]
 fn record_tests_root_what_canonical_dispatch_roots_at_every_budget() {
-    let region = support::compile(record_test_root_program(""));
+    let (region, sites) = compile_regions(record_test_root_program(""), 2);
     // A free load of a table upvalue into `k`, overwritten next, refuses
     // the region without moving any register, so every dead register holds
     // what it would in the region.
@@ -2026,7 +2091,7 @@ fn record_tests_root_what_canonical_dispatch_roots_at_every_budget() {
             model,
             &region,
             &canonical,
-            Path::Region,
+            Path::Regions(&sites),
             |program, path, budget| rooted_outcome(model, program, path, budget),
         );
     }

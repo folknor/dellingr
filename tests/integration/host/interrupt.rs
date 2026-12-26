@@ -3,11 +3,11 @@
 //! function that triggers the running State's own handle, and the counters a
 //! script leaves behind show the poll fired where it should: at the next
 //! backward jump, activation start, or library-loop iteration, and not
-//! later. A cross-thread test triggers from another thread while a free loop
-//! spins; the raw `table.move` copy-loop poll is covered by a unit test in
+//! later. A cross-thread test signals entry from Lua and checks that a free
+//! loop stops at its back edge. A unit test covers the raw `table.move` poll in
 //! `src/lua_std/table.rs` with a deterministic trigger.
 
-use std::time::Duration;
+use std::sync::mpsc;
 
 use dellingr::error::{Error, ErrorKind};
 use dellingr::{ArgCount, Charge, CostModel, Costing, Interrupt, RetCount, State};
@@ -76,14 +76,31 @@ fn global_is_nil(state: &mut State, name: &str) -> bool {
 #[test]
 fn a_free_loop_stops_when_another_thread_triggers() {
     let mut state = state();
+    let (entered, ready) = mpsc::channel::<()>();
+    state.set_user_data(entered);
+    state
+        .push_named_rust_fn("entered", |state| {
+            state
+                .user_data::<mpsc::Sender<()>>()
+                .expect("the State holds the entry signal")
+                .send(())
+                .expect("the trigger thread is listening");
+            Ok(0)
+        })
+        .expect("the callback fits");
+    state.set_global("entered").expect("the global is set");
+
     let interrupt = state.interrupt();
     let trigger = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
+        ready.recv().expect("Lua reached the callback");
         interrupt.trigger();
     });
-    let source = "while true do end";
-    assert_interrupted(support::try_run(&mut state, source), source);
+    // Even if the trigger fires inside entered(), the next poll is the
+    // empty loop's back edge, attributed to its closing delimiter.
+    let source = "entered()\nwhile true do\nend";
+    let error = assert_interrupted(support::try_run(&mut state, source), source);
     trigger.join().expect("the trigger thread finishes");
+    assert_eq!(error.line_num(), 3);
 }
 
 #[test]

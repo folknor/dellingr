@@ -21,22 +21,6 @@ carries each hunter's account.
 These are what the hunters raised beside their defects and did not claim as
 broken contracts.
 
-## LAT-001 - Free small-integer arithmetic through unpack and select
-
-Scope: `cost-and-errors`.
-
-**Free small-integer arithmetic through `unpack` and `select`.** `unpack` is
-free and does its own index arithmetic, and `select("#", ...)` is free. With
-one reusable empty table `E`, `select("#", unpack(E, b, a))` is `a - b + 1`,
-a vararg helper that drops its first argument gives `a - b`, and
-`select("#", nil, unpack(E, 1, n))` is `n + 1`, all at zero cost for results
-up to the 255-value cap. `docs/budget.md` excludes this by definition ("the
-same work" is the same specified operations, not the same answer; lookup
-tables compute anything for free), so it is not reported as a violation. It
-is worth a conscious decision because the README gives "a free spelling of
-arithmetic" as the reason `string.rep`, `byte` and `char` are absent, and
-this pair is one.
-
 ## LAT-006 - Separate the execution contracts in the numeric plan types
 
 Scopes: `fast-paths`; in the performance hunt, `loop-regions`.

@@ -80,9 +80,3 @@ Scope: `tooling`.
 * `native_calls.py` finds library callbacks by the literal `("id", |state| {` shape. The math functions are registered through a macro in `src/lua_std/math.rs`, so the script no longer sees them. None of them calls back into Lua today; one that did could be missed.
 
 There are now separate Rust tokenizers in native_calls, test_tree_anchor and test_conventions, plus textlint patterns. I would replace the handwritten Rust scanners with a shared syntax-tree pass over modules, attributes, signatures, call expressions and loop bodies. Preserve explicit conventions for unresolved receivers, macros and callback roots. Reject unsupported forms in claimed inventories instead of dropping entries. Keep trace evidence as an independent test of actual execution.
-
-## TOOL-021 - A cached probe does not pin the CLI executable
-
-Scope: `tooling`.
-
-`tests/integration/support/mod.rs::dellingr_bin` explicitly addresses another build overwriting Cargo's uplifted binary. OnceLock caches the first probe result and returns the same pathname thereafter. If the pathname is replaced after that probe, subsequent spawns run the replacement without checking it. The dev symbol test opens the path again, and the separate release symbol target never probes at all. Even an immediate separate probe leaves a gap before execution. A concurrent feature build can silently turn a lane into a mix of two CLIs. Prefer a build-specific immutable artifact supplied to the suite, or pin an opened executable identity for probing, execution and symbol reading. A matching snapshot bit by itself cannot identify a different revision or profile.

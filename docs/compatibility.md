@@ -1,12 +1,13 @@
 # Compatibility with reference Lua
 
-Every deliberate divergence from Lua 5.2 and 5.4. A difference not listed
-here is a bug. Features that are absent altogether are listed in the README
-under "Won't implement".
+This page describes deliberate differences from Lua 5.2 and 5.4. Judge an
+unlisted difference by its effect on determinism, the cost model or script
+authors (for example, wrong results or misleading errors). The README lists
+omitted features under "Won't implement".
 
 `brokkr check` compares the output of every example with Lua 5.2 and 5.4
 (the example corpus tests in `tests/integration/corpus/run_examples.rs`). An
-example showing an intentional difference carries a `-- DIFF:` comment and
+example diverging from both references carries a `-- DIFF:` comment and
 its exact expected output as `-- EXPECT:` lines, since no reference can judge
 it. Only differences the reference releases themselves determine go there;
 host-dependent ones, such as NaN rendering below, are pinned by Rust tests.
@@ -14,14 +15,17 @@ host-dependent ones, such as NaN rendering below, are pinned by Rust tests.
 ## Numbers
 
 - Numbers are f64 only. There is no integer subtype.
-- `tostring` and `string.format` render numbers with Lua 5.2's `%.14g`
-  (`0.3`, `1e+15`, `-0`). Whole-valued floats print without Lua 5.4's `.0`.
+- Default number conversion in `tostring` and `string.format`'s bare `%s` uses
+  Lua 5.2's `%.14g` (`0.3`, `1e+15`, `-0`). Whole-valued floats lose Lua 5.4's
+  trailing `.0`. Bare `%g` uses six significant digits, so
+  `string.format("%s %g", 1234567, 1234567)` gives `1234567 1.23457e+06`.
 - `%` uses Lua 5.4's `fmod` and sign-correction rule, not Lua 5.2's
   `a - floor(a / b) * b`; for example, `1 % 0.1` is `0.1` here and `0`
   in 5.2. Since every number is an f64, `% 0` returns NaN even for
   whole-valued operands; Lua 5.4 raises an error for integer `% 0`.
-- NaN prints as `nan` in `tostring` and `string.format`, never `-nan`.
-  C Lua on x86-64 prints `-nan` for `0/0`. `%q` prints `(0/0)`.
+- NaN's sign bit is ignored. `tostring` and bare `%s` print `nan` even on hosts
+  where reference Lua prints `-nan` for `0/0`. In `string.format`, `%+f` prints
+  `+nan`, `%G` prints `NAN` and `%q` prints `(0/0)`.
 - `tonumber(s, base)` accumulates in floating point, as Lua 5.2 does. Lua 5.4
   wraps to a 64-bit integer.
 - Hex literals without a radix point or binary exponent are parsed as f64,
@@ -183,10 +187,16 @@ does.
   metatable, as reference Lua's `_ENV` access does. Scripts cannot give it
   one; a host that installs `__index` or `__newindex` there through the raw
   table API affects `_G.x` field access only, not `x`.
+- `with_restricted_env` filters the initial raw entries of the global table
+  and keeps its metatable. If only `_G` is whitelisted, a missing global `x`
+  reads as nil while `_G.x` can still resolve through a host-installed
+  `__index`. Restoring the outer contents discards writes to the temporary
+  entries. Mutations to shared tables persist, including writes redirected
+  to another table by `__newindex`.
 - In `pairs(_G)`, a global set to nil and later redefined keeps its earlier
   place before `State::seal_globals`. After sealing, it keeps that place only
-  until a later new global triggers compaction of its tombstone; redefining it
-  after compaction puts it at the end, as with an ordinary table. The library
+  until compaction removes its tombstone (see "State-local growth" in
+  `limits.md`); redefining it afterwards puts it at the end. The library
   tables (`math`, `string`, `table`) and the string metatable follow the same
   rule. Order is deterministic either way; reference Lua's is unspecified.
 - All strings share one metatable, as in reference Lua.
@@ -194,8 +204,8 @@ does.
   - Its `__index` is the string library by default.
   - Method calls such as `s:upper()` resolve through the metatable's current
     `__index`, not through the global `string`. Rebinding or clearing the
-    global does not affect them, and they keep working in
-    `with_restricted_env` sandboxes.
+    global does not affect them, and they keep working during
+    `with_restricted_env` calls.
   - A `__tostring` set on it applies to `tostring(s)`, `print(s)`,
     `string.format("%s", s)` and the host's `tostring_bytes` and
     `to_string_with_meta`, but never to a string passed to `error()`, which

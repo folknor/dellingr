@@ -52,6 +52,9 @@ impl State {
     /// Arm the one-based Nth eligible structural refusal, or record an
     /// uninjected execution with `None`.
     ///
+    /// With the `snapshot` feature, call `finish_fault_injection` before
+    /// `save_state`. Saving during recording panics even with `None`.
+    ///
     /// # Panics
     ///
     /// Panics if the target is zero, before changing the current recording.
