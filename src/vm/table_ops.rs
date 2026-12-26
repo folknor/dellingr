@@ -841,7 +841,8 @@ impl State {
         // The usual full shift needs no division. Still settle only
         // after storage reports how many writes it reached.
         let total = self.cost.cost(Charge::TableWrite, writes);
-        let admitted = if self.cost.fits(total) {
+        let fits = self.cost.fits(total);
+        let admitted = if fits {
             writes
         } else {
             self.admitted_writes(writes)
@@ -872,7 +873,13 @@ impl State {
             (Err(_), Some(_)) => 1,
             (Err(_), None) => self.refused_removal_writes(ptr, pos, len),
         };
-        self.charge_run(Charge::TableWrite, attempted);
+        if fits && result.is_ok() {
+            // No re-entry between planning and settlement. A successful
+            // run reached every admitted copy and commits the final write.
+            self.debit_folded(total);
+        } else {
+            self.charge_run(Charge::TableWrite, attempted);
+        }
         let value = result?;
         if admitted < writes {
             return Err(self.budget_exceeded_error());
