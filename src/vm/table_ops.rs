@@ -172,11 +172,13 @@ impl HeapSortOps for NumSortOps<'_> {
     }
 }
 
-/// String keys stay in their detached slots. The source table roots the
-/// interned bytes and the default comparison cannot run Lua or collect.
+/// Cache four leading bytes and the source slot in the space of one Val.
+/// Zero padding can produce a tie with a longer key containing NUL. Always
+/// break ties on the original bytes, never on the source slot.
 struct StrSortOps<'s> {
     state: &'s State,
-    keys: &'s mut [Val],
+    source: &'s [Val],
+    keys: &'s mut [(u32, u32)],
 }
 
 impl HeapSortOps for StrSortOps<'_> {
@@ -185,11 +187,16 @@ impl HeapSortOps for StrSortOps<'_> {
     }
 
     fn heap_less(&mut self, a: usize, b: usize) -> Result<bool> {
+        let (left, i) = self.keys[a];
+        let (right, j) = self.keys[b];
+        if left != right {
+            return Ok(left < right);
+        }
         let bytes = |v: Val| {
             v.as_string(&self.state.heap)
                 .expect("the sort range contains only strings")
         };
-        Ok(bytes(self.keys[a]) < bytes(self.keys[b]))
+        Ok(bytes(self.source[i as usize]) < bytes(self.source[j as usize]))
     }
 
     fn heap_swap(&mut self, a: usize, b: usize) -> Result<()> {
@@ -1257,23 +1264,10 @@ impl State {
             });
         }
 
-        let mut arr = self.heap.table(table_ptr).get_array()?;
-
-        // The default comparison only reads numbers and already-interned
-        // string bytes: it cannot call Lua or trigger GC (its failure
-        // allocates only the Rust error, not VM objects), and the source
-        // table holds every element until writeback, so `arr` needs no root.
         crate::native_call!(
             "table_sort->table_sort_default",
-            self.table_sort_default(&mut arr)
+            self.table_sort_default(table_ptr, n)
         )?;
-        // A successful default sort of two or more elements compared every
-        // one of them, so the range is all numbers or all strings in live
-        // window slots: the writeback permutes those slots and touches no
-        // storage metadata. A single element is already sorted.
-        if arr.len() >= 2 {
-            self.heap.as_table(table_ptr).overwrite_live_prefix(&arr);
-        }
         Ok(n)
     }
 
@@ -1357,39 +1351,57 @@ impl State {
     /// three run the same heap sort with the same comparison results, so the
     /// permutation does not depend on which one ran.
     ///
-    /// Use the detached values themselves as the key buffer. This keeps
-    /// one full copy even for homogeneous inputs. Only write it back after
-    /// every comparison and interrupt poll succeeds.
-    fn table_sort_default(&mut self, values: &mut [Val]) -> Result<()> {
-        let n = values.len();
-        if n >= 2 && values.iter().all(|v| v.as_num().is_some()) {
-            return crate::native_call!(
-                "table_sort_default->table_sort_heap:numbers",
-                table_sort_heap(
-                    &mut NumSortOps {
-                        state: self,
-                        keys: values
-                    },
-                    n
-                )
-            );
+    /// Admission preceded this call. The source roots every value and
+    /// stays unchanged until all comparisons and interrupt polls succeed.
+    fn table_sort_default(&mut self, ptr: super::object::TablePtr, n: usize) -> Result<()> {
+        if n < 2 {
+            return Ok(());
         }
-        if n >= 2 && values.iter().all(|v| v.is_string()) {
-            return crate::native_call!(
+        if let Some(source) = self.heap.table(ptr).string_prefix(n) {
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(n)
+                .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
+            keys.extend(source.iter().enumerate().map(|(i, value)| {
+                let bytes = value.as_string(&self.heap).expect("verified string range");
+                let mut prefix = [0; 4];
+                let len = bytes.len().min(prefix.len());
+                prefix[..len].copy_from_slice(&bytes[..len]);
+                (u32::from_be_bytes(prefix), u32::try_from(i).expect("sort length fits i32"))
+            }));
+            crate::native_call!(
                 "table_sort_default->table_sort_heap:strings",
                 table_sort_heap(
                     &mut StrSortOps {
                         state: self,
-                        keys: values
+                        source,
+                        keys: &mut keys
                     },
                     n
                 )
-            );
+            )?;
+            self.heap.as_table(ptr).permute_strings(&mut keys);
+            return Ok(());
         }
-        crate::native_call!(
-            "table_sort_default->table_sort_values",
-            self.table_sort_values(values)
-        )
+        let mut values = self.heap.table(ptr).get_array()?;
+        if values.iter().all(|v| v.as_num().is_some()) {
+            crate::native_call!(
+                "table_sort_default->table_sort_heap:numbers",
+                table_sort_heap(
+                    &mut NumSortOps {
+                        state: self,
+                        keys: &mut values
+                    },
+                    n
+                )
+            )?;
+        } else {
+            crate::native_call!(
+                "table_sort_default->table_sort_values",
+                self.table_sort_values(&mut values)
+            )?;
+        }
+        self.heap.as_table(ptr).overwrite_live_prefix(&values);
+        Ok(())
     }
 
     /// Size errors precede the charge. An exhausted budget wins over any
@@ -1733,6 +1745,16 @@ mod sort_root_tests {
         out
     }
 
+    fn default_order(state: &mut State, values: &[Val]) -> Vec<Val> {
+        state.new_table().unwrap();
+        let ptr = state.stack[0].as_table_ptr().unwrap();
+        state.heap.edit_table(ptr).set_array(values).unwrap();
+        state.table_sort(1, false).unwrap();
+        let sorted = state.heap.table(ptr).get_array().unwrap();
+        state.pop(1).unwrap();
+        sorted
+    }
+
     /// Bits of a number range, so `-0` against `0` and NaN positions count.
     fn bits(values: &[Val]) -> Vec<u64> {
         values
@@ -1766,19 +1788,18 @@ mod sort_root_tests {
                 })
                 .collect();
             let expected = generic_order(&mut state, &numbers);
-            let mut keys = numbers;
-            state.table_sort_default(&mut keys).expect("number sort");
+            let keys = default_order(&mut state, &numbers);
             assert_eq!(bits(&keys), bits(&expected), "numbers, n = {n}");
 
             let strings: Vec<Val> = (0..n)
                 .map(|_| {
-                    let text = ["", "a", "ab", "b", "\u{0}", "aa"][(next() % 6) as usize];
+                    let cases = ["", "a", "ab", "b", "\u{0}", "aa", "abcd", "abcd1", "abcd0"];
+                    let text = cases[(next() % 9) as usize];
                     state.alloc_string(text).expect("intern")
                 })
                 .collect();
             let expected = generic_order(&mut state, &strings);
-            let mut got = strings;
-            state.table_sort_default(&mut got).expect("string sort");
+            let got = default_order(&mut state, &strings);
             assert_eq!(got, expected, "strings, n = {n}");
         }
     }
