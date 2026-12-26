@@ -818,7 +818,14 @@ impl State {
             (pos + 1, pos, len.saturating_sub(pos))
         };
         let writes = copies as u64 + 1;
-        let admitted = self.admitted_writes(writes);
+        // The usual full shift needs no division. Still settle only
+        // after storage reports how many writes it reached.
+        let total = self.cost.cost(Charge::TableWrite, writes);
+        let admitted = if self.cost.fits(total) {
+            writes
+        } else {
+            self.admitted_writes(writes)
+        };
         if admitted == 0 {
             return Err(self.budget_exceeded_error());
         }
@@ -828,7 +835,7 @@ impl State {
         // hole, separate the copies from a potentially fallible final
         // store. On removal this also extends the window only at the copy
         // that needs it. Either way the old value at a hole is nil.
-        let split = copies > 0 && table.get_number(pos as f64).is_nil();
+        let split = copies > 0 && table.shift_starts_at_hole(pos);
         let result = if admitted < writes || split {
             // At most the append key, so this never saturates.
             let count = crate::saturate::saturating_cast::<usize, u64>(admitted).min(copies);

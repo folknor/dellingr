@@ -3117,6 +3117,11 @@ impl Table {
         self.array_remove_at_len_tracked(&mut resident, pos, self.array_len())
     }
 
+    /// The caller has at least one copy, so pos is within the border.
+    pub(super) fn shift_starts_at_hole(&self, pos: usize) -> bool {
+        !self.tally.dense() && self.array_value(pos).is_nil()
+    }
+
     /// Returns the sequence `t[1..=#t]` as a Vec for sorting.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(super) fn get_array(&self) -> std::result::Result<Vec<Val>, TableError> {
