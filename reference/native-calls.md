@@ -240,15 +240,11 @@ marker, which is the quickest way to see what a change touched.
 
 ## Current native bytes per level
 
-Run the on-demand probe `brokkr test native_bytes_per_level` for current
-figures. The table below is historical. It predates changes to dispatch
-and library frames and the addition of `tail_sort`, `tail_callable_sort`
-and `tail_gsub_pattern_function`. It records the recurring stack of the
-cycles measured at 7f8f5ae on bygg (x86-64 Linux)
-with `rustc 1.102.0-nightly (65ce8611f 2026-11-18)` and that host's global
-Cargo configuration. Release is Cargo's default release profile (the
-repository sets no overrides). Dev's default and snapshot builds agree in
-every row.
+At 19bc56b on bygg (x86-64 Linux), `brokkr test native_bytes_per_level`
+measured all 62 scenarios and both chain steps with
+`rustc 1.102.0-nightly (61893d563 2026-12-04)` and the host's global Cargo
+configuration. The dev sweeps include `bench-harness` and agree with and
+without `snapshot`. Release uses the two release-native-stack sweeps.
 
 These are compiler-dependent measurements of one build, not limits and not
 assertions of headroom for another build; a different compiler version or
@@ -274,68 +270,71 @@ separately.
 
 | Scenario | Dev, also snapshot | Release | Release + snapshot |
 |---|---|---|---|
-| `index_field` | 7120 | 528 | 560 |
-| `index_method` | 7120 | 528 | 560 |
-| `index_key` | 7200 | 656 | 688 |
-| `index_rust` | 9376 | 1008 | 1040 |
-| `newindex_field` | 7456 | 528 | 560 |
-| `newindex_key` | 7088 | 528 | 560 |
-| `newindex_rust` | 9712 | 1008 | 1040 |
-| `length` | 6992 | 592 | 624 |
-| `string_index_field` | 7120 | 528 | 560 |
-| `string_index_key` | 7200 | 656 | 688 |
-| `index_string_handler` | 7120 | 528 | 560 |
-| `string_library_index` | 7120 | 528 | 560 |
-| `host_get_table` | 8912 | 976 | 1008 |
-| `host_get_table_string` | 8912 | 976 | 1008 |
-| `host_set_table` | 8880 | 976 | 1008 |
-| `host_call` | 8608 | 960 | 992 |
-| `host_anchor` | 9184 | 1120 | 1152 |
-| `host_invoke` | 9120 | 976 | 1008 |
-| `host_tostring_bytes` | 9728 | 1328 | 1360 |
-| `host_to_string_with_meta` | 9904 | 1376 | 1408 |
-| `tostring` | 8864 | 1152 | 1184 |
-| `print` | 9376 | 1328 | 1360 |
-| `format` | 10464 | 1376 | 1392 |
-| `error_tostring` | 9536 | 1440 | 1488 |
-| `sort_comparator` | 10400 | 1424 | 1440 |
-| `sort_comparator_right` | 10400 | 1424 | 1440 |
-| `sort_comparator_sortdown` | 10400 | 1424 | 1440 |
-| `callable_rust` | 10592 | 1504 | 1520 |
-| `tail_rust` | 8736 | 944 | 976 |
-| `tail_callable_rust` | 8928 | 1024 | 1056 |
-| `sort_metamethods_comparator` | 10128 | 1520 | 1552 |
-| `sort_metamethods_length` | 8624 | 1152 | 1184 |
-| `sort_metamethods_read` | 9648 | 1264 | 1296 |
-| `sort_metamethods_write` | 9616 | 1264 | 1296 |
-| `insert_length` | 9040 | 1216 | 1248 |
-| `insert_shift_read` | 9152 | 1168 | 1200 |
-| `insert_shift_write` | 9136 | 1168 | 1200 |
-| `insert_value` | 9136 | 1168 | 1200 |
-| `remove_length` | 8992 | 1152 | 1184 |
-| `remove_read` | 9104 | 1104 | 1136 |
-| `remove_shift_read` | 9104 | 1104 | 1136 |
-| `remove_shift_write` | 9088 | 1104 | 1136 |
-| `remove_clear` | 9088 | 1104 | 1136 |
-| `concat_length` | 9520 | 1200 | 1232 |
-| `concat_read` | 9632 | 1152 | 1184 |
-| `move_read` | 9200 | 1200 | 1232 |
-| `move_write` | 9184 | 1056 | 1088 |
-| `unpack_length` | 8784 | 1088 | 1120 |
-| `unpack_read` | 8896 | 1040 | 1072 |
-| `gsub_empty_function` | 9824 | 1680 | 1712 |
-| `gsub_plain_function` | 9648 | 1632 | 1664 |
-| `gsub_pattern_function` | 9888 | 1856 | 1824 |
-| `gsub_pattern_captures` | 9888 | 1856 | 1824 |
-| `gsub_empty_table` | 9792 | 1536 | 1568 |
-| `gsub_plain_table` | 9616 | 1488 | 1520 |
-| `gsub_pattern_table` | 9856 | 1712 | 1680 |
-| `tfor_lua` | 7040 | 640 | 672 |
-| `tfor_ipairs` | 8672 | 992 | 1024 |
-| `tfor_host_iterator` | 8672 | 928 | 960 |
+| `index_field` | 7248 | 608 | 608 |
+| `index_method` | 7248 | 608 | 608 |
+| `index_key` | 7328 | 736 | 736 |
+| `index_rust` | 9520 | 1104 | 1104 |
+| `newindex_field` | 7584 | 608 | 608 |
+| `newindex_key` | 7216 | 608 | 608 |
+| `newindex_rust` | 9856 | 1104 | 1104 |
+| `length` | 7120 | 672 | 672 |
+| `string_index_field` | 7248 | 608 | 608 |
+| `string_index_key` | 7328 | 736 | 736 |
+| `index_string_handler` | 7248 | 608 | 608 |
+| `string_library_index` | 7248 | 608 | 608 |
+| `host_get_table` | 9056 | 1024 | 1024 |
+| `host_get_table_string` | 9056 | 1024 | 1024 |
+| `host_set_table` | 9024 | 1024 | 1024 |
+| `host_call` | 8752 | 1040 | 1040 |
+| `host_anchor` | 9328 | 1200 | 1200 |
+| `host_invoke` | 9296 | 1040 | 1040 |
+| `host_tostring_bytes` | 9872 | 1408 | 1408 |
+| `host_to_string_with_meta` | 10048 | 1456 | 1456 |
+| `tostring` | 9008 | 1232 | 1232 |
+| `print` | 9520 | 1408 | 1408 |
+| `format` | 10608 | 1488 | 1456 |
+| `error_tostring` | 9680 | 1536 | 1536 |
+| `sort_comparator` | 10496 | 1472 | 1456 |
+| `sort_comparator_right` | 10496 | 1472 | 1456 |
+| `sort_comparator_sortdown` | 10496 | 1472 | 1456 |
+| `callable_rust` | 10704 | 1568 | 1552 |
+| `tail_rust` | 8880 | 1024 | 1024 |
+| `tail_callable_rust` | 9088 | 1120 | 1120 |
+| `tail_sort` | 10624 | 1456 | 1440 |
+| `tail_callable_sort` | 10832 | 1552 | 1536 |
+| `sort_metamethods_comparator` | 10256 | 1600 | 1600 |
+| `sort_metamethods_length` | 8752 | 1232 | 1232 |
+| `sort_metamethods_read` | 9776 | 1312 | 1312 |
+| `sort_metamethods_write` | 9744 | 1312 | 1312 |
+| `insert_length` | 9040 | 1280 | 1280 |
+| `insert_shift_read` | 9152 | 1200 | 1200 |
+| `insert_shift_write` | 9136 | 1200 | 1200 |
+| `insert_value` | 9136 | 1200 | 1200 |
+| `remove_length` | 8976 | 1216 | 1216 |
+| `remove_read` | 9088 | 1136 | 1136 |
+| `remove_shift_read` | 9088 | 1136 | 1136 |
+| `remove_shift_write` | 9072 | 1136 | 1136 |
+| `remove_clear` | 9072 | 1136 | 1136 |
+| `concat_length` | 9568 | 1280 | 1280 |
+| `concat_read` | 9680 | 1200 | 1200 |
+| `move_read` | 9248 | 1248 | 1104 |
+| `move_write` | 9232 | 1104 | 1104 |
+| `unpack_length` | 8928 | 1168 | 1168 |
+| `unpack_read` | 9040 | 1088 | 1088 |
+| `gsub_empty_function` | 9984 | 1792 | 1792 |
+| `gsub_plain_function` | 9808 | 1728 | 1728 |
+| `gsub_pattern_function` | 10048 | 1968 | 1904 |
+| `tail_gsub_pattern_function` | 10176 | 1952 | 1888 |
+| `gsub_pattern_captures` | 10048 | 1968 | 1904 |
+| `gsub_empty_table` | 9952 | 1616 | 1616 |
+| `gsub_plain_table` | 9776 | 1552 | 1552 |
+| `gsub_pattern_table` | 10016 | 1792 | 1728 |
+| `tfor_lua` | 7168 | 720 | 720 |
+| `tfor_ipairs` | 8832 | 1040 | 1040 |
+| `tfor_host_iterator` | 8832 | 1008 | 1008 |
 | `chain_index` | 0 | 0 | 0 |
 | `chain_newindex` | 0 | 0 | 0 |
 
-Among those measurements the largest recurring cycle was `callable_rust` in dev and
-`gsub_pattern_function` (and its equal `gsub_pattern_captures`) in both
-release columns. Both chain steps measured zero in those builds.
+The largest recurring cycle in dev was `tail_callable_sort`. In both
+release builds `gsub_pattern_function` and `gsub_pattern_captures` tied
+for largest. Both chain steps measured zero in all four builds.

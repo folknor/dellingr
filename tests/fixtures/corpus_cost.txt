@@ -72,6 +72,7 @@ examples/numerics/constants.lua|8738262ed8e8c77be78d34310a272131|8412704
 examples/numerics/cos.lua|061e0ee13eb8db17b9da6ca0a41a0d65|4816304
 examples/numerics/cull.lua|7f6872ee5a301537ec57436c30278e9b|853116
 examples/numerics/math.lua|ae2f33864c810825e2b6ec753ece6b21|1806304
+examples/numerics/unary_math.lua|71d606b8e5611c6a22ba8f812de77ba9|140005
 examples/numerics/upvalue_bounce.lua|c4180a1ce8302d2da27bb62d3a56f09a|6353350
 examples/paren_new_line_call.lua|c5027ec3fde16da0c7a49632b2353746|11
 examples/parse/large_source.lua|3d87b6e87edaa28e17783d5c9a89b3d3|98924
@@ -115,11 +116,14 @@ examples/tables/mixed.lua|6e1fda379524dfc494ccfb5ea41cb501|4196659
 examples/tables/numeric_index.lua|9ab22bb480ade0beb44f3b314555ac85|5040255
 examples/tables/object_fields.lua|30b3541ea3934620dec10059be53db3b|1954540
 examples/tables/queue.lua|0a3e2b4117a7ba5dfbb360c72feba99f|505909
+examples/tables/raw_move.lua|4dd66ece273140910b00e53cc4183bd0|66186
+examples/tables/raw_shift.lua|4eec010526ac2d296701838211c13bff|160015
 examples/tables/rekey.lua|81aeb2c8ccbefc52f292ada961f5c363|637710
 examples/tables/sequence_len.lua|52dfdaed38435144b82ffd50ee11342e|1384920
 examples/tables/sort.lua|bf77465635b1c608fdd83f7614de9bff|280089
 examples/tables/sort_proxy.lua|34176cec2f93760877315c58426f0a6a|68052
 examples/tables/store_loop.lua|2534e8e5d077df22afa96eadba19de50|3993891
+examples/tables/string_sort.lua|f12521e595a7146c824ffaaefbb5d03a|26010
 examples/tail_calls.lua|85d1445bbad36a50eba7414aff7eec8a|1052035
 examples/test_local_function.lua|58efc49b9065ebb487bb1b590f94ef8b|267
 examples/unpack_global.lua|8d7a943784d57e18fc51251229a3e20d|14

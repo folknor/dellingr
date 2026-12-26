@@ -240,6 +240,22 @@ xxhash = "ff951de3da9361cdfab187fe94de8d7d"
 file = "bench/queue.lua"
 xxhash = "b02dfb55c808e62f08a1311046988351"
 
+[data.workloads.bench.unary_math]
+file = "bench/unary_math.lua"
+xxhash = "81e283c5a54c28bfb88a49b07d188fb0"
+
+[data.workloads.bench.raw_move]
+file = "bench/raw_move.lua"
+xxhash = "54dee6d01f178b25d8ab91771abffff1"
+
+[data.workloads.bench.raw_shift]
+file = "bench/raw_shift.lua"
+xxhash = "2b723f3be5057e6b0faa282556a13900"
+
+[data.workloads.bench.string_sort]
+file = "bench/string_sort.lua"
+xxhash = "af7483844e2c758839be0119359b610b"
+
 [data.workloads.bench.sort]
 file = "bench/sort.lua"
 xxhash = "3186097866519fa8829611bd9b74512b"
@@ -550,6 +566,22 @@ xxhash = "30b3541ea3934620dec10059be53db3b"
 file = "examples/tables/queue.lua"
 xxhash = "0a3e2b4117a7ba5dfbb360c72feba99f"
 
+[data.workloads.hotpath.unary_math]
+file = "examples/numerics/unary_math.lua"
+xxhash = "71d606b8e5611c6a22ba8f812de77ba9"
+
+[data.workloads.hotpath.raw_move]
+file = "examples/tables/raw_move.lua"
+xxhash = "4dd66ece273140910b00e53cc4183bd0"
+
+[data.workloads.hotpath.raw_shift]
+file = "examples/tables/raw_shift.lua"
+xxhash = "4eec010526ac2d296701838211c13bff"
+
+[data.workloads.hotpath.string_sort]
+file = "examples/tables/string_sort.lua"
+xxhash = "f12521e595a7146c824ffaaefbb5d03a"
+
 [data.workloads.hotpath.sort]
 file = "examples/tables/sort.lua"
 xxhash = "bf77465635b1c608fdd83f7614de9bff"
@@ -827,8 +859,8 @@ xxhash = "63c1b2d8c9867088843a7ed9918a91f2"
 
 [data.scenarios.bench.records_v2]
 file = "bench/host/records_v2.lua"
-count = 12800000
-xxhash = "8c600a0c4960ebac5345110e1553cda9"
+count = 19584000
+xxhash = "7a5b28e3e8d70959ea70b9759f89628f"
 
 [data.scenarios.bench.state_new_v2]
 file = "bench/host/state_new_v2.lua"
@@ -857,8 +889,8 @@ xxhash = "8af644a1530684555301665556a03f6a"
 
 [data.scenarios.hotpath.records_v2]
 file = "bench/host/small/records_v2.lua"
-count = 64000
-xxhash = "ae408151e1e2afe2a4f961ce1cb52da5"
+count = 32000
+xxhash = "392e82c20af49b32d6984b10031c064e"
 
 [data.scenarios.hotpath.state_new_v2]
 file = "bench/host/small/state_new_v2.lua"

@@ -1,7 +1,7 @@
 -- Harness scenario: records_v2
 -- One typed call per entity. The Rust callback reads eight fields in one
 -- batch, increments x in place and returns the sum before the write.
-count = 12800000
+count = 19584000
 local entities = {}
 for i = 1, 64 do
     entities[i] = {x = i, y = i * 2, vx = 1, vy = -1, hp = 100,

@@ -17,6 +17,72 @@ an embedder most likely builds dellingr under. See reference/native-calls.md
 "Native stack frames and cycles" below tracks the largest measured cycle
 across both profiles.
 
+## Unary math and raw table operations, 2026-12-26
+
+On bygg, release, `brokkr bench wall` with two `--commit` builds and three
+interleaved rounds per workload and meter, one launch per cell. The
+`unary_math` pair is f6e87cf to 2392533 (invocation eb915219). All three
+table pairs are 0b48ebb to 383e208 (c035463f). The probes use local aliases
+for floor and sqrt in a while loop, overlapping 256-element moves in both
+directions, insertion and removal at position two in a seven-element array,
+and default sorting of 2,000 strings. No comparator, proxy, iterator or
+failing call runs in these kernels.
+
+Medians in ms, parent to child. WARM excludes the standalone footer.
+Both wall and WARM were slower in all three pairs in every row. One finite
+move WARM pair was 21.5% slower, the other two 7.4% and 7.9%. Five more
+launches of the same child binary per meter give the control median and
+range for the whole process.
+
+| Workload | Meter | Wall | WARM | Control wall (min to max) |
+|---|---|---:|---:|---:|
+| unary_math | count | 679.7 to 759.1 | 265.5 to 296.1 | 758.5 (754.8 to 774.6) |
+| unary_math | finite | 681.2 to 757.6 | 266.1 to 296.1 | 761.2 (756.8 to 773.1) |
+| raw_move | count | 759.8 to 810.9 | 297.3 to 317.4 | 815.6 (814.1 to 830.0) |
+| raw_move | finite | 757.9 to 819.6 | 296.8 to 321.0 | 811.3 (807.9 to 817.6) |
+| raw_shift | count | 763.4 to 856.3 | 299.1 to 337.1 | 861.1 (852.6 to 869.0) |
+| raw_shift | finite | 765.9 to 882.2 | 299.9 to 349.8 | 875.4 (872.1 to 881.4) |
+| string_sort | count | 647.4 to 1344.2 | 248.1 to 526.6 | 1344.6 (1339.3 to 1345.6) |
+| string_sort | finite | 655.8 to 1346.7 | 250.8 to 526.8 | 1346.0 (1343.6 to 1351.2) |
+
+The same commit pairs on bygg, release, with `brokkr bench layout`
+(invocations cbf4f380 and 3d49ad7d), three interleaved rounds per recipe
+and meter. Each cell gives parent/child median wall in ms. All 120 pairs
+were slower on the child, including all WARM comparisons.
+
+| Workload | Meter | none | f5 | f6 | l64 | f6l64 |
+|---|---|---:|---:|---:|---:|---:|
+| unary_math | count | 679.5/755.9 | 682.1/759.7 | 683.1/753.5 | 674.8/743.3 | 677.4/763.3 |
+| unary_math | finite | 678.1/755.5 | 684.1/766.4 | 680.1/752.7 | 678.5/747.4 | 675.1/755.7 |
+| raw_move | count | 759.0/809.9 | 764.4/816.5 | 762.9/816.1 | 760.3/814.3 | 755.0/812.2 |
+| raw_shift | count | 774.6/829.7 | 738.9/877.7 | 774.0/877.9 | 760.9/857.3 | 735.7/840.8 |
+| string_sort | count | 639.6/1339.1 | 647.8/1342.3 | 653.7/1407.6 | 644.2/1340.9 | 660.4/1333.9 |
+| raw_move | finite | 757.2/822.5 | 764.9/820.9 | 766.2/814.2 | 761.5/809.7 | 754.8/812.2 |
+| raw_shift | finite | 775.2/840.4 | 736.4/889.9 | 737.3/877.8 | 757.2/874.8 | 736.8/842.7 |
+| string_sort | finite | 648.0/1341.1 | 645.6/1339.9 | 656.7/1337.3 | 656.0/1345.1 | 653.4/1348.2 |
+
+The direction held across all tested layouts. The size varied, especially
+for short shifts. These comparisons measure the combined changes at each
+revision. Neither the focused scripts nor the recipes separate changes in
+shared callers, code generation or storage from the new leaf dispatch,
+write accounting and key lookup.
+
+## Record batch calibration, 2026-12-26
+
+On bygg, 19bc56b, release, explicit count meter, uninstrumented
+`records_v2`. Each count is a multiple of 64 so every entity receives
+the same number of updates. The targets were about 3 seconds of host work
+and 5 ms for the profiling input. These are independent calibration runs
+at different counts. WARM covers the update loop and excludes setup and
+verification. Brokkr stores the pilots too, under the old file hashes.
+
+| Bench | Count | Launches | Median wall (ms) | Median WARM (ms) | WARM range (ms) | Run |
+|---|---:|---:|---:|---:|---:|---|
+| host | 12,800,000 | 3 | 1964.138 | 1962.236 | 1933.822 to 1985.743 | e7f0fcf0 |
+| host | 19,584,000 | 3 | 2900.987 | 2898.923 | 2893.701 to 2904.936 | 6fc73e48 |
+| host_kernel | 64,000 | 5 | 11.598 | 10.037 | 9.090 to 10.106 | 4ae62b36 |
+| host_kernel | 32,000 | 5 | 6.214 | 4.727 | 4.502 to 4.810 | c688bbb2 |
+
 ## Alternate field positions per site, 2026-12-01
 
 `calls/entity_tick` runs one canonical tick over four classes whose
@@ -1826,6 +1892,7 @@ host and compiler, so its row does not compare with the one above it); the
 | bygg, `rustc` of 2026-11-18: the capture slice selected once per activation, on top of a1b9172 (a1b9172 itself measured 16576 / 3216 / 3184) | 16544 | 3232 | 3200 |
 | bygg, same `rustc`: callback `gsub` holds no matcher state, on top of e1ed482 (e1ed482 itself measured 3216 / 3200 in release; dev not re-measured); the dev maximum is now `callable_rust` | 14160 | 1776 | 1712 |
 | bygg, same `rustc`: fixed opcode charges through one helper outlined in dev, on top of 83a1132 (83a1132 itself measured 14128 / 1776 / 1712) | 12048 | 1776 | 1712 |
+| bygg, `rustc` of 2026-12-04, 19bc56b. Dev peaks at `tail_callable_sort`, release at `gsub_pattern_function` and `gsub_pattern_captures` | 10832 | 1968 | 1904 |
 
 ### 2026-11-25: fixed charges out of the dev dispatch frame
 
