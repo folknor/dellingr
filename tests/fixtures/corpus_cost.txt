@@ -109,6 +109,7 @@ examples/tables/alive_update.lua|e10823264c4551a72d6c8c32764ae278|2712675
 examples/tables/column_key.lua|0201e96abe255a8931d80fff77ee9626|7879970
 examples/tables/deep_stack.lua|dc5dc7e1d88b81db121a650647df800a|468947
 examples/tables/fill.lua|79bb664bac707da02ad807c7e4f71f39|3287528
+examples/tables/group_sort.lua|be9728ab1a9dc96be8b402d32e09e5e1|28010
 examples/tables/ipairs_store.lua|b0f2305cd2412181deb28058d4056dc6|4013911
 examples/tables/key_sweep.lua|7221c87ea2e3167b3c095fe047770024|7879970
 examples/tables/metamethod_sequence.lua|61159dd099badf6846209df171c4c4b4|226

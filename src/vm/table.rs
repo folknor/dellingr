@@ -413,6 +413,7 @@ impl Iterator for LiveHashEntries<'_> {
                 len,
                 index,
             } => {
+                // bounded: the cursor advances through at most INLINE_CAPACITY slots.
                 while *index < *len {
                     let current = *index;
                     *index += 1;
@@ -424,6 +425,7 @@ impl Iterator for LiveHashEntries<'_> {
                 None
             }
             LiveHashEntries::Map { entries, index } => {
+                // bounded: each step consumes one remaining hash slot.
                 for (key, value) in entries.by_ref() {
                     let current = *index;
                     *index += 1;
@@ -1034,6 +1036,7 @@ impl Table {
             TableStorage::Inline { entries, len } => {
                 debug_assert!((*len as usize) <= INLINE_CAPACITY);
                 let mut dead_count = 0;
+                // bounded: at most INLINE_CAPACITY slots.
                 for (position, (key, value)) in entries.iter().take(*len as usize).enumerate() {
                     debug_assert!(
                         entries[..position]
@@ -1067,6 +1070,7 @@ impl Table {
                     "the hash index must hold every real key at its own slot and nothing else"
                 );
                 let mut dead_count = 0;
+                // bounded: the full debug walk stops at TABLE_DEBUG_FULL_WALK_LIMIT slots.
                 for (key, value) in map.slots() {
                     if value.is_nil() {
                         dead_count += 1;
@@ -1132,11 +1136,13 @@ impl Table {
         // TABLE_DEBUG_FULL_WALK_LIMIT.
         match &self.storage {
             TableStorage::Inline { entries, .. } => {
+                // bounded: at most INLINE_CAPACITY slots.
                 for (key, _) in entries.iter().take(count) {
                     live(*key, &mut hasher);
                 }
             }
             TableStorage::Map(map, _) => {
+                // bounded: at most count slots of the witnessed map.
                 for (key, _) in map.slots().iter().take(count) {
                     if key.is_nil() {
                         1_u8.hash(&mut hasher);
@@ -1179,6 +1185,7 @@ impl Table {
         }
         match &self.storage {
             TableStorage::Inline { entries, len } => {
+                // bounded: at most INLINE_CAPACITY slots.
                 for (entry_key, entry_value) in entries.iter().take(*len as usize) {
                     if entry_key == key {
                         return *entry_value;
@@ -1208,6 +1215,7 @@ impl Table {
         }
         match &self.storage {
             TableStorage::Inline { entries, len } => {
+                // bounded: at most INLINE_CAPACITY slots.
                 for (idx, (entry_key, entry_value)) in
                     entries.iter().take(*len as usize).enumerate()
                 {
@@ -1821,6 +1829,7 @@ impl Table {
         array
             .try_reserve_exact(window_capacity)
             .map_err(|_| TableError::GrowthFailed)?;
+        // bounded: at most array_slots entries from the decoded snapshot.
         for (position, (key, value)) in entries.by_ref().take(array_slots).enumerate() {
             if !matches!(key.kind(), ValKind::Num(n) if array_index(n, vlen) == Some(base + position))
             {
@@ -1844,6 +1853,7 @@ impl Table {
         if is_map {
             let _ = entries.next();
         }
+        // bounded: one pass over the remaining decoded hash entries.
         for (key, value) in entries {
             let dead = value.is_nil();
             if !dead && (rebuilt.array_key(&key).is_some() || rebuilt.is_array_append_key(&key)) {
@@ -2065,6 +2075,7 @@ impl Table {
         // Invariant: lo == 0 or t[lo] is non-nil; t[hi] is nil (or hi == 0).
         let mut lo = 0;
         let mut hi = self.vlen;
+        // bounded: each step halves the remaining border search interval (rounded up).
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             if self.array_value(mid).is_nil() {
@@ -2180,6 +2191,7 @@ impl Table {
                     .take(*len as usize)
                     .position(|entry| entry.0 == key)
                 {
+                    // bounded: at most INLINE_CAPACITY slots.
                     for shift in index..*len as usize - 1 {
                         entries[shift] = std::mem::take(&mut entries[shift + 1]);
                     }
@@ -2261,6 +2273,7 @@ impl Table {
     /// Step the dead-prefix hint over at most `LEAD_CATCH_UP` nil slots.
     fn advance_lead(&mut self) {
         let end = (self.lead + LEAD_CATCH_UP).min(self.array.len());
+        // bounded: at most LEAD_CATCH_UP slots.
         while self.lead < end && self.array[self.lead].is_nil() {
             self.lead += 1;
         }
@@ -2318,6 +2331,7 @@ impl Table {
             return Ok(1);
         }
         let mut end = self.vlen + 1;
+        // bounded: end advances to MAX_ARRAY_LEN at most.
         while !self.get(&Val::num((end + 1) as f64)).is_nil() {
             if end == MAX_ARRAY_LEN {
                 return Err(TableError::GrowthFailed);
@@ -2558,7 +2572,7 @@ impl Table {
         // The caller has just appended, so the window ends at `vlen`.
         debug_assert_eq!(self.base + self.array.len(), self.vlen);
         let mut migrated = false;
-        // `hash_remove` decrements the counter for each migrated key, so the
+        // bounded: each migration decrements hash_migratable. The
         // run ends without a probe once the last migratable key has moved.
         while self.hash_migratable != 0 {
             let next = Val::num((self.vlen + 1) as f64);
@@ -2729,6 +2743,7 @@ impl Table {
             // INLINE_CAPACITY + 1 would guarantee a rehash almost immediately
             // for a growing table; start at 8 to skip that first rehash.
             let mut map = HashSlots::with_capacity((INLINE_CAPACITY + 1).next_power_of_two());
+            // bounded: at most INLINE_CAPACITY slots.
             for entry in entries.iter_mut().take(len as usize) {
                 let (k, v) = std::mem::take(entry);
                 let key = TableKey::from_prevalidated(k);
@@ -2761,6 +2776,7 @@ impl Table {
     fn set_slot_policy_tracked(&mut self, resident: &mut ResidentBytes, policy: SlotPolicy) {
         if let TableStorage::Inline { entries, len } = &mut self.storage {
             let mut map = HashSlots::with_capacity((INLINE_CAPACITY + 1).next_power_of_two());
+            // bounded: at most INLINE_CAPACITY slots.
             for (key, value) in entries.iter_mut().take(usize::from(*len)) {
                 let (key, value) = (std::mem::take(key), std::mem::take(value));
                 map.push_new(TableKey::from_prevalidated(key).value(), value);
@@ -2792,6 +2808,7 @@ impl Table {
         let removed = match &mut self.storage {
             TableStorage::Inline { entries, len } => {
                 let mut removed = None;
+                // bounded: at most INLINE_CAPACITY slots.
                 for (entry_key, entry_value) in entries.iter_mut().take(*len as usize) {
                     if entry_key == key {
                         let value = std::mem::replace(entry_value, Val::NIL);
@@ -2840,6 +2857,7 @@ impl Table {
                 let mut write = 0;
                 let mut packed: [(Val, Val); INLINE_CAPACITY] = Default::default();
                 let mut packed_slots = packed.iter_mut();
+                // bounded: at most INLINE_CAPACITY slots.
                 for entry in entries.iter_mut().take(*len as usize) {
                     let entry = std::mem::take(entry);
                     if !entry.1.is_nil() {
@@ -2903,6 +2921,7 @@ impl Table {
         values: &[Val],
     ) -> std::result::Result<(), TableError> {
         let mut reserved = false;
+        // bounded: one write per value in the supplied batch.
         for (at, &value) in values.iter().enumerate() {
             let key = first + at;
             if key == self.vlen + 1
@@ -3155,6 +3174,7 @@ impl Table {
         resident: &mut ResidentBytes,
         values: &[Val],
     ) -> std::result::Result<(), TableError> {
+        // bounded: one write per element in the sorted slice.
         for (i, &v) in values.iter().enumerate() {
             self.insert_tracked(resident, Val::num((i + 1) as f64), v)?;
         }
@@ -3174,6 +3194,7 @@ impl Table {
     pub(super) fn permute_strings(&mut self, keys: &mut [(u32, u32)]) {
         debug_assert_eq!(self.base, 0, "the string prefix starts the window");
         let slots = &mut self.array[..keys.len()];
+        // bounded: one cycle start per sort key, including fixed points.
         for start in 0..keys.len() {
             let first = slots[start];
             let mut dest = start;
@@ -3395,11 +3416,13 @@ impl Table {
         // collection pacing answers: resident table and string bytes count
         // toward the automatic threshold (`docs/limits.md`, "Garbage
         // collection policy").
+        // bounded: one scan of the stored array suffix.
         for value in &self.array[self.lead..] {
             value.mark_reachable(heap, worklist);
         }
         match &self.storage {
             TableStorage::Inline { entries, len } => {
+                // bounded: at most INLINE_CAPACITY slots.
                 for (key, value) in entries.iter().take(*len as usize) {
                     key.mark_reachable(heap, worklist);
                     value.mark_reachable(heap, worklist);
@@ -3408,6 +3431,7 @@ impl Table {
             TableStorage::Map(map, _) => {
                 // A vacant slot's nil key and value mark nothing. A pinned
                 // nil field still owns its name as a possible `next` control.
+                // bounded: one scan of the allocated hash slots.
                 for (key, value) in map.slots() {
                     key.mark_reachable(heap, worklist);
                     value.mark_reachable(heap, worklist);
@@ -3608,6 +3632,7 @@ impl TableEditor<'_> {
             table.insert_tracked(self.resident, Val::num(to as f64), last)?;
             let stored = (to - (count - 1)).max(table.base + 1)..to;
             debug_assert!(stored.len() <= table.array.len());
+            // bounded: the clipped copy range fits the stored window.
             for key in stored.rev() {
                 let value = table.array_value(key - 1);
                 table.write_window(key - table.base - 1, value);
@@ -3623,6 +3648,7 @@ impl TableEditor<'_> {
             }
             let stored = to.max(edge + 1)..end;
             debug_assert!(stored.len() <= table.array.len());
+            // bounded: the clipped copy range fits the stored window.
             for key in stored {
                 let value = table.array_value(key + 1);
                 table.write_window(key - table.base - 1, value);

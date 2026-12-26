@@ -17,7 +17,8 @@ the scoped files, outside test code, must either
   it polls instead, such as a callee that polls per step).
 
 Scope: the standard library, the pattern matcher, the dispatch leaves
-under src/vm/leaf.rs, the table operations under src/vm/table_ops.rs and
+under src/vm/leaf.rs, table storage and operations under src/vm/table.rs
+and src/vm/table_ops.rs,
 the `math.random` sampler under src/vm/rng.rs, and numeric regions
 under src/vm/numeric_loop.rs. Iteration
 through closures (`for_each`, `fold`, `map`) is not a loop here and is not
@@ -36,6 +37,7 @@ SCOPE_FILES = (
     "src/vm/leaf.rs",
     "src/vm/numeric_loop.rs",
     "src/vm/rng.rs",
+    "src/vm/table.rs",
     "src/vm/table_ops.rs",
 )
 
