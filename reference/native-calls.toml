@@ -458,7 +458,7 @@ excluded = "the number backend compares f64 keys and cannot re-enter Lua"
 
 [[edge]]
 id = "table_sort_default->table_sort_heap:strings"
-excluded = "the string backend compares cached prefix words and borrowed bytes and cannot re-enter Lua"
+excluded = "the string backend compares borrowed byte slices and cannot re-enter Lua"
 
 [[edge]]
 id = "table_sort_values->table_sort_heap"

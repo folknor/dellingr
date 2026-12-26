@@ -172,32 +172,21 @@ impl HeapSortOps for NumSortOps<'_> {
     }
 }
 
-/// Cache an ordered string prefix and the source slot in the space of
-/// one Val. A prefix can include a group rank before the varying bytes.
-/// Zero padding can produce a tie with a longer key containing NUL. Always
-/// break ties on the original bytes, never on the source slot.
-struct StrSortOps<'s> {
+/// Resolve each string once. Even when many names share a long prefix,
+/// comparisons need no arena lookup. Carry the original value through
+/// swaps so writeback needs neither an index permutation nor interning.
+struct StrSortOps<'k, 's> {
     state: &'s State,
-    source: &'s [Val],
-    keys: &'s mut [(u32, u32)],
+    keys: &'k mut [(&'s [u8], Val)],
 }
 
-impl HeapSortOps for StrSortOps<'_> {
+impl HeapSortOps for StrSortOps<'_, '_> {
     fn heap_poll(&mut self) -> Result<()> {
         self.state.poll_interrupt()
     }
 
     fn heap_less(&mut self, a: usize, b: usize) -> Result<bool> {
-        let (left, i) = self.keys[a];
-        let (right, j) = self.keys[b];
-        if left != right {
-            return Ok(left < right);
-        }
-        let bytes = |v: Val| {
-            v.as_string(&self.state.heap)
-                .expect("the sort range contains only strings")
-        };
-        Ok(bytes(self.source[i as usize]) < bytes(self.source[j as usize]))
+        Ok(self.keys[a].0 < self.keys[b].0)
     }
 
     fn heap_swap(&mut self, a: usize, b: usize) -> Result<()> {
@@ -1370,80 +1359,6 @@ impl State {
         )
     }
 
-    /// Four identical leading bytes force every comparison through both
-    /// arena lookups. Skip only bytes shared by the entire range, so a
-    /// difference in the cached word still decides lexicographic order.
-    /// Stop looking as soon as the first word can distinguish any keys.
-    fn string_sort_offset(&self, source: &[Val]) -> Result<usize> {
-        let bytes = |v: Val| v.as_string(&self.heap).expect("verified string range");
-        let mut common = bytes(source[0]);
-        for &value in &source[1..] {
-            if common.len() < 4 {
-                return Ok(0);
-            }
-            self.poll_interrupt()?;
-            if value == source[0] {
-                continue;
-            }
-            let other = bytes(value);
-            if !other.starts_with(common) {
-                let len = common.iter().zip(other).take_while(|(a, b)| a == b).count();
-                common = &common[..len];
-            }
-        }
-        Ok(if common.len() < 4 { 0 } else { common.len() })
-    }
-
-    /// When only a handful of cached words occur, most comparisons
-    /// would still fetch both strings. Replace each word with its rank
-    /// and three bytes after the common prefix of that rank. Distinct
-    /// words already order their groups, even with zero padding.
-    fn refine_string_keys(&self, source: &[Val], keys: &mut [(u32, u32)]) -> Result<()> {
-        // Bound scratch space and the cost of finding groups on diverse
-        // keys. A ninth word leaves all keys unchanged. This also means
-        // that nine long name prefixes still tie within each group.
-        let mut groups: [(u32, &[u8]); 8] = [(0, &[]); 8];
-        let mut count = 0;
-        for (&(word, _), &value) in keys.iter().zip(source) {
-            self.poll_interrupt()?;
-            let bytes = value.as_string(&self.heap).expect("verified string range");
-            match groups[..count].binary_search_by_key(&word, |g| g.0) {
-                Ok(i) => {
-                    let common = groups[i].1;
-                    if !bytes.starts_with(common) {
-                        let n = common.iter().zip(bytes).take_while(|(a, b)| a == b).count();
-                        groups[i].1 = &common[..n];
-                    }
-                }
-                Err(i) => {
-                    if count == groups.len() {
-                        return Ok(());
-                    }
-                    groups.copy_within(i..count, i + 1);
-                    groups[i] = (word, bytes);
-                    count += 1;
-                }
-            }
-        }
-        let grouped_word = |word: &u32, value: Val| {
-            let rank = groups[..count]
-                .binary_search_by_key(word, |g| g.0)
-                .expect("each cached word has a group");
-            let bytes = value.as_string(&self.heap).expect("verified string range");
-            let suffix = &bytes[groups[rank].1.len()..];
-            let mut prefix = [0; 4];
-            prefix[0] = u8::try_from(rank).expect("at most eight groups");
-            let len = suffix.len().min(3);
-            prefix[1..1 + len].copy_from_slice(&suffix[..len]);
-            u32::from_be_bytes(prefix)
-        };
-        for ((word, _), &value) in keys.iter_mut().zip(source) {
-            self.poll_interrupt()?;
-            *word = grouped_word(word, value);
-        }
-        Ok(())
-    }
-
     /// The raw sort with no comparator. A range that is all numbers or all
     /// strings sorts on its keys alone (`NumSortOps`, `StrSortOps`); any
     /// other range runs the generic backend, which raises the comparison
@@ -1455,39 +1370,6 @@ impl State {
     /// stays unchanged until all comparisons and interrupt polls succeed.
     fn table_sort_default(&mut self, ptr: super::object::TablePtr, n: usize) -> Result<()> {
         if n < 2 {
-            return Ok(());
-        }
-        if let Some(source) = self.heap.table(ptr).string_prefix(n) {
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(n)
-                .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
-            let offset = self.string_sort_offset(source)?;
-            keys.extend(source.iter().enumerate().map(|(i, value)| {
-                let bytes = value.as_string(&self.heap).expect("verified string range");
-                let bytes = &bytes[offset..];
-                let mut prefix = [0; 4];
-                let len = bytes.len().min(prefix.len());
-                prefix[..len].copy_from_slice(&bytes[..len]);
-                (
-                    u32::from_be_bytes(prefix),
-                    u32::try_from(i).expect("sort length fits i32"),
-                )
-            }));
-            if n > 8 {
-                self.refine_string_keys(source, &mut keys)?;
-            }
-            crate::native_call!(
-                "table_sort_default->table_sort_heap:strings",
-                table_sort_heap(
-                    &mut StrSortOps {
-                        state: self,
-                        source,
-                        keys: &mut keys
-                    },
-                    n
-                )
-            )?;
-            self.heap.as_table(ptr).permute_strings(&mut keys);
             return Ok(());
         }
         let mut values = self.heap.table(ptr).get_array()?;
@@ -1502,6 +1384,44 @@ impl State {
                     n
                 )
             )?;
+        } else if values.iter().all(|v| v.is_string()) {
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(n)
+                .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
+            let bytes = |v: Val| v.as_string(&self.heap).expect("verified string range");
+            let mut common = bytes(values[0]);
+            keys.push((common, values[0]));
+            for &value in &values[1..] {
+                self.poll_interrupt()?;
+                let key = bytes(value);
+                if !common.is_empty() && value != values[0] && !key.starts_with(common) {
+                    let len = common.iter().zip(key).take_while(|(a, b)| a == b).count();
+                    common = &common[..len];
+                }
+                keys.push((key, value));
+            }
+            // Removing the same bytes from every key preserves byte order,
+            // including shorter strings and embedded NULs.
+            if !common.is_empty() {
+                for (key, _) in &mut keys {
+                    self.poll_interrupt()?;
+                    *key = &key[common.len()..];
+                }
+            }
+            crate::native_call!(
+                "table_sort_default->table_sort_heap:strings",
+                table_sort_heap(
+                    &mut StrSortOps {
+                        state: self,
+                        keys: &mut keys
+                    },
+                    n
+                )
+            )?;
+            // bounded: one value per key in the admitted sort range.
+            for (slot, (_, value)) in values.iter_mut().zip(keys) {
+                *slot = value;
+            }
         } else {
             crate::native_call!(
                 "table_sort_default->table_sort_values",
@@ -1872,34 +1792,24 @@ mod sort_root_tests {
     }
 
     #[test]
-    fn cached_string_words_skip_only_shared_bytes() {
+    fn resolved_strings_skip_only_shared_bytes() {
         let mut state = State::new();
         // The strings are unrooted until `default_order` stores them.
         state.gc_disable_auto();
-        for (texts, offset) in [
-            (["abcdefgh2", "abcdefgh1", "abcdz", "abcd", "abcd\0"], 4),
-            (
-                [
-                    "abcdefgh2",
-                    "abcdefgh1",
-                    "abcdefgh",
-                    "abcdefgh\0",
-                    "abcdefgh1",
-                ],
-                8,
-            ),
-            (["abcdefgh2", "abcdefgh1", "abc", "", "abcde"], 0),
-            (["same"; 5], 4),
+        for texts in [
+            ["abcdefgh2", "abcdefgh1", "abcdz", "abcd", "abcd\0"],
+            ["abcdefgh2", "abcdefgh1", "abcdefgh", "abcdefgh\0", "abcdefgh1"],
+            ["abcdefgh2", "abcdefgh1", "abc", "", "abcde"],
+            ["same"; 5],
         ] {
             let values = texts.map(|text| state.alloc_string(text).unwrap());
-            assert_eq!(state.string_sort_offset(&values).unwrap(), offset);
             let expected = generic_order(&mut state, &values);
             assert_eq!(default_order(&mut state, &values), expected);
         }
     }
 
     #[test]
-    fn grouped_string_words_keep_group_order_and_break_padded_ties() {
+    fn grouped_strings_keep_byte_order_with_embedded_nuls() {
         let mut state = State::new();
         state.gc_disable_auto();
         let texts = [
@@ -1915,7 +1825,7 @@ mod sort_root_tests {
             "enemy_",
             "player_",
         ];
-        for prefix in ["", "common"] {
+        for prefix in ["", "common", "common\0prefix"] {
             let values = texts.map(|s| state.alloc_string(format!("{prefix}{s}")).unwrap());
             let expected = generic_order(&mut state, &values);
             assert_eq!(default_order(&mut state, &values), expected);
