@@ -115,6 +115,7 @@ examples/tables/metamethod_sequence.lua|61159dd099badf6846209df171c4c4b4|226
 examples/tables/mixed.lua|6e1fda379524dfc494ccfb5ea41cb501|4196659
 examples/tables/numeric_index.lua|9ab22bb480ade0beb44f3b314555ac85|5040255
 examples/tables/object_fields.lua|30b3541ea3934620dec10059be53db3b|1954540
+examples/tables/prefix_sort.lua|a873de0191052105ad0b3bbbeeea3836|26010
 examples/tables/queue.lua|0a3e2b4117a7ba5dfbb360c72feba99f|505909
 examples/tables/raw_move.lua|4dd66ece273140910b00e53cc4183bd0|66186
 examples/tables/raw_shift.lua|4eec010526ac2d296701838211c13bff|160015

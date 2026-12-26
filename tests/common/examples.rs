@@ -122,6 +122,7 @@ examples! {
     tables_mixed: "examples/tables/mixed.lua",
     tables_numeric_index: "examples/tables/numeric_index.lua",
     tables_object_fields: "examples/tables/object_fields.lua",
+    tables_prefix_sort: "examples/tables/prefix_sort.lua",
     tables_queue: "examples/tables/queue.lua",
     tables_raw_move: "examples/tables/raw_move.lua",
     tables_raw_shift: "examples/tables/raw_shift.lua",

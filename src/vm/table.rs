@@ -3165,8 +3165,7 @@ impl Table {
 
     /// A trimmed prefix starts with nil and must take the generic path.
     pub(super) fn string_prefix(&self, n: usize) -> Option<&[Val]> {
-        (self.base == 0 && self.array[..n].iter().all(|v| v.is_string()))
-            .then(|| &self.array[..n])
+        (self.base == 0 && self.array[..n].iter().all(|v| v.is_string())).then(|| &self.array[..n])
     }
 
     /// Each key names the source slot for its destination. Finish each

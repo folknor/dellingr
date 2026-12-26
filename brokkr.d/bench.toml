@@ -252,6 +252,10 @@ xxhash = "54dee6d01f178b25d8ab91771abffff1"
 file = "bench/raw_shift.lua"
 xxhash = "2b723f3be5057e6b0faa282556a13900"
 
+[data.workloads.bench.prefix_sort]
+file = "bench/prefix_sort.lua"
+xxhash = "ad1c2bc33d35335940ff0b144493c725"
+
 [data.workloads.bench.string_sort]
 file = "bench/string_sort.lua"
 xxhash = "af7483844e2c758839be0119359b610b"
@@ -577,6 +581,10 @@ xxhash = "4dd66ece273140910b00e53cc4183bd0"
 [data.workloads.hotpath.raw_shift]
 file = "examples/tables/raw_shift.lua"
 xxhash = "4eec010526ac2d296701838211c13bff"
+
+[data.workloads.hotpath.prefix_sort]
+file = "examples/tables/prefix_sort.lua"
+xxhash = "a873de0191052105ad0b3bbbeeea3836"
 
 [data.workloads.hotpath.string_sort]
 file = "examples/tables/string_sort.lua"

@@ -240,7 +240,7 @@ marker, which is the quickest way to see what a change touched.
 
 ## Current native bytes per level
 
-At 19bc56b on bygg (x86-64 Linux), `brokkr test native_bytes_per_level`
+At 5b1fc19 on bygg (x86-64 Linux), `brokkr test native_bytes_per_level`
 measured all 62 scenarios and both chain steps with
 `rustc 1.102.0-nightly (61893d563 2026-12-04)` and the host's global Cargo
 configuration. The dev sweeps include `bench-harness` and agree with and
@@ -294,14 +294,14 @@ separately.
 | `print` | 9520 | 1408 | 1408 |
 | `format` | 10608 | 1488 | 1456 |
 | `error_tostring` | 9680 | 1536 | 1536 |
-| `sort_comparator` | 10496 | 1472 | 1456 |
-| `sort_comparator_right` | 10496 | 1472 | 1456 |
-| `sort_comparator_sortdown` | 10496 | 1472 | 1456 |
-| `callable_rust` | 10704 | 1568 | 1552 |
+| `sort_comparator` | 10288 | 1504 | 1488 |
+| `sort_comparator_right` | 10288 | 1504 | 1488 |
+| `sort_comparator_sortdown` | 10288 | 1504 | 1488 |
+| `callable_rust` | 10496 | 1600 | 1584 |
 | `tail_rust` | 8880 | 1024 | 1024 |
 | `tail_callable_rust` | 9088 | 1120 | 1120 |
-| `tail_sort` | 10624 | 1456 | 1440 |
-| `tail_callable_sort` | 10832 | 1552 | 1536 |
+| `tail_sort` | 10416 | 1488 | 1472 |
+| `tail_callable_sort` | 10624 | 1584 | 1568 |
 | `sort_metamethods_comparator` | 10256 | 1600 | 1600 |
 | `sort_metamethods_length` | 8752 | 1232 | 1232 |
 | `sort_metamethods_read` | 9776 | 1312 | 1312 |
@@ -317,8 +317,8 @@ separately.
 | `remove_clear` | 9072 | 1136 | 1136 |
 | `concat_length` | 9568 | 1280 | 1280 |
 | `concat_read` | 9680 | 1200 | 1200 |
-| `move_read` | 9248 | 1248 | 1104 |
-| `move_write` | 9232 | 1104 | 1104 |
+| `move_read` | 9296 | 1248 | 1104 |
+| `move_write` | 9280 | 1104 | 1104 |
 | `unpack_length` | 8928 | 1168 | 1168 |
 | `unpack_read` | 9040 | 1088 | 1088 |
 | `gsub_empty_function` | 9984 | 1792 | 1792 |

@@ -518,11 +518,11 @@ toolchain they were measured under, are the table in
 [the native-call reference](../reference/native-calls.md#current-native-bytes-per-level);
 the history of earlier figures is in
 [the performance record](../reference/performance.md#native-stack-frames-and-cycles).
-At 19bc56b on bygg, the largest dev cycle (`tail_callable_sort`) took
-10,832 bytes with or without snapshots. The two largest release cycles
+At 5b1fc19 on bygg, the largest dev cycle (`tail_callable_sort`) took
+10,624 bytes with or without snapshots. The two largest release cycles
 (`gsub_pattern_function` and `gsub_pattern_captures`) took 1,968 bytes
 without snapshots and 1,904 with them. Across 150 levels that gives
-1,624,800 recurring bytes in dev and at most 295,200 in release. Both
+1,593,600 recurring bytes in dev and at most 295,200 in release. Both
 chain steps measured zero. Run the probe again for a different build.
 
 `MAX_NATIVE_CALL_DEPTH` times the largest measured cycle estimates the
