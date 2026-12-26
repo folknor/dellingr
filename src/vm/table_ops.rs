@@ -813,6 +813,8 @@ impl State {
     /// Both leaves and callbacks use this plan. A clipped run contains
     /// only copies. A full run includes the final store or clear. Storage
     /// can refuse midway, so settle multi-write runs only on return.
+    /// Leaves and callbacks know the direction. Inline to specialize the storage call.
+    #[inline(always)]
     pub(super) fn raw_shift(
         &mut self,
         ptr: super::object::TablePtr,
