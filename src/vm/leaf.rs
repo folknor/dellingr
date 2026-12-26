@@ -186,10 +186,11 @@ impl State {
         }
     }
 
+    #[inline(always)]
     fn leaf_math(&mut self, idx: usize, n: usize, op: math::Operation) -> Result<Option<u8>> {
         use math::Failure;
 
-        let (first, second) = match op.evaluate(self, n, Self::enter_leaf) {
+        let (first, second) = match op.evaluate_leaf(self, n, Self::enter_leaf) {
             Ok(numbers) => numbers,
             Err(Failure::Vm(error)) => return Err(error),
             Err(Failure::Number(_) | Failure::Integer(_) | Failure::Empty | Failure::Arity) => {

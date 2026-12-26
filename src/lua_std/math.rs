@@ -49,6 +49,22 @@ macro_rules! math_functions {
             $($op),+
         }
 
+        impl Operation {
+            // Dispatch once at the leaf boundary. Each arm gives the shared
+            // evaluator a constant operation, including its unary function.
+            #[inline(always)]
+            pub(crate) fn evaluate_leaf(
+                self,
+                state: &mut State,
+                n: usize,
+                admit: impl Fn(&mut State, Option<Charge>) -> Result<()>,
+            ) -> std::result::Result<(f64, Option<f64>), Failure> {
+                match self {
+                    $(Self::$op => Self::$op.evaluate(state, n, admit)),+
+                }
+            }
+        }
+
         pub(super) const MATH_FUNCTIONS: &[(&str, crate::RustFunc)] = &[
             $((concat!("math.", $name), |state| callback(state, Operation::$op, $name))),+
         ];
@@ -163,7 +179,8 @@ fn random_range(args: &[Val]) -> std::result::Result<Option<(i64, i64)>, Failure
 impl Operation {
     /// Both call windows end with the actual arguments. Validate before
     /// admission even at zero fuel, then compute before checking result slots.
-    pub(crate) fn evaluate(
+    #[inline(always)]
+    fn evaluate(
         self,
         state: &mut State,
         n: usize,
