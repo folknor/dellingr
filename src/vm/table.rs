@@ -3172,6 +3172,7 @@ impl Table {
     /// cycle with one saved value and mark visited slots as fixed points.
     /// No live slot becomes nil and no storage metadata changes.
     pub(super) fn permute_strings(&mut self, keys: &mut [(u32, u32)]) {
+        debug_assert_eq!(self.base, 0, "the string prefix starts the window");
         let slots = &mut self.array[..keys.len()];
         for start in 0..keys.len() {
             let first = slots[start];
@@ -3186,6 +3187,8 @@ impl Table {
             slots[dest] = first;
             keys[dest].1 = u32::try_from(dest).expect("sort length fits i32");
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Overwrites keys `1..=values.len()` with a permutation of the values

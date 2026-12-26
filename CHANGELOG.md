@@ -41,6 +41,9 @@ Saves from 0.8.x do not load: snapshot `FORMAT_VERSION` is 16.
 
 ### Changed
 
+- The default `table.sort` is about 30 percent faster on a mixed workload,
+  and faster still on strings that all share one long prefix. Order, cost and
+  errors are unchanged.
 - `Error::is_recoverable` is true for input that ends in `~`, or in a `.` or
   `..` where an expression or a vararg parameter is expected.
 - **Replay-visible (at the stack cap only):** `State::open_libs` needs two free

@@ -515,15 +515,12 @@ How `tests/native_stack.rs` validates it, on x86-64 Linux:
 
 The per-scenario recurring bytes per level, with the commit, host and
 toolchain they were measured under, are the table in
-[the native-call reference](../reference/native-calls.md#current-native-bytes-per-level);
-the history of earlier figures is in
+[the native-call reference](../reference/native-calls.md#current-native-bytes-per-level),
+which also says which cycles were the largest; the history of earlier
+figures is in
 [the performance record](../reference/performance.md#native-stack-frames-and-cycles).
-At 5b1fc19 on bygg, the largest dev cycle (`tail_callable_sort`) took
-10,624 bytes with or without snapshots. The two largest release cycles
-(`gsub_pattern_function` and `gsub_pattern_captures`) took 1,968 bytes
-without snapshots and 1,904 with them. Across 150 levels that gives
-1,593,600 recurring bytes in dev and at most 295,200 in release. Both
-chain steps measured zero. Run the probe again for a different build.
+Those figures describe the build they were measured on. Run the probe again
+for a different build.
 
 `MAX_NATIVE_CALL_DEPTH` times the largest measured cycle estimates the
 recurring stack of the listed scenarios (loosely, since a cycle of two native

@@ -17,6 +17,136 @@ an embedder most likely builds dellingr under. See reference/native-calls.md
 "Native stack frames and cycles" below tracks the largest measured cycle
 across both profiles.
 
+## Skipping shared string prefixes and rechecking heap leaves, 2026-12-26
+
+On bygg, release, three interleaved rounds with all arms built by
+`--commit`, one launch per cell. Each table gives medians in ms. Wins
+count faster rounds out of three for the first commit against each
+following commit in order. WARM is the repeated-call span from each
+sidecar. The standalone footer runs in SETUP. The plain wall run and the
+`none` recipe are separate samples.
+
+**Keep 61b6b4e.** On `prefix_sort` it won all 30 alignment pairs
+against each reference on both wall and WARM. Across the recipes and
+meters the wall medians fell 69.8% to 70.3% against 5b1fc19 and 37.8%
+to 39.3% against 0b48ebb. There is no remaining shared-prefix loss on
+this input. Finding the common bytes takes an extra pass, but avoids
+two source lookups on every comparison of distinct keys in this probe.
+
+The 2,000 keys have 1,767 distinct strings. On `prefix_sort` the scan
+skips 65 bytes, including the common s after the 64 added bytes. All
+distinct decimal suffixes then fit in four bytes. On `string_sort` the
+scan stops early and the four bytes include the s, giving just 716
+distinct cached words. This explains how the longer strings can sort
+faster. Equal cached words still require full comparisons. A prefix
+shared by only a subset of the range can still produce many ties.
+
+Short strings retained their win against 0b48ebb in all 30 alignment
+pairs, by 3.2% to 5.4% on recipe medians. Against 5b1fc19, short
+strings won 17 of 30 pairs, mixed sort 15 and proxy sort 20. All three
+changed direction across recipes, within 2% either way. The default
+proxy loss against 0b48ebb also changed sign across recipes.
+
+**The heap-leaf loss survived relinking.** On the default build 4a1c67f
+took 6.8% longer than 0b48ebb in count and 5.2% longer in finite, slower
+in all six wall and WARM pairs. Every alignment recipe gave a slower
+median, ranging from 1.9% to 9.8% in count and 3.2% to 10.1% in finite.
+The current build lost 29 of 30 wall pairs and 28 of 30 WARM pairs.
+This measures the combined changes since 0b48ebb. The earlier comparison
+of dc88f61 with 4646f1a isolates shift admission and includes a different
+mix of wins and losses. The historical gap cannot all be assigned to it.
+
+### Sort on bygg, 61b6b4e / 5b1fc19 / 0b48ebb
+
+Wall invocation 6d549a83, layout invocation ca48f6a9.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---:|---:|---:|
+| prefix_sort | count | wall | 551.0 / 1842.5 / 901.1 | 3 / 3 | 215.7 / 721.6 / 350.6 | 3 / 3 |
+| string_sort | count | wall | 620.3 / 622.6 / 649.8 | 2 / 3 | 242.5 / 243.1 / 248.0 | 2 / 3 |
+| sort | count | wall | 1114.1 / 1106.3 / 1612.5 | 1 / 3 | 434.9 / 431.3 / 628.1 | 1 / 3 |
+| sort_proxy | count | wall | 3091.9 / 3088.7 / 3036.2 | 1 / 0 | 1218.1 / 1207.8 / 1182.6 | 1 / 1 |
+| prefix_sort | finite | wall | 559.1 / 1880.5 / 907.0 | 3 / 3 | 218.1 / 734.4 / 354.4 | 3 / 3 |
+| string_sort | finite | wall | 627.9 / 628.1 / 668.9 | 3 / 3 | 245.3 / 244.4 / 252.6 | 1 / 3 |
+| sort | finite | wall | 1138.3 / 1130.5 / 1645.2 | 1 / 3 | 441.7 / 444.8 / 646.4 | 2 / 3 |
+| sort_proxy | finite | wall | 3045.3 / 3075.8 / 3018.9 | 2 / 0 | 1194.7 / 1202.5 / 1182.6 | 2 / 0 |
+| prefix_sort | count | f5 | 549.7 / 1844.2 / 902.5 | 3 / 3 | 214.4 / 721.5 / 352.0 | 3 / 3 |
+| string_sort | count | f5 | 619.1 / 619.2 / 648.6 | 2 / 3 | 242.0 / 241.7 / 248.2 | 1 / 3 |
+| sort | count | f5 | 1122.4 / 1115.5 / 1614.8 | 1 / 3 | 440.2 / 435.5 / 627.0 | 1 / 3 |
+| sort_proxy | count | f5 | 3026.9 / 3047.9 / 3054.9 | 3 / 3 | 1185.8 / 1194.7 / 1197.4 | 3 / 3 |
+| prefix_sort | finite | f5 | 549.0 / 1842.3 / 896.2 | 3 / 3 | 214.3 / 721.0 / 349.7 | 3 / 3 |
+| string_sort | finite | f5 | 622.8 / 620.7 / 649.1 | 1 / 3 | 243.2 / 244.2 / 248.4 | 1 / 3 |
+| sort | finite | f5 | 1138.7 / 1117.5 / 1629.1 | 1 / 3 | 445.3 / 437.4 / 632.3 | 1 / 3 |
+| sort_proxy | finite | f5 | 3034.3 / 3047.7 / 3051.1 | 3 / 3 | 1189.5 / 1194.6 / 1195.3 | 3 / 3 |
+| prefix_sort | count | f6 | 553.9 / 1843.4 / 890.7 | 3 / 3 | 216.3 / 721.5 / 347.8 | 3 / 3 |
+| string_sort | count | f6 | 622.8 / 619.5 / 644.7 | 1 / 3 | 243.3 / 241.4 / 246.8 | 1 / 3 |
+| sort | count | f6 | 1123.4 / 1122.2 / 1619.3 | 1 / 3 | 441.8 / 438.7 / 628.7 | 1 / 3 |
+| sort_proxy | count | f6 | 3044.0 / 3014.4 / 3018.3 | 0 / 0 | 1196.2 / 1185.8 / 1182.6 | 0 / 0 |
+| prefix_sort | finite | f6 | 551.0 / 1844.3 / 892.9 | 3 / 3 | 215.1 / 722.9 / 348.0 | 3 / 3 |
+| string_sort | finite | f6 | 620.5 / 621.4 / 653.2 | 2 / 3 | 242.0 / 242.8 / 253.6 | 2 / 3 |
+| sort | finite | f6 | 1126.9 / 1124.5 / 1618.6 | 1 / 3 | 438.9 / 438.5 / 628.5 | 1 / 3 |
+| sort_proxy | finite | f6 | 3049.1 / 3036.3 / 3017.8 | 0 / 0 | 1191.9 / 1186.9 / 1183.5 | 0 / 0 |
+| prefix_sort | count | f6l64 | 553.6 / 1836.4 / 900.9 | 3 / 3 | 216.2 / 719.2 / 351.5 | 3 / 3 |
+| string_sort | count | f6l64 | 630.3 / 627.7 / 651.3 | 1 / 3 | 245.9 / 245.8 / 249.2 | 1 / 3 |
+| sort | count | f6l64 | 1124.6 / 1118.2 / 1602.2 | 1 / 3 | 440.7 / 436.6 / 622.6 | 1 / 3 |
+| sort_proxy | count | f6l64 | 3038.5 / 3061.3 / 3037.4 | 3 / 1 | 1191.2 / 1199.9 / 1190.1 | 3 / 1 |
+| prefix_sort | finite | f6l64 | 550.1 / 1836.4 / 905.6 | 3 / 3 | 214.7 / 718.7 / 353.9 | 3 / 3 |
+| string_sort | finite | f6l64 | 620.0 / 625.9 / 655.6 | 3 / 3 | 242.3 / 246.1 / 252.3 | 3 / 3 |
+| sort | finite | f6l64 | 1129.9 / 1122.3 / 1597.8 | 1 / 3 | 442.3 / 441.7 / 621.1 | 1 / 3 |
+| sort_proxy | finite | f6l64 | 3020.2 / 3051.6 / 3037.6 | 3 / 3 | 1184.3 / 1198.1 / 1190.8 | 3 / 3 |
+| prefix_sort | count | l64 | 552.5 / 1837.6 / 893.9 | 3 / 3 | 215.7 / 719.1 / 348.6 | 3 / 3 |
+| string_sort | count | l64 | 620.3 / 617.8 / 655.7 | 1 / 3 | 242.3 / 241.3 / 251.5 | 1 / 3 |
+| sort | count | l64 | 1120.8 / 1125.0 / 1593.8 | 3 / 3 | 438.0 / 441.8 / 618.7 | 3 / 3 |
+| sort_proxy | count | l64 | 3048.0 / 3022.3 / 3044.4 | 0 / 1 | 1194.9 / 1184.7 / 1192.7 | 0 / 1 |
+| prefix_sort | finite | l64 | 551.6 / 1840.5 / 891.9 | 3 / 3 | 215.3 / 720.3 / 348.1 | 3 / 3 |
+| string_sort | finite | l64 | 620.2 / 626.2 / 648.9 | 2 / 3 | 242.3 / 244.1 / 248.7 | 3 / 3 |
+| sort | finite | l64 | 1125.9 / 1116.3 / 1593.9 | 1 / 3 | 438.7 / 435.9 / 620.7 | 1 / 3 |
+| sort_proxy | finite | l64 | 3013.5 / 3017.3 / 3063.2 | 2 / 3 | 1180.9 / 1180.1 / 1200.8 | 1 / 3 |
+| prefix_sort | count | none | 547.5 / 1841.3 / 893.4 | 3 / 3 | 213.7 / 721.4 / 348.7 | 3 / 3 |
+| string_sort | count | none | 622.8 / 631.4 / 657.7 | 3 / 3 | 243.3 / 246.5 / 253.7 | 3 / 3 |
+| sort | count | none | 1102.2 / 1106.8 / 1615.4 | 3 / 3 | 432.8 / 432.8 / 627.7 | 3 / 3 |
+| sort_proxy | count | none | 3027.7 / 3041.3 / 2999.2 | 3 / 0 | 1186.4 / 1192.7 / 1175.4 | 3 / 0 |
+| prefix_sort | finite | none | 550.9 / 1837.5 / 893.1 | 3 / 3 | 215.0 / 719.5 / 348.4 | 3 / 3 |
+| string_sort | finite | none | 622.2 / 618.4 / 648.2 | 1 / 3 | 243.2 / 241.4 / 249.7 | 1 / 3 |
+| sort | finite | none | 1099.0 / 1111.3 / 1622.3 | 2 / 3 | 429.0 / 437.1 / 629.5 | 3 / 3 |
+| sort_proxy | finite | none | 3053.9 / 3065.2 / 2994.3 | 3 / 1 | 1202.5 / 1201.5 / 1173.0 | 2 / 1 |
+
+### Heap leaves on bygg, 4a1c67f / 0b48ebb
+
+Wall invocation a09b541b, layout invocation 587eec2d.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---:|---:|---:|
+| heap_leaves | count | wall | 3421.0 / 3202.0 | 0 | 1344.1 / 1255.6 | 0 |
+| heap_leaves | finite | wall | 3382.5 / 3215.2 | 0 | 1326.9 / 1251.2 | 0 |
+| heap_leaves | count | f5 | 3455.8 / 3146.5 | 0 | 1348.3 / 1226.3 | 0 |
+| heap_leaves | finite | f5 | 3469.6 / 3152.7 | 0 | 1349.4 / 1230.9 | 0 |
+| heap_leaves | count | f6 | 3486.5 / 3212.3 | 0 | 1361.2 / 1259.8 | 0 |
+| heap_leaves | finite | f6 | 3533.1 / 3207.7 | 0 | 1387.1 / 1259.4 | 0 |
+| heap_leaves | count | f6l64 | 3348.1 / 3213.7 | 0 | 1307.1 / 1259.1 | 1 |
+| heap_leaves | finite | f6l64 | 3341.0 / 3236.4 | 0 | 1309.2 / 1275.3 | 0 |
+| heap_leaves | count | l64 | 3310.6 / 3247.5 | 0 | 1294.5 / 1277.9 | 0 |
+| heap_leaves | finite | l64 | 3376.4 / 3240.7 | 1 | 1320.5 / 1268.3 | 1 |
+| heap_leaves | count | none | 3350.0 / 3162.2 | 0 | 1315.1 / 1236.0 | 0 |
+| heap_leaves | finite | none | 3374.7 / 3197.1 | 0 | 1314.2 / 1253.9 | 0 |
+
+### Same-binary controls on bygg
+
+Five launches per workload and meter, median (minimum to maximum) in ms.
+
+| Commit | Workload | Meter | Wall | WARM | Run |
+|---|---|---|---:|---:|---|
+| 61b6b4e | prefix_sort | count | 551.7 (547.6 to 553.3) | 214.8 (213.4 to 216.2) | 90e7ebbb |
+| 61b6b4e | string_sort | count | 620.3 (616.6 to 629.6) | 242.2 (240.2 to 245.8) | ab32c17f |
+| 61b6b4e | sort | count | 1103.7 (1099.2 to 1107.5) | 429.2 (428.2 to 432.4) | c4d88b43 |
+| 61b6b4e | sort_proxy | count | 3050.4 (3027.1 to 3070.5) | 1199.3 (1186.5 to 1203.7) | 5b51e6c1 |
+| 61b6b4e | prefix_sort | finite | 552.0 (548.6 to 559.2) | 214.9 (213.9 to 216.8) | 0d94fac3 |
+| 61b6b4e | string_sort | finite | 620.4 (619.9 to 628.7) | 242.2 (241.9 to 245.6) | ba02e1d7 |
+| 61b6b4e | sort | finite | 1118.7 (1101.8 to 1128.4) | 438.3 (429.8 to 441.9) | 17f99a59 |
+| 61b6b4e | sort_proxy | finite | 3029.8 (3023.7 to 3072.9) | 1186.9 (1184.1 to 1204.7) | b351fff4 |
+| 4a1c67f | heap_leaves | count | 3341.9 (3327.8 to 3377.6) | 1311.5 (1301.3 to 1325.5) | a9dab9dc |
+| 4a1c67f | heap_leaves | finite | 3386.3 (3378.4 to 3426.9) | 1334.8 (1325.4 to 1366.0) | 20a80847 |
+
 ## Math and table candidate comparisons, 2026-12-26
 
 On bygg, release, three interleaved rounds with one launch per cell,

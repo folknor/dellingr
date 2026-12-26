@@ -1796,6 +1796,8 @@ mod sort_root_tests {
     #[test]
     fn cached_string_words_skip_only_shared_bytes() {
         let mut state = State::new();
+        // The strings are unrooted until `default_order` stores them.
+        state.gc_disable_auto();
         for (texts, offset) in [
             (["abcdefgh2", "abcdefgh1", "abcdz", "abcd", "abcd\0"], 4),
             (
@@ -1824,6 +1826,8 @@ mod sort_root_tests {
     #[test]
     fn specialized_default_sorts_match_the_generic_permutation() {
         let mut state = State::new();
+        // The strings are unrooted until `default_order` stores them.
+        state.gc_disable_auto();
         let mut seed: u64 = 7;
         let mut next = move || {
             seed = seed

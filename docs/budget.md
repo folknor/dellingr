@@ -360,7 +360,8 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   otherwise run without bound: pattern-matcher steps (a run of steps the
   matcher scans in one pass over the subject polls once), each stretch a plain
   substring search scans for the needle's first byte and each candidate it then
-  compares, heap-sort steps, `string.format` directives and `%%` escapes,
+  compares, heap-sort steps, each string the default sort checks for a shared
+  prefix, `string.format` directives and `%%` escapes,
   and the iterations of `table.concat`, `table.move`, the metamethod paths of `table.insert`,
   `table.remove` and `table.sort`, the empty-pattern `string.gsub`, and each
   rejected draw of an integer `math.random` (an interrupted draw leaves the
@@ -380,8 +381,8 @@ let mut state = State::builder().interrupt(stop.clone()).build();
   inputs. Number conversion can scan, validate and convert the same digits,
   case conversion can scan and then copy a string, and `print` can copy
   each argument into a temporary and then into the message. Default raw
-  sort copies and classifies the range before heap work and writes back
-  after it.
+  sort classifies the range and builds a copy or a key buffer before heap
+  work, and writes back after it.
 
   Pattern compilation can run in full between polls, even while creating
   a `gmatch` iterator. It can scan a bracket class twice, expand up to 256

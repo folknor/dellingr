@@ -21,17 +21,11 @@ carries each hunter's account.
 The tooling hunter also ran the Python checkers on synthetic source strings and
 the two Lua bench drivers with in-memory substitutes; entries say where.
 
-## TOOL-029 - The native bytes per level have not been measured since the call path changed
-
-Scope: `dispatch`.
-
-`reference/native-calls.md` marks its table of native bytes per level as historical, measured at 7f8f5ae on bygg. Since then `invoke_rust_fn`, `begin_callable_call`, `Frame::run` and the math and table leaves changed shape, and three scenarios were added (`tail_sort`, `tail_callable_sort`, `tail_gsub_pattern_function`), so the largest cycle is not known. Run `brokkr test native_bytes_per_level` in dev and with `--release`, each with and without the snapshot feature, for every scenario and both chain steps. Replace the table with the commit, host and compiler version of the run, and check that `docs/limits.md` still holds for the largest cycle.
-
-## TOOL-028 - The records_v2 scenario's counts are not calibrated
+## TOOL-030 - The safepoint check does not read src/vm/table.rs
 
 Scope: `tooling`.
 
-`bench/host/records_v2.lua` and its `small/` partner were written without a measurement. Set each `count` from a run, seconds scale for the first and milliseconds scale for the second, before the first stored result: changing a count afterwards re-pins the file and cuts its history. The registration in `brokkr.d/bench.toml` mirrors the count and its hash.
+`scripts/safepoint_loops.py` leaves `src/vm/table.rs` out of the files it checks, although the string sort now permutes the array there. Those loops are bounded by the sort length, but a later loop in that file would carry neither a poll nor a decision without the gate noticing.
 
 ## TOOL-011 - The safepoint check accepts loops with no poll or decision
 
