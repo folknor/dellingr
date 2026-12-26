@@ -172,7 +172,8 @@ impl HeapSortOps for NumSortOps<'_> {
     }
 }
 
-/// Cache four leading bytes and the source slot in the space of one Val.
+/// Cache four bytes after any skipped common prefix and the source slot
+/// in the space of one Val.
 /// Zero padding can produce a tie with a longer key containing NUL. Always
 /// break ties on the original bytes, never on the source slot.
 struct StrSortOps<'s> {
@@ -1344,6 +1345,30 @@ impl State {
         )
     }
 
+    /// Four identical leading bytes force every comparison through both
+    /// arena lookups. Skip only bytes shared by the entire range, so a
+    /// difference in the cached word still decides lexicographic order.
+    /// Stop looking as soon as the first word can distinguish any keys.
+    fn string_sort_offset(&self, source: &[Val]) -> Result<usize> {
+        let bytes = |v: Val| v.as_string(&self.heap).expect("verified string range");
+        let mut common = bytes(source[0]);
+        for &value in &source[1..] {
+            if common.len() < 4 {
+                return Ok(0);
+            }
+            self.poll_interrupt()?;
+            if value == source[0] {
+                continue;
+            }
+            let other = bytes(value);
+            if !other.starts_with(common) {
+                let len = common.iter().zip(other).take_while(|(a, b)| a == b).count();
+                common = &common[..len];
+            }
+        }
+        Ok(if common.len() < 4 { 0 } else { common.len() })
+    }
+
     /// The raw sort with no comparator. A range that is all numbers or all
     /// strings sorts on its keys alone (`NumSortOps`, `StrSortOps`); any
     /// other range runs the generic backend, which raises the comparison
@@ -1361,12 +1386,17 @@ impl State {
             let mut keys = Vec::new();
             keys.try_reserve_exact(n)
                 .map_err(|_| Error::without_location(ErrorKind::TableGrowthFailed))?;
+            let offset = self.string_sort_offset(source)?;
             keys.extend(source.iter().enumerate().map(|(i, value)| {
                 let bytes = value.as_string(&self.heap).expect("verified string range");
+                let bytes = &bytes[offset..];
                 let mut prefix = [0; 4];
                 let len = bytes.len().min(prefix.len());
                 prefix[..len].copy_from_slice(&bytes[..len]);
-                (u32::from_be_bytes(prefix), u32::try_from(i).expect("sort length fits i32"))
+                (
+                    u32::from_be_bytes(prefix),
+                    u32::try_from(i).expect("sort length fits i32"),
+                )
             }));
             crate::native_call!(
                 "table_sort_default->table_sort_heap:strings",
@@ -1761,6 +1791,31 @@ mod sort_root_tests {
             .iter()
             .map(|v| v.as_num().expect("test values are numbers").to_bits())
             .collect()
+    }
+
+    #[test]
+    fn cached_string_words_skip_only_shared_bytes() {
+        let mut state = State::new();
+        for (texts, offset) in [
+            (["abcdefgh2", "abcdefgh1", "abcdz", "abcd", "abcd\0"], 4),
+            (
+                [
+                    "abcdefgh2",
+                    "abcdefgh1",
+                    "abcdefgh",
+                    "abcdefgh\0",
+                    "abcdefgh1",
+                ],
+                8,
+            ),
+            (["abcdefgh2", "abcdefgh1", "abc", "", "abcde"], 0),
+            (["same"; 5], 4),
+        ] {
+            let values = texts.map(|text| state.alloc_string(text).unwrap());
+            assert_eq!(state.string_sort_offset(&values).unwrap(), offset);
+            let expected = generic_order(&mut state, &values);
+            assert_eq!(default_order(&mut state, &values), expected);
+        }
     }
 
     // The number and string backends must reach the generic backend's exact
