@@ -813,7 +813,11 @@ impl State {
     /// Both leaves and callbacks use this plan. A clipped run contains
     /// only copies. A full run includes the final store or clear. Storage
     /// can refuse midway, so settle multi-write runs only on return.
-    /// Leaves and callbacks know the direction. Inline to specialize the storage call.
+    /// Leaves and callbacks know the direction. Inline to specialize the
+    /// storage call without duplicating admission. On bygg, bb7147f still
+    /// took 3.7% longer than 0b48ebb on finite raw_shift (release wall).
+    /// The loss held across alignments, but the dense probe cannot price
+    /// the required hole and refusal handling (reference/performance.md).
     #[inline(always)]
     pub(super) fn raw_shift(
         &mut self,

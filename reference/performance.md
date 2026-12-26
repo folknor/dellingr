@@ -17,6 +17,95 @@ an embedder most likely builds dellingr under. See reference/native-calls.md
 "Native stack frames and cycles" below tracks the largest measured cycle
 across both profiles.
 
+## Inlining raw shifts, 2026-12-26
+
+On bygg, release, all arms built from commits, three interleaved rounds
+with one launch per cell. Wall invocation 476916c1, layout 3f128969.
+Medians in ms are **bb7147f / 68ce58d / 0b48ebb**. Wins count faster
+pairs out of three for bb7147f against its parent and the historical
+baseline respectively. WARM is the repeated-call sidecar span. SETUP
+includes the standalone footer. Plain wall and layout none are separate
+runs. Five-launch controls follow the comparisons.
+
+**Keep bb7147f.** Inlining lets each caller specialize the shared plan
+for its direction. Against 68ce58d, raw_shift and heap_leaves each won
+all six plain wall and WARM pairs. Across alignment recipes raw_shift
+won 28/30 on wall and 26/30 on WARM, including every finite pair on
+both measures. Heap leaves won 25/30 on wall and 23/30 on WARM.
+The size of the gain is layout sensitive. The parent took about 965 ms
+on raw_shift under f5 on both meters, far above its other recipes.
+Even excluding f5 the shift won 22/24 wall pairs against the parent.
+Heap leaves lost on f6l64. Against 0b48ebb heap leaves split 14/30
+on wall and 10/30 on WARM, with wall medians from 2.4% faster to 4.0%
+slower. No consistent historical wall loss remains there.
+
+**Close the positional investigation with a remaining loss.** Against
+0b48ebb, raw_shift took 4.1% longer in count and 3.7% longer in finite
+on plain wall. It lost every layout pair on wall and WARM. Recipe wall
+medians were 1.1% to 8.6% higher in count and 1.8% to 9.0% in finite.
+Alignment changes the size but did not reverse the loss. The current
+plan must distinguish holes and settle only writes reached when storage
+can fail. The dense probe never takes those failure paths. This
+comparison spans other changes and does not establish how much of the
+remaining cost is necessary, or which instructions account for it.
+
+Raw move uses neither shift path. Against the parent it won 11/30
+layout pairs on wall and 12/30 on WARM. Recipe wall medians differed
+by at most 0.9% against the parent and 1.6% against 0b48ebb. One count
+f6 cell spanned 10.7% across launches. The signs changed across recipes.
+
+| Workload | Meter | Recipe | Wall | Wins | WARM | Wins |
+|---|---|---|---:|---:|---:|---:|
+| heap_leaves | count | wall | 3175.2 / 3403.6 / 3211.2 | 3 / 3 | 1243.3 / 1323.4 / 1257.9 | 3 / 3 |
+| raw_shift | count | wall | 793.2 / 820.3 / 761.9 | 3 / 0 | 310.6 / 321.2 / 297.8 | 3 / 0 |
+| raw_move | count | wall | 767.5 / 763.1 / 757.2 | 0 / 0 | 300.2 / 298.1 / 296.8 | 0 / 0 |
+| heap_leaves | finite | wall | 3162.5 / 3347.2 / 3191.6 | 3 / 2 | 1242.0 / 1316.1 / 1247.2 | 3 / 2 |
+| raw_shift | finite | wall | 793.4 / 816.5 / 764.9 | 3 / 0 | 310.6 / 320.2 / 299.2 | 3 / 0 |
+| raw_move | finite | wall | 761.7 / 762.8 / 756.1 | 2 / 0 | 298.1 / 299.1 / 296.1 | 2 / 0 |
+| heap_leaves | count | f5 | 3237.1 / 3488.6 / 3195.3 | 3 / 0 | 1270.3 / 1369.3 / 1246.9 | 3 / 0 |
+| raw_shift | count | f5 | 780.5 / 968.0 / 753.7 | 3 / 0 | 305.8 / 379.3 / 294.2 | 3 / 0 |
+| raw_move | count | f5 | 763.6 / 763.2 / 762.2 | 1 / 1 | 299.3 / 298.9 / 298.1 | 1 / 1 |
+| heap_leaves | finite | f5 | 3273.6 / 3470.8 / 3271.2 | 3 / 1 | 1291.3 / 1360.1 / 1271.8 | 3 / 1 |
+| raw_shift | finite | f5 | 785.2 / 965.0 / 752.2 | 3 / 0 | 308.5 / 377.8 / 294.7 | 3 / 0 |
+| raw_move | finite | f5 | 764.1 / 762.6 / 772.9 | 0 / 3 | 299.2 / 298.5 / 302.6 | 1 / 3 |
+| heap_leaves | count | f6 | 3194.6 / 3359.1 / 3221.3 | 3 / 3 | 1256.7 / 1314.2 / 1251.9 | 3 / 2 |
+| raw_shift | count | f6 | 817.5 / 832.4 / 752.5 | 3 / 0 | 320.1 / 326.5 / 294.8 | 3 / 0 |
+| raw_move | count | f6 | 762.5 / 762.7 / 775.3 | 2 / 3 | 298.6 / 298.7 / 309.1 | 2 / 3 |
+| heap_leaves | finite | f6 | 3190.5 / 3334.9 / 3199.7 | 3 / 1 | 1264.1 / 1303.4 / 1257.4 | 3 / 1 |
+| raw_shift | finite | f6 | 817.4 / 828.1 / 749.6 | 3 / 0 | 320.2 / 325.0 / 293.3 | 3 / 0 |
+| raw_move | finite | f6 | 760.9 / 763.3 / 761.6 | 2 / 2 | 296.8 / 298.9 / 298.3 | 2 / 2 |
+| heap_leaves | count | f6l64 | 3320.1 / 3286.7 / 3227.8 | 1 / 0 | 1299.7 / 1286.0 / 1266.6 | 1 / 0 |
+| raw_shift | count | f6l64 | 804.6 / 832.7 / 745.5 | 3 / 0 | 314.4 / 326.4 / 291.7 | 3 / 0 |
+| raw_move | count | f6l64 | 762.0 / 764.5 / 752.4 | 3 / 0 | 298.1 / 298.9 / 294.8 | 3 / 0 |
+| heap_leaves | finite | f6l64 | 3351.2 / 3284.1 / 3223.3 | 1 / 0 | 1326.2 / 1285.6 / 1263.6 | 0 / 0 |
+| raw_shift | finite | f6l64 | 800.0 / 832.9 / 750.4 | 3 / 0 | 312.5 / 326.8 / 297.8 | 3 / 0 |
+| raw_move | finite | f6l64 | 762.0 / 763.7 / 754.9 | 2 / 0 | 298.3 / 299.0 / 294.8 | 2 / 0 |
+| heap_leaves | count | l64 | 3191.7 / 3252.2 / 3271.7 | 3 / 3 | 1252.7 / 1264.2 / 1279.8 | 3 / 3 |
+| raw_shift | count | l64 | 791.0 / 809.9 / 782.3 | 2 / 0 | 309.1 / 316.9 / 305.0 | 2 / 0 |
+| raw_move | count | l64 | 763.0 / 757.7 / 757.7 | 0 / 0 | 298.3 / 296.1 / 296.4 | 0 / 0 |
+| heap_leaves | finite | l64 | 3209.1 / 3241.6 / 3258.8 | 2 / 3 | 1276.1 / 1263.9 / 1270.3 | 1 / 1 |
+| raw_shift | finite | l64 | 785.8 / 791.5 / 771.8 | 3 / 0 | 307.3 / 310.0 / 302.0 | 3 / 0 |
+| raw_move | finite | l64 | 763.5 / 756.9 / 759.0 | 0 / 1 | 298.8 / 295.6 / 297.2 | 0 / 2 |
+| heap_leaves | count | none | 3202.5 / 3346.4 / 3178.7 | 3 / 1 | 1250.4 / 1320.1 / 1244.7 | 3 / 1 |
+| raw_shift | count | none | 793.0 / 793.0 / 761.6 | 2 / 0 | 309.9 / 309.8 / 298.5 | 0 / 0 |
+| raw_move | count | none | 765.8 / 762.9 / 755.6 | 0 / 0 | 299.6 / 298.2 / 296.0 | 0 / 0 |
+| heap_leaves | finite | none | 3181.3 / 3343.4 / 3190.9 | 3 / 2 | 1248.9 / 1312.1 / 1248.9 | 3 / 1 |
+| raw_shift | finite | none | 792.9 / 797.7 / 768.8 | 3 / 0 | 310.7 / 312.2 / 301.0 | 3 / 0 |
+| raw_move | finite | none | 764.7 / 763.2 / 754.6 | 1 / 0 | 299.4 / 298.9 / 296.0 | 1 / 0 |
+
+### Same-binary controls for inlining on bygg
+
+Release, median (minimum to maximum) in ms.
+
+| Commit | Workload | Meter | Wall | WARM | Run |
+|---|---|---|---:|---:|---|
+| bb7147f | heap_leaves | count | 3206.3 (3145.7 to 3230.0) | 1267.5 (1232.5 to 1268.1) | e982d22a |
+| bb7147f | raw_shift | count | 800.1 (786.0 to 804.4) | 313.4 (307.1 to 314.7) | 5bd47076 |
+| bb7147f | raw_move | count | 765.6 (760.0 to 771.0) | 299.4 (297.1 to 301.1) | b2237262 |
+| bb7147f | heap_leaves | finite | 3162.1 (3156.3 to 3167.7) | 1242.4 (1236.2 to 1246.1) | 0ff3794d |
+| bb7147f | raw_shift | finite | 802.5 (798.9 to 812.1) | 313.8 (312.4 to 319.3) | bf85a9bd |
+| bb7147f | raw_move | finite | 768.2 (762.1 to 768.7) | 300.2 (297.8 to 300.7) | 1a4e18f4 |
+
 ## Single writes, shift settlement and grouped names, 2026-12-26
 
 On bygg, release. All builds used `--commit`. Three interleaved rounds
