@@ -490,7 +490,13 @@ fn move_element(
         state.get_table_raw(1)?;
     }
     // Both spellings admit the write after the scratch pushes and read.
-    state.charge(Charge::TableWrite, 1)?;
+    // The read just checked usability. No host code runs between the
+    // raw read and this debit. A handler may have changed the balance.
+    if honour_meta {
+        state.charge(Charge::TableWrite, 1)?;
+    } else {
+        state.charge_cost(state.charge_weight(Charge::TableWrite))?;
+    }
     if honour_meta {
         crate::native_call!("move_element->set_index", set_index(state, dest_idx))
     } else {
