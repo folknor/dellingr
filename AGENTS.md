@@ -26,11 +26,10 @@ The crate ships a library (`Program`, `State`, `HostCallbacks`, `RustFunc`, `Pro
 
 ## Commands
 
-`brokkr` runs a gremlins scan (banned Unicode), then clippy (warnings denied, so a failure short-circuits), then tests. `brokkr --help` and `brokkr test --help` cover the flags.
+`brokkr check` runs a gremlins scan (banned Unicode; the ones with a built-in replacement are rewritten in place), then clippy (warnings denied, so a failure short-circuits), then tests. `brokkr --help` and `brokkr test --help` cover the flags.
 
 ```sh
 brokkr check                       # gremlins + clippy + every check shape and test
-brokkr check --fix-gremlins        # rewrite banned Unicode in tracked files first
 brokkr test <NAME>                 # focused run: case-sensitive substring, unit and integration
 brokkr run --release -- script.lua                 # run a script
 brokkr run --release -- --analyze script.lua       # static cost analysis, no execution
@@ -99,7 +98,7 @@ Host-side work a script cannot drive (State construction, compilation, collectio
 - **Interleave matched A/B cells** and compare medians with sign consistency across pairs; `--iterations N` is best-of-N within one cell and cannot cancel drift. With `--rounds`, the default is one iteration per cell; pass `--iterations 3` for best-of-three cells. A same-day matched pair beats any historical number.
 - **Suspect code layout before mechanism**: binaries whose executed path is identical have measured about 11% apart. Run a five-launch same-binary control before trusting a small delta. `brokkr bench --rounds 3 --commit A --commit B layout --workload <W> --layout all` repeats a matched pair under each code-alignment recipe in `data.layouts`: a delta that flips with the recipe is sensitive to it, one that holds is robust across the tested recipes, and neither names a cause (`reference/performance.md`, "Code-alignment recipe sweeps").
 - Never point instrumentation (`--hotpath`, any `--features hotpath` build) at a seconds-scale `bench/` file: its event queue is unbounded and backlogs tens of GB. `wall` declares no `hotpath_features`, so brokkr refuses `--hotpath` on it, and the profilable benches bind only `data.workloads.hotpath`; keep it that way.
-- Read instrumented runs as distributions (call counts, % of total), never as absolute times. When a result's iteration walls disagree, don't read it as one number. Before calling a delta a regression, read `brokkr sidecar`: SETUP is the standalone footer, WARM is the verdict phase. A scenario may emit several WARM spans (`brokkr.d/host.lua`); `--durations --human` totals them, while `--phase WARM` selects the first.
+- Read instrumented runs as distributions (call counts, % of total), never as absolute times. When a result's iteration walls disagree, don't read it as one number. Before calling a delta a regression, read `brokkr sidecar`: SETUP is the standalone footer, WARM is the verdict phase. A scenario may emit several WARM spans (`brokkr.d/host.lua`); `--durations --human` totals them, and `--phase WARM` covers all of them (`--occurrence N` picks one).
 - A run of a tree with source changes is stored marked dirty and never compared.
 - Performance numbers in markdown include commit hash and hostname.
 - The paired files keep the same kernel in the same proportions (`corpus::bench_scripts` checks the bytecode). Editing a registered file means updating its `xxhash` pin in `brokkr.d/bench.toml` (`xxhsum -H2 <file>`), which deliberately cuts its stored history; brokkr refuses on hash drift.

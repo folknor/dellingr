@@ -1,0 +1,11 @@
+# Check text out with LF on every host, whatever core.autocrlf says.
+* text=auto eol=lf
+
+# Compared or hashed byte for byte, so git never converts them: the golden
+# fixtures, the example corpus (digests in tests/fixtures/corpus_cost.txt), the
+# benchmark files (xxhash pins in brokkr.d/bench.toml) and the generated math
+# tables (digests in reference/core-math-pin.toml).
+tests/fixtures/** -text
+examples/**/*.lua -text
+bench/**/*.lua -text
+src/crmath/tables/** -text

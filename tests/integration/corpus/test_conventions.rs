@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{check_list, require_build};
+use super::require_build;
 
 fn tests_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
@@ -603,108 +603,53 @@ fn trace_guard_doctests_have_a_debug_lane() {
     assert_eq!(check["doc_only"].as_bool(), Some(true));
 }
 
-/// Source supplies the obligations, never evidence that a test runs.
-/// Give every required test its own full-path filter. brokkr checks each
-/// filter against the selected binaries' runnable libtest lists for that
-/// build (brokkr man test-lanes dead-filters). A module prefix would let
-/// an ungated sibling keep the filter live after a differential vanished.
-/// Even full paths are substring filters across the selected targets.
-/// Only brokkr has the compiled inventory to check exact (target, name) pairs.
+/// The features that exist only to expose tests, with the curated sweep that
+/// runs every test gated on each.
+const GATED_FAMILIES: &[(&str, &str)] = &[
+    ("fault-injection", "instrumentation-faults"),
+    ("disable-inline-caches", "inline-cache-differential"),
+    ("cost-fold-cap", "cost-fold-cap-differential"),
+    ("native-call-trace", "native-call-coverage"),
+];
+
+const LIBRARY: &str = "dellingr";
+const INTEGRATION: &str = "dellingr::integration";
+const NATIVE_STACK: &str = "dellingr::native_stack";
+
+/// Each curated sweep's `required_tests` names exactly the tests the source
+/// gates on its feature. brokkr fails the check when a required test is
+/// missing, filtered out, ignored or not shown to have passed (brokkr man
+/// test-lanes required-tests), so nothing here repeats that. What brokkr
+/// cannot see is the gate: a test whose `cfg` was removed still runs in the
+/// sweep, and a gated test that no sweep declares is never reported. This
+/// scan covers both.
 #[test]
-fn curated_check_filters_select_existing_feature_gated_tests() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+fn curated_checks_require_every_feature_gated_test() {
     let document = crate::support::brokkr_config();
     assert_eq!(document["test"]["debug"].as_bool(), Some(true));
-    let checks = document["check"]
+    let curated: Vec<&toml::Table> = document["check"]
         .as_array()
-        .expect("brokkr.toml should list check shapes");
+        .expect("brokkr.toml should list check shapes")
+        .iter()
+        .filter_map(toml::Value::as_table)
+        .filter(|check| check.get("curated").and_then(toml::Value::as_bool) == Some(true))
+        .collect();
     assert_eq!(
-        checks
-            .iter()
-            .filter(|entry| entry.get("curated").and_then(toml::Value::as_bool) == Some(true))
-            .count(),
-        5,
-        "give each curated sweep an explicit test family or target below"
+        curated.len(),
+        GATED_FAMILIES.len() + 1,
+        "give each curated sweep a family in GATED_FAMILIES (numeric-paths has none)"
     );
-    let curated = |name: &str, features: &[&str], lib: bool, targets: &[&str]| {
-        let check = checks
+    let sweep = |name: &str, features: &[&str]| {
+        let check = *curated
             .iter()
-            .find(|entry| entry["name"].as_str() == Some(name))
-            .and_then(toml::Value::as_table)
+            .find(|check| check["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("missing curated sweep {name}"));
-        assert_eq!(check["curated"].as_bool(), Some(true), "{name}");
         require_build(check, "dev", features);
         assert_eq!(check["profile_required"].as_bool(), Some(true), "{name}");
-        assert_eq!(check["lib_tests"].as_bool(), Some(lib), "{name}");
-        assert_eq!(
-            check_list(check, "tests").unwrap_or_default(),
-            targets,
-            "{name}"
-        );
-        assert!(
-            !check.contains_key("skip"),
-            "{name} must run its whole family"
-        );
-        assert!(
-            check
-                .get("harness")
-                .is_none_or(|harness| harness.as_str() == Some("libtest")),
-            "{name} needs libtest's unfiltered listing"
-        );
-        check_list(check, "only")
+        check
     };
 
-    let mut sources = Vec::new();
-    let src = manifest_dir.join("src");
-    collect_rust_files(&src, &mut sources);
-    let cli = src.join("main.rs");
-    let bins = src.join("bin");
-    sources.retain(|path| path != &cli && !path.starts_with(&bins));
-    collect_rust_files(&manifest_dir.join("tests/integration"), &mut sources);
-    let mut gated_modules = Vec::new();
-    for source_path in &sources {
-        let source = read(source_path);
-        let base = test_module_path(&manifest_dir, source_path);
-        let is_library_source = source_path.starts_with(manifest_dir.join("src"));
-        let (modules, _) = feature_gated_items(&source, &base, &BTreeSet::new(), is_library_source);
-        gated_modules.extend(
-            modules
-                .into_iter()
-                .map(|(module, features)| (is_library_source, module, features)),
-        );
-    }
-
-    let mut tests = Vec::new();
-    for source_path in &sources {
-        let source = read(source_path);
-        let base = test_module_path(&manifest_dir, source_path);
-        let is_library_source = source_path.starts_with(manifest_dir.join("src"));
-        // The library and the integration crate share module names
-        // (`compiler`, say), so a gate only applies within its own crate.
-        let inherited_features = gated_modules
-            .iter()
-            .filter(|(library, module, _)| {
-                *library == is_library_source && base.starts_with(module)
-            })
-            .flat_map(|(_, _, features)| features.iter().cloned())
-            .collect();
-        let (_, source_tests) =
-            feature_gated_items(&source, &base, &inherited_features, is_library_source);
-        tests.extend(source_tests);
-    }
-
-    // The native-stack target is a separate crate with its own curated
-    // observation lane. Keep its explicit tests in the filter inventory too.
-    let (_, native_tests) = feature_gated_items(
-        &read(&manifest_dir.join("tests/native_stack.rs")),
-        &[],
-        &BTreeSet::new(),
-        false,
-    );
-
-    // The instrumentation shape also compiles snapshot and math sweeps.
-    // Only fault-injection tests belong to this lane, in both targets.
-    let faults = curated(
+    sweep(
         "instrumentation-faults",
         &[
             "bench-harness",
@@ -714,61 +659,109 @@ fn curated_check_filters_select_existing_feature_gated_tests() {
             "hotpath-alloc",
             "snapshot",
         ],
-        true,
-        &["integration"],
     );
-    let mut required = family(&tests, "fault-injection", true);
-    required.extend(family(&tests, "fault-injection", false));
-    require_filters(faults, &required);
-    require_filters(
-        curated(
-            "cost-fold-cap-differential",
-            &["cost-fold-cap"],
-            false,
-            &["integration"],
-        ),
-        &family(&tests, "cost-fold-cap", false),
+    sweep("cost-fold-cap-differential", &["cost-fold-cap"]);
+    sweep("native-call-coverage", &["native-call-trace"]);
+    // Shares the cap's instrumentation but gates no test of its own; its
+    // module selector is checked with the other numeric lanes in run_examples.
+    sweep("numeric-paths", &["cost-fold-cap"]);
+    // Beyond its gated tests, this one runs the whole library on the miss path.
+    let caches = sweep(
+        "inline-cache-differential",
+        &["disable-inline-caches", "snapshot"],
     );
-    require_filters(
-        curated(
-            "native-call-coverage",
-            &["native-call-trace"],
-            false,
-            &["native_stack"],
-        ),
-        &family(&native_tests, "native-call-trace", false),
-    );
-    // The cache differential runs the whole library. The numeric sweep
-    // shares the cap's instrumentation but owns a separate module selector,
-    // checked with the other numeric lanes in run_examples.
-    assert!(
-        curated(
-            "inline-cache-differential",
-            &["disable-inline-caches", "snapshot"],
-            true,
-            &[],
-        )
-        .is_none()
-    );
-    assert!(curated("numeric-paths", &["cost-fold-cap"], false, &["integration"]).is_some());
+    assert_eq!(caches["lib_tests"].as_bool(), Some(true));
+    for narrowing in ["tests", "only", "skip"] {
+        assert!(
+            !caches.contains_key(narrowing),
+            "inline-cache-differential must run the whole library, without `{narrowing}`"
+        );
+    }
+
+    let tests = gated_tests();
+    for (feature, name) in GATED_FAMILIES {
+        let gated: BTreeSet<(String, String)> = tests
+            .iter()
+            .filter(|test| test.features.contains(*feature))
+            .map(|test| (test.binary.to_owned(), test.path.clone()))
+            .collect();
+        assert!(!gated.is_empty(), "no test is gated on {feature}");
+        let check = curated
+            .iter()
+            .find(|check| check["name"].as_str() == Some(*name))
+            .unwrap_or_else(|| panic!("missing curated sweep {name}"));
+        assert_eq!(
+            required_tests(check),
+            gated,
+            "{name}: required_tests (left) must name exactly the tests gated on {feature} (right)"
+        );
+    }
 }
 
-fn family<'a>(tests: &'a [ScannedTest], feature: &str, library: bool) -> BTreeSet<&'a str> {
-    let paths: BTreeSet<_> = tests
-        .iter()
-        .filter(|test| test.is_library == library && test.features.contains(feature))
-        .map(|test| test.path.as_str())
-        .collect();
-    assert!(!paths.is_empty(), "no {feature} tests (library={library})");
-    paths
-}
-
-fn require_filters(filters: Option<Vec<&str>>, required: &BTreeSet<&str>) {
-    let selected: BTreeSet<_> = filters
-        .expect("a filtered family has an only list")
+/// A `[[check]]` entry's `required_tests` as (binary, test path) pairs.
+fn required_tests(check: &toml::Table) -> BTreeSet<(String, String)> {
+    let field = |entry: &toml::Value, key: &str| {
+        entry[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("required_tests entries need a {key} string"))
+            .to_owned()
+    };
+    check
+        .get("required_tests")
+        .and_then(toml::Value::as_array)
         .into_iter()
+        .flatten()
+        .map(|entry| (field(entry, "binary"), field(entry, "test")))
+        .collect()
+}
+
+/// Every test in the library, the integration crate and the native-stack
+/// target, with the features its `cfg`s and its modules' `cfg`s require.
+fn gated_tests() -> Vec<ScannedTest> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest_dir.join("src");
+    let mut paths = Vec::new();
+    collect_rust_files(&src, &mut paths);
+    let cli = src.join("main.rs");
+    let bins = src.join("bin");
+    paths.retain(|path| path != &cli && !path.starts_with(&bins));
+    collect_rust_files(&manifest_dir.join("tests/integration"), &mut paths);
+    let sources: Vec<(&'static str, Vec<String>, String)> = paths
+        .iter()
+        .map(|path| {
+            let binary = if path.starts_with(&src) {
+                LIBRARY
+            } else {
+                INTEGRATION
+            };
+            (binary, test_module_path(&manifest_dir, path), read(path))
+        })
         .collect();
-    assert_eq!(&selected, required, "each gated test needs its own filter");
+
+    let mut gated_modules = Vec::new();
+    for (binary, base, source) in &sources {
+        let (modules, _) = feature_gated_items(source, base, &BTreeSet::new(), binary);
+        gated_modules.extend(
+            modules
+                .into_iter()
+                .map(|(module, features)| (*binary, module, features)),
+        );
+    }
+
+    let mut tests = Vec::new();
+    for (binary, base, source) in &sources {
+        // The library and the integration crate share module names
+        // (`compiler`, say), so a gate only applies within its own crate.
+        let inherited_features = gated_modules
+            .iter()
+            .filter(|(declaring, module, _)| declaring == binary && base.starts_with(module))
+            .flat_map(|(_, _, features)| features.iter().cloned())
+            .collect();
+        tests.extend(feature_gated_items(source, base, &inherited_features, binary).1);
+    }
+    let native_stack = read(&manifest_dir.join("tests/native_stack.rs"));
+    tests.extend(feature_gated_items(&native_stack, &[], &BTreeSet::new(), NATIVE_STACK).1);
+    tests
 }
 
 /// The Rust module path represented by a source file in `src/` or
@@ -819,9 +812,10 @@ struct ModuleScope {
 }
 
 struct ScannedTest {
+    /// The test binary, spelled as `required_tests` spells it.
+    binary: &'static str,
     path: String,
     features: BTreeSet<String>,
-    is_library: bool,
 }
 
 /// Gated external modules (path and features) found in one source file.
@@ -834,7 +828,7 @@ fn feature_gated_items(
     source: &str,
     base: &[String],
     inherited_features: &BTreeSet<String>,
-    is_library_source: bool,
+    binary: &'static str,
 ) -> (GatedModules, Vec<ScannedTest>) {
     let code = code_only(source);
     let raw_lines: Vec<&str> = source.lines().collect();
@@ -900,9 +894,9 @@ fn feature_gated_items(
             test_path.extend(scopes.iter().map(|scope| scope.name.clone()));
             test_path.push(name);
             tests.push(ScannedTest {
+                binary,
                 path: test_path.join("::"),
                 features: current_features,
-                is_library: is_library_source,
             });
         }
 

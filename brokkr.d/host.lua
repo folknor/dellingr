@@ -16,10 +16,9 @@
 -- snapshot_save_v2 keeps up to 32 outputs per WARM span. It compares and
 -- frees them between spans. Read measured_us for the total, or
 -- `brokkr sidecar <uuid> --durations --human`, which sums repeated spans.
--- `--phase WARM` selects the first batch only, so its --stat and --samples
--- views describe that batch, not the run. Both snapshot
--- drivers make a reference save in SETUP and verify an independent restore
--- after WARM. Only snapshot_load_v2 includes each restore's teardown in WARM.
+-- `--phase WARM` covers every span; add `--occurrence N` for one batch.
+-- Both snapshot drivers make a reference save in SETUP and verify an
+-- independent restore after WARM. Only snapshot_load_v2 includes each restore's teardown in WARM.
 --
 -- A binary older than the scenario harness, or one that does not know the
 -- file's kind, exits nonzero, so a mismatched baseline fails its run and

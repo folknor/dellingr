@@ -66,12 +66,15 @@ env = { CLIPPY_CONF_DIR = "{root}" }
 # when tests fail. A background stage would race the fixture tests.
 # Everything that writes to `.scratch/` recreates it. Python does the removal,
 # so the gate needs no tool beyond the ones check-tools below verifies.
+# A script check sees a read-only file system unless it sets `writes = true`;
+# this one and the fixture tests that build trees under `.scratch/` do.
 [[script_check]]
 name = "wipe-scratch"
 command = '''python3 -B -c "import pathlib, shutil; p = pathlib.Path('.scratch'); p.unlink() if p.is_symlink() or p.is_file() else shutil.rmtree(p) if p.exists() else None; print('ok')"'''
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 stage = "pre-clippy"
 
 # Every external tool the gate needs, with the reference Luas' release and
@@ -207,8 +210,11 @@ doc_only = true
 # Run only refusal tests: the ordinary sweeps already cover the corpus, and
 # instrumentation is not a production native-stack configuration. The shape
 # also enables `crmath-sweeps` so the gated math sweeps compile and lint here;
-# the `only` filter keeps them from running. Each refusal has its own
-# filter so brokkr checks its liveness in this build.
+# the `only` filter keeps them from running. `required_tests` makes each
+# refusal run and pass here, by binary and whole path; a filter alone is a
+# substring that another test can keep alive. The convention test
+# `curated_checks_require_every_feature_gated_test` holds that list, in every
+# curated sweep, to the tests the source gates on the sweep's feature.
 [[check]]
 name = "instrumentation-faults"
 profile = "dev"
@@ -225,6 +231,14 @@ only = [
     "vm::registers::tests::refused_open_vararg_growth_preserves_the_live_register_window",
 ]
 curated = true
+required_tests = [
+    { binary = "dellingr::integration", test = "failures::error_boundary::error_boundary_fault_sweep" },
+    { binary = "dellingr::integration", test = "library::string_bytes::gmatch_refused_push_preserves_the_next_match" },
+    { binary = "dellingr", test = "vm::fault_injection::tests::countdown_skips_ineligible_checks_and_fires_only_once" },
+    { binary = "dellingr", test = "vm::fault_injection::tests::zero_target_is_rejected_before_changing_the_recording" },
+    { binary = "dellingr", test = "vm::leaf::tests::leaves_refuse_where_their_callbacks_do" },
+    { binary = "dellingr", test = "vm::registers::tests::refused_open_vararg_growth_preserves_the_live_register_window" },
+]
 
 # Inline-cache differential. Under `disable-inline-caches` every cache read
 # misses and every library leaf runs as its callback (`src/vm/leaf.rs`); the library's unit-test build alone can turn hits back on per
@@ -246,6 +260,13 @@ profile_required = true
 features = ["disable-inline-caches", "snapshot"]
 lib_tests = true
 curated = true
+required_tests = [
+    { binary = "dellingr", test = "vm::cache_differential::corpus_inline_cache_differential" },
+    { binary = "dellingr", test = "vm::cache_differential::returned_values_match_with_and_without_hits" },
+    { binary = "dellingr", test = "vm::cache_differential::a_continuation_revalidates_a_site_the_chunk_warmed" },
+    { binary = "dellingr", test = "vm::cache_differential::continuation_inspects_returned_objects" },
+    { binary = "dellingr", test = "vm::cache_differential::continuation_inspects_writes_after_host_catches_errors" },
+]
 
 # Charge-folding differential. Under `cost-fold-cap` every admission of a
 # folded charge sequence (a typed region's pass or segment, a folded leaf, a
@@ -268,6 +289,10 @@ only = [
     "cost::cost_fold_cap::mid_run_budget_reset_fold_cap_differential",
 ]
 curated = true
+required_tests = [
+    { binary = "dellingr::integration", test = "cost::cost_fold_cap::corpus_cost_fold_cap_differential" },
+    { binary = "dellingr::integration", test = "cost::cost_fold_cap::mid_run_budget_reset_fold_cap_differential" },
+]
 
 # Run the numeric sweeps on identical bytecode, observing actual path
 # selection. No fold cap is installed. As in the ordinary corpus lanes,
@@ -294,6 +319,9 @@ tests = ["native_stack"]
 lib_tests = false
 only = ["native_call_edge_coverage"]
 curated = true
+required_tests = [
+    { binary = "dellingr::native_stack", test = "native_call_edge_coverage" },
+]
 
 # The native-stack envelope (docs/limits.md "Envelope") is 4 MiB in dev and
 # 2 MiB in release, and the sweeps above are dev builds, so the release half
@@ -592,6 +620,7 @@ command = "python3 -B scripts/test_native_calls.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 
 [[script_check]]
 name = "poison-contract"
@@ -606,6 +635,7 @@ command = "python3 -B scripts/test_poison_contract.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 
 # Interrupt safepoints (src/vm/interrupt.rs): every loop in scoped native
 # VM code polls or says why it need not (`// bounded:` or `// safepoint:`).
@@ -622,6 +652,7 @@ command = "python3 -B scripts/test_safepoint_loops.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 
 # The integration crate's convention tests police its module tree, so they
 # cannot report their own removal; this checks from outside that they still
@@ -655,6 +686,7 @@ command = "python3 -B scripts/test_example_list.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 
 # The manual tools (the reference comparison, the disassembly and profile
 # readers) and the generators' atomic writer. No gate runs the tools
@@ -666,6 +698,7 @@ command = "python3 -B scripts/test_manual_tools.py"
 expect = "ok"
 match = "last-line"
 stream = "stdout"
+writes = true
 stage = "pre-clippy"
 
 [[script_check]]

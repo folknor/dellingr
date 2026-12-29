@@ -332,11 +332,18 @@ fn mid_run_budget_reset_fold_cap_differential() {
         for first in (-1..=prefix + 1).chain([i64::MAX]) {
             for second in -1..=suffix + 1 {
                 let run = || execute(model, &program, first, second);
+                let capped = with_cost_fold_cap(1, run);
+                let uncapped = with_cost_fold_cap(u64::MAX, run);
                 assert_eq!(
-                    with_cost_fold_cap(1, run),
-                    with_cost_fold_cap(u64::MAX, run),
+                    capped, uncapped,
                     "first={first} second={second} under {model:?}"
                 );
+                // Only `reset` reads the second budget, so a run refused
+                // before reaching it is the same run for every other one.
+                let (_, _, _, resets, _) = &uncapped.0;
+                if resets.is_empty() {
+                    break;
+                }
             }
         }
     }
