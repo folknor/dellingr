@@ -774,19 +774,16 @@ fn first_difference(label: &str, ours: &[u8], theirs: &[u8]) -> String {
 
 /// What decides which build a `[[check]]` entry tests: its features (as a
 /// set), defaults, profile, test-target selection, environment, rustflags,
-/// compilation target and feature unification as written. brokkr's `auto`
-/// (an absent key) promotes a parallel sweep of the whole workspace to `workspace` under `brokkr check` but not under
-/// `brokkr test` or `-p`, so only the same written mode builds the same thing
-/// everywhere.
+/// compilation target and feature resolution.
 fn build_shape(check: &toml::Table) -> String {
     let mut features = check_list(check, "features").unwrap_or_default();
     features.sort_unstable();
-    let unification = check
-        .get("feature_unification")
+    let resolve = check
+        .get("resolve")
         .and_then(toml::Value::as_str)
-        .unwrap_or("auto");
+        .expect("brokkr requires every check to specify a resolution mode");
     format!(
-        "features {features:?}, unification {unification}, no_default_features {:?}, \
+        "features {features:?}, resolve {resolve}, no_default_features {:?}, \
          profile {:?}, tests {:?}, lib_tests {:?}, env {:?}, rustflags {:?}, target {:?}",
         check
             .get("no_default_features")
@@ -944,14 +941,6 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             assert!(
                 skip.is_empty(),
                 "[[check]] {name} runs the standalone tests and skips nothing"
-            );
-            assert!(
-                check
-                    .get("feature_unification")
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|mode| mode != "auto"),
-                "[[check]] {name} must pin feature_unification, as its main sweep does: under \
-                 auto, brokkr check promotes the parallel lane to workspace unification"
             );
             siblings.push((name, build_shape(check), only));
             continue;

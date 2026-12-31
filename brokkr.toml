@@ -138,14 +138,7 @@ stage = "pre-clippy"
 # holds these entries to that partition: the parent skips exactly what the
 # sibling runs.
 #
-# Every dev entry of these two shapes, doc twins included, pins
-# `feature_unification = "workspace"`. brokkr promotes a parallel sweep that
-# selects the whole workspace to workspace unification on its own, and its
-# clippy and rustdoc dedupe keys include the unification mode, so without the
-# pin each sibling is linted and documented as a shape of its own. (For this
-# one-package workspace the mode builds the same artifacts as cargo's default;
-# pinning `selected` on the siblings instead rebuilt the integration binary
-# under different content on every check.)
+# All sweeps resolve the whole workspace, which consists of dellingr alone.
 
 # `bench-harness` only adds the `dellingr-bench` bin (its unit tests and
 # lints); the library compiles as the consumer's default build. The snapshot
@@ -153,19 +146,20 @@ stage = "pre-clippy"
 # only under both features) are linted and tested.
 [[check]]
 name = "default"
+resolve = "workspace"
 features = ["bench-harness"]
 skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
-feature_unification = "workspace"
 
 [[check]]
 name = "default-corpus"
+resolve = "workspace"
 features = ["bench-harness"]
 only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
 parallel = { budget = "cores" }
-feature_unification = "workspace"
 
 [[check]]
 name = "snapshot"
+resolve = "workspace"
 features = ["snapshot", "bench-harness"]
 # Selection rule: run every test admitted by this feature shape. Registration
 # changes can affect any test using the stdlib, _G or RNG names, as well as
@@ -176,31 +170,31 @@ features = ["snapshot", "bench-harness"]
 # prove independence. The one filter is the parallel-lane partition above:
 # "snapshot-corpus" runs exactly what it skips.
 skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
-feature_unification = "workspace"
 
 [[check]]
 name = "snapshot-corpus"
+resolve = "workspace"
 features = ["snapshot", "bench-harness"]
 only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
 parallel = { budget = "cores" }
-feature_unification = "workspace"
 
 # Explicit dev lanes keep doctests separate from the binary probes.
 [[check]]
 name = "docs-default"
+resolve = "workspace"
 doc_only = true
-feature_unification = "workspace"
 
 [[check]]
 name = "docs-snapshot"
+resolve = "workspace"
 features = ["snapshot"]
 doc_only = true
-feature_unification = "workspace"
 
 # The curated native_stack lane selects a binary and owes no derived
 # doctest pass. Only this feature exposes the thread-bound marker guard.
 [[check]]
 name = "docs-native-call-trace"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["native-call-trace"]
@@ -217,6 +211,7 @@ doc_only = true
 # curated sweep, to the tests the source gates on the sweep's feature.
 [[check]]
 name = "instrumentation-faults"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["bench-harness", "hotpath", "hotpath-alloc", "fault-injection", "snapshot", "crmath-sweeps"]
@@ -255,6 +250,7 @@ required_tests = [
 # feature is debug-only (compile_error) and appears in no other shape.
 [[check]]
 name = "inline-cache-differential"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["disable-inline-caches", "snapshot"]
@@ -279,6 +275,7 @@ required_tests = [
 # (compile_error). The numeric-paths lane shares its test instrumentation.
 [[check]]
 name = "cost-fold-cap-differential"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["cost-fold-cap"]
@@ -299,6 +296,7 @@ required_tests = [
 # each test owns its State and the controls are thread-local.
 [[check]]
 name = "numeric-paths"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["cost-fold-cap"]
@@ -312,6 +310,7 @@ curated = true
 # not define the shipped native-stack envelope.
 [[check]]
 name = "native-call-coverage"
+resolve = "workspace"
 profile = "dev"
 profile_required = true
 features = ["native-call-trace"]
@@ -329,11 +328,13 @@ required_tests = [
 # libm symbol check, optimized, in both feature shapes.
 [[check]]
 name = "release-native-stack"
+resolve = "workspace"
 profile = "release"
 tests = ["native_stack", "libm_symbols"]
 
 [[check]]
 name = "release-native-stack-snapshot"
+resolve = "workspace"
 profile = "release"
 features = ["snapshot"]
 tests = ["native_stack", "libm_symbols"]
@@ -352,6 +353,7 @@ tests = ["native_stack", "libm_symbols"]
 # default-feature release build runs the corpus below.
 [[check]]
 name = "release-goldens"
+resolve = "workspace"
 profile = "release"
 features = ["snapshot"]
 tests = ["integration"]
@@ -372,6 +374,7 @@ only = [
 # with `brokkr test <name> --sweep crmath-oracle`.
 [[check]]
 name = "crmath-oracle"
+resolve = "workspace"
 profile = "release"
 features = ["crmath-sweeps"]
 lib_tests = true
@@ -384,11 +387,11 @@ only = ["crmath::tests::golden::golden_matches_oracle"]
 # serial parent (see `standalone_tests_run_in_one_parallel_lane_per_shape`).
 [[check]]
 name = "release-corpus"
+resolve = "workspace"
 profile = "release"
 tests = ["integration"]
 only = ["corpus::run_examples::standalone::"]
 parallel = {}
-feature_unification = "workspace"
 
 [bin]
 default = "dellingr"
