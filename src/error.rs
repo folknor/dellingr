@@ -89,14 +89,14 @@ impl fmt::Display for InternalError {
 }
 
 #[derive(Debug)]
+#[expect(
+    variant_size_differences,
+    reason = "boxing tiny fault codes cannot shrink InternalFault below its single validation pointer"
+)]
 pub(crate) enum InternalFault {
     Compiler(CompilerFault),
     Parser(ParserFault),
-    CompilerValidation {
-        /// Function name of the chunk that failed verification, if any.
-        function: Option<Arc<str>>,
-        error: crate::compiler::verify::BytecodeValidationError,
-    },
+    CompilerValidation(Box<CompilerValidationFault>),
     #[cfg(feature = "snapshot")]
     SnapshotTable(SnapshotTableFault),
     /// Injected by unit tests that need an internal error escaping dispatch.
@@ -115,6 +115,13 @@ pub(crate) enum InternalFault {
     /// Numeric-for setup was skipped or its hidden controls were overwritten
     /// by forged bytecode; admission does not prove runtime register types.
     NumericForControlsNotNumeric,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompilerValidationFault {
+    /// Function name of the chunk that failed verification, if any.
+    pub(crate) function: Option<Arc<str>>,
+    pub(crate) error: crate::compiler::verify::BytecodeValidationError,
 }
 
 #[derive(Debug)]
@@ -173,7 +180,8 @@ impl fmt::Display for InternalFault {
         match self {
             Self::Compiler(fault) => fmt::Display::fmt(fault, f),
             Self::Parser(fault) => f.write_str(fault.message()),
-            Self::CompilerValidation { function, error } => {
+            Self::CompilerValidation(fault) => {
+                let CompilerValidationFault { function, error } = fault.as_ref();
                 f.write_str("compiler emitted invalid bytecode in ")?;
                 match function {
                     Some(name) => write!(f, "function '{name}'")?,

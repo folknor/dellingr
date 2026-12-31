@@ -84,7 +84,8 @@ restore it. See `budget.md`.
 - On the developer's x86_64 machines, `brokkr check` runs the math goldens
   through forced FMA backends and the production math paths in dev and
   release builds. The release oracle check runs only `golden_matches_oracle`.
-  The gate compiles and lints the long oracle sweeps. Run them separately
+  `brokkr check --gate` also runs the long oracle sweeps and requires the
+  pinned `research/core-math` checkout. Run individual sweeps
   with `brokkr test <name> --sweep crmath-oracle`.
   The aarch64 code (the hardware FMA instance, each kernel's aarch64 arm and
   the `FPCR` reader) follows the same contract but is not compiled, linted or

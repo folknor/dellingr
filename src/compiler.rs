@@ -235,11 +235,13 @@ fn validation_error(bc: &Bytecode, validation: verify::BytecodeValidationError) 
         .instruction
         .and_then(|instruction| bc.line_info.get(instruction as usize))
         .copied();
-    let mut error = error::Error::internal_fault(error::InternalFault::CompilerValidation {
+    let fault = error::CompilerValidationFault {
         function: bc.name.clone(),
         error: validation,
-    })
-    .with_source_name(bc.source.clone());
+    };
+    let mut error =
+        error::Error::internal_fault(error::InternalFault::CompilerValidation(Box::new(fault)))
+            .with_source_name(bc.source.clone());
     debug_assert!(false, "{error}");
     if let Some(line) = line {
         error = error.with_location(line, 0);

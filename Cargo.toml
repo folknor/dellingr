@@ -47,8 +47,7 @@ cost-fold-cap = []
 # Records native-call inventory edges (`native-call-coverage`).
 native-call-trace = []
 # Explicit opt-in for checkout-dependent and long-running math verification:
-# `brokkr test <name> --sweep crmath-oracle` (the gate runs only the golden
-# re-certification in that shape).
+# `brokkr test <name> --sweep crmath-oracle` (also run by `brokkr check --gate`).
 crmath-sweeps = []
 
 [lints.rust]

@@ -220,9 +220,10 @@ rendering").
   `brokkr run --release regenerate_crmath_golden -- tests/fixtures/crmath_golden.txt`.
   Long oracle sweeps and checkout-dependent checks in `crmath::tests::golden`
   require the explicit `crmath-sweeps` feature, which the release
-  `crmath-oracle` check shape enables. The gate runs only
+  `crmath-oracle` check shape enables. `brokkr check` runs only
   `golden_matches_oracle` there: it re-certifies every golden row and needs
-  no checkout. Run the rest with `brokkr test <name> --sweep crmath-oracle`.
+  no checkout. `brokkr check --gate` runs all of them in `release-oracle`.
+  Run individual tests with `brokkr test <name> --sweep crmath-oracle`.
   The worst-case sweeps read the checkout under `research/core-math`.
   The checkout must be the upstream commit in `reference/core-math-pin.toml`,
   the one the port was taken at (which the golden file's header also names).

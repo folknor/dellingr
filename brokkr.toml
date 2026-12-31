@@ -108,7 +108,7 @@ match = "last-line"
 stream = "stdout"
 stage = "pre-clippy"
 
-# `brokkr check` runs each [[check]] entry as its own (clippy + test) pass with
+# `brokkr check --gate` runs each [[check]] entry as a clippy and test pass with
 # the named feature shape. We sweep both feature configurations because
 # `snapshot` guards real code behind `cfg(feature = "snapshot")` *and*
 # `cfg(not(feature = "snapshot"))` (stdlib Rust-fn registration, the `_G`
@@ -133,7 +133,7 @@ stage = "pre-clippy"
 # small memory, so both overlap well. A new test lands serial unless it is
 # placed in one of those two modules. The dev lanes take one slot per core
 # (`budget = "cores"`), which beat the cache-domain default here; the release
-# corpus lane is short and keeps the default. The test
+# corpus lanes are short and keep the default. The test
 # `corpus::run_examples::standalone_tests_run_in_one_parallel_lane_per_shape`
 # holds these entries to that partition: the parent skips exactly what the
 # sibling runs.
@@ -148,6 +148,9 @@ stage = "pre-clippy"
 name = "default"
 resolve = "workspace"
 features = ["bench-harness"]
+required_tests = [
+    { binary = "dellingr::integration", test = "corpus::run_examples::standalone_tests_run_in_one_parallel_lane_per_shape" },
+]
 skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
 
 [[check]]
@@ -383,14 +386,50 @@ only = ["crmath::tests::golden::golden_matches_oracle"]
 # The example corpus gate, with its corpus cost golden and reference
 # comparison, in the default-feature release build: every example's
 # `Cost used` from the optimized CLI against `tests/fixtures/corpus_cost.txt`.
-# No release shape runs the whole integration crate, so this lane has no
-# serial parent (see `standalone_tests_run_in_one_parallel_lane_per_shape`).
+# The complete gate pairs each optimized build with a serial sweep and
+# runs the same parallel partition as dev. The oracle build also exercises
+# the long worst-case tests against the pinned research/core-math checkout.
+[[check]]
+name = "release"
+resolve = "workspace"
+profile = "release"
+skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
+
 [[check]]
 name = "release-corpus"
 resolve = "workspace"
 profile = "release"
-tests = ["integration"]
-only = ["corpus::run_examples::standalone::"]
+only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
+parallel = {}
+
+[[check]]
+name = "release-snapshot"
+resolve = "workspace"
+profile = "release"
+features = ["snapshot"]
+skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
+
+[[check]]
+name = "release-snapshot-corpus"
+resolve = "workspace"
+profile = "release"
+features = ["snapshot"]
+only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
+parallel = {}
+
+[[check]]
+name = "release-oracle"
+resolve = "workspace"
+profile = "release"
+features = ["crmath-sweeps"]
+skip = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
+
+[[check]]
+name = "release-oracle-corpus"
+resolve = "workspace"
+profile = "release"
+features = ["crmath-sweeps"]
+only = ["corpus::run_examples::standalone::", "runtime::numeric_loop_execution::"]
 parallel = {}
 
 [bin]
@@ -406,6 +445,42 @@ default_package = "dellingr"
 # `profile = "dev"` with `profile_required`, so `brokkr test --release` skips
 # them instead of failing to build them.
 debug = true
+gate_profile = "gate"
+default_profile = "standard"
+
+[test.profiles.standard]
+sweeps = [
+    "default",
+    "default-corpus",
+    "snapshot",
+    "snapshot-corpus",
+    "docs-default",
+    "docs-snapshot",
+    "docs-native-call-trace",
+    "instrumentation-faults",
+    "inline-cache-differential",
+    "cost-fold-cap-differential",
+    "numeric-paths",
+    "native-call-coverage",
+    "release-native-stack",
+    "release-native-stack-snapshot",
+    "release-goldens",
+    "crmath-oracle",
+    "release-corpus",
+]
+
+[test.profiles.gate]
+certifies = "complete"
+lanes = ["standard", "optimized"]
+
+[test.profiles.optimized]
+sweeps = [
+    "release",
+    "release-snapshot",
+    "release-snapshot-corpus",
+    "release-oracle",
+    "release-oracle-corpus",
+]
 
 # `_G` is the global table itself, not a proxy in front of it; this keeps the
 # old wording from returning to code, comments and test names.

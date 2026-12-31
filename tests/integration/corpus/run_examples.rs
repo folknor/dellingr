@@ -19,8 +19,8 @@
 //! example from both oracles: an example that cannot run under the references
 //! at all (a limit test, a resource probe) belongs in a Rust test.
 //!
-//! `brokkr check` runs the standalone tests in their own lane per feature
-//! shape: the default and snapshot sweeps skip them, and a sibling sweep of
+//! `brokkr check --gate` runs the standalone tests in their own lane per feature
+//! shape: the serial sweeps skip them, and a sibling sweep of
 //! each shape runs them, several at a time (`parallel` in `brokkr.toml`),
 //! together with the numeric-loop budget sweeps, which are in-process compute
 //! with small memory. The corpus tests spend their time in child processes,
@@ -798,7 +798,7 @@ fn build_shape(check: &toml::Table) -> String {
     )
 }
 
-/// The tests a dev shape's parallel lane carries: the standalone corpus tests
+/// The tests a shape's parallel lane carries: the standalone corpus tests
 /// and the numeric-loop budget sweeps (in-process compute, small memory; see
 /// that module's doc).
 fn parallel_lane_selectors() -> Vec<String> {
@@ -810,14 +810,12 @@ fn parallel_lane_selectors() -> Vec<String> {
     selectors
 }
 
-/// `brokkr check` runs the standalone tests once per feature shape, in a lane
+/// `brokkr check --gate` runs the standalone tests once per feature shape, in a lane
 /// of their own (see the module comment). Every sweep that runs the
 /// integration crate without an `only` filter skips exactly the parallel-lane
 /// selectors (`parallel_lane_selectors`); each such sweep has exactly one
 /// sibling of the same build that runs only those selectors, in brokkr's
-/// shared-process parallel lane, so the pair together runs the whole crate; a
-/// build may also have a standalone lane without such a parent (the release
-/// corpus), which runs the corpus selector alone, but never two lanes.
+/// shared-process parallel lane. Each pair runs the whole crate.
 /// Only the dedicated numeric instrumentation sweep repeats numeric tests.
 /// The selectors come from the modules' own paths, so renaming a module
 /// fails here rather than moving its tests into the serial lane or out of
@@ -891,7 +889,13 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             "snapshot" | "snapshot-corpus" => {
                 require_build(check, "dev", &["bench-harness", "snapshot"]);
             }
-            "release-corpus" => require_build(check, "release", &[]),
+            "release" | "release-corpus" => require_build(check, "release", &[]),
+            "release-snapshot" | "release-snapshot-corpus" => {
+                require_build(check, "release", &["snapshot"]);
+            }
+            "release-oracle" | "release-oracle-corpus" => {
+                require_build(check, "release", &["crmath-sweeps"]);
+            }
             _ => {}
         }
         let skip = check_list(check, "skip").unwrap_or_default();
@@ -919,11 +923,7 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             && only.contains(&selector.as_str())
         {
             let only = sorted(only);
-            assert!(
-                only == lane || only == [selector.clone()],
-                "[[check]] {name} runs the standalone tests and must select exactly \
-                 {lane:?} or the corpus selector alone, not {only:?}"
-            );
+            assert_eq!(only, lane, "[[check]] {name} must run both parallel selectors");
             assert!(
                 runs_integration,
                 "[[check]] {name} selects the standalone tests but does not run the integration crate"
@@ -942,7 +942,7 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
                 skip.is_empty(),
                 "[[check]] {name} runs the standalone tests and skips nothing"
             );
-            siblings.push((name, build_shape(check), only));
+            siblings.push((name, build_shape(check)));
             continue;
         }
         let selects_standalone = |filter: &str| {
@@ -983,21 +983,32 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
         }
     }
 
-    // The pairs that must exist, so deleting a whole pair (or the release
-    // corpus lane) fails here rather than passing a check of what is left.
+    // Pin the names so deleting a whole pair fails too.
     assert_eq!(instrumented, 1, "numeric-paths differential lane");
     let mut parent_names: Vec<&str> = parents.iter().map(|(name, _)| *name).collect();
     parent_names.sort_unstable();
     assert_eq!(
         parent_names,
-        ["default", "snapshot"],
+        [
+            "default",
+            "release",
+            "release-oracle",
+            "release-snapshot",
+            "snapshot",
+        ],
         "the serial integration sweeps"
     );
-    let mut sibling_names: Vec<&str> = siblings.iter().map(|(name, _, _)| *name).collect();
+    let mut sibling_names: Vec<&str> = siblings.iter().map(|(name, _)| *name).collect();
     sibling_names.sort_unstable();
     assert_eq!(
         sibling_names,
-        ["default-corpus", "release-corpus", "snapshot-corpus"],
+        [
+            "default-corpus",
+            "release-corpus",
+            "release-oracle-corpus",
+            "release-snapshot-corpus",
+            "snapshot-corpus",
+        ],
         "the parallel-lane sweeps"
     );
     let profiles = config
@@ -1037,50 +1048,18 @@ fn standalone_tests_run_in_one_parallel_lane_per_shape() {
             "profile {profile} runs a serial integration sweep with test_threads {threads:?}"
         );
     }
-    for (parent, shape) in &parents {
-        let matching: Vec<&str> = siblings
-            .iter()
-            .filter(|(_, sibling_shape, _)| sibling_shape == shape)
-            .map(|(name, _, _)| *name)
-            .collect();
-        assert_eq!(
-            matching.len(),
-            1,
-            "[[check]] {parent} ({shape}) needs exactly one standalone sibling of the same build, found {matching:?}"
-        );
-    }
-    // A build with no full serial sweep (the release corpus) still gets one
-    // standalone lane at most, so no build runs the corpus twice. A sibling
-    // with a parent runs exactly what the parent skips; one without runs the
-    // corpus alone, since nothing else of that build is partitioned.
-    for (sibling, shape, only) in &siblings {
-        let parent_count = parents
-            .iter()
-            .filter(|(_, parent_shape)| parent_shape == shape)
-            .count();
-        assert!(
-            parent_count <= 1,
-            "standalone sweep {sibling} ({shape}) has more than one sweep of the same build that skips it"
-        );
-        if parent_count == 1 {
+    for (sweeps, peers) in [(&parents, &siblings), (&siblings, &parents)] {
+        for (name, shape) in sweeps {
+            let matching: Vec<&str> = peers
+                .iter()
+                .filter(|(_, peer_shape)| peer_shape == shape)
+                .map(|(peer, _)| *peer)
+                .collect();
             assert_eq!(
-                only, &lane,
-                "standalone sweep {sibling} must run exactly what its serial parent skips"
-            );
-        } else {
-            assert_eq!(
-                only,
-                std::slice::from_ref(&selector),
-                "standalone sweep {sibling} has no serial parent and runs the corpus alone"
+                matching.len(),
+                1,
+                "[[check]] {name} ({shape}) needs exactly one matching lane, found {matching:?}"
             );
         }
-        assert_eq!(
-            siblings
-                .iter()
-                .filter(|(_, other_shape, _)| other_shape == shape)
-                .count(),
-            1,
-            "standalone sweep {sibling} ({shape}) shares its build with another standalone sweep"
-        );
     }
 }
